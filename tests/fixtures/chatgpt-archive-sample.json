@@ -1,0 +1,514 @@
+{
+  "archive_format": "conversation-archive",
+  "schema_version": "1.0",
+  "metadata": {
+    "platform": "chatgpt",
+    "mode": "chat",
+    "conversation_id": "conv-test-001",
+    "title": "合成 ChatGPT 斐波那契多分支测试",
+    "source_url": "https://chatgpt.com/c/conv-test-001",
+    "exported_at": "2026-12-28T08:00:00.000Z",
+    "warnings": [
+      "附件下载失败: expired.pdf (HTTP 403)"
+    ]
+  },
+  "raw_snapshot": {
+    "endpoint": "chatgpt-backend-api",
+    "pages_fetched": 1,
+    "payload": {
+      "title": "合成 ChatGPT 斐波那契多分支测试",
+      "current_node": "a2_final",
+      "conversation_id": "conv-test-001",
+      "mapping": {
+        "sys_root": {
+          "id": "sys_root",
+          "message": null,
+          "parent": null,
+          "children": [
+            "sys_init"
+          ]
+        },
+        "sys_init": {
+          "id": "sys_init",
+          "message": {
+            "id": "m_sys",
+            "author": {
+              "role": "system",
+              "name": null
+            },
+            "create_time": 1735000000,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "system prompt secret"
+              ]
+            }
+          },
+          "parent": "sys_root",
+          "children": [
+            "u1",
+            "u1_alt_root"
+          ]
+        },
+        "u1": {
+          "id": "u1",
+          "message": {
+            "id": "m_u1",
+            "author": {
+              "role": "user",
+              "name": null
+            },
+            "create_time": 1735000010,
+            "content": {
+              "content_type": "multimodal_text",
+              "parts": [
+                "请帮我分析斐波那契数列：$F_n = F_{n-1} + F_{n-2}$，并输出表格。\n\nXSS测试：<img src=x onerror=\"window.__xssTriggered=1\">",
+                {
+                  "content_type": "image_asset_pointer",
+                  "asset_pointer": "sediment://file_aaa111",
+                  "width": 1,
+                  "height": 1
+                }
+              ]
+            },
+            "metadata": {
+              "attachments": [
+                {
+                  "id": "file_aaa111",
+                  "name": "diagram.png",
+                  "mime_type": "image/png",
+                  "size": 68
+                }
+              ]
+            }
+          },
+          "parent": "sys_init",
+          "children": [
+            "hidden_bridge"
+          ]
+        },
+        "u1_alt_root": {
+          "id": "u1_alt_root",
+          "message": {
+            "id": "m_u1_alt",
+            "author": {
+              "role": "user",
+              "name": null
+            },
+            "create_time": 1735000005,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "这是首轮提问修改后的另一条顶层分支（仅一句话测试）。"
+              ]
+            }
+          },
+          "parent": "sys_init",
+          "children": []
+        },
+        "hidden_bridge": {
+          "id": "hidden_bridge",
+          "message": {
+            "id": "m_hid",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "create_time": 1735000011,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "hidden internal"
+              ]
+            },
+            "metadata": {
+              "is_visually_hidden_from_conversation": true
+            }
+          },
+          "parent": "u1",
+          "children": [
+            "think_1"
+          ]
+        },
+        "think_1": {
+          "id": "think_1",
+          "message": {
+            "id": "m_th1",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "create_time": 1735000012,
+            "content": {
+              "content_type": "thoughts",
+              "thoughts": [
+                {
+                  "summary": "拆解问题",
+                  "content": "用户要斐波那契公式与 Python 代码，需要注意 LaTeX 下划线不被 Markdown 吞掉。"
+                },
+                {
+                  "summary": "准备代码",
+                  "content": "写一个迭代版本避免递归指数复杂度，并给出复杂度证明。"
+                }
+              ]
+            }
+          },
+          "parent": "hidden_bridge",
+          "children": [
+            "recap_1"
+          ]
+        },
+        "recap_1": {
+          "id": "recap_1",
+          "message": {
+            "id": "m_rc1",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "create_time": 1735000013,
+            "content": {
+              "content_type": "reasoning_recap",
+              "content": "推理耗时 4 秒 · 已验证数学推导"
+            }
+          },
+          "parent": "think_1",
+          "children": [
+            "tool_call_1"
+          ]
+        },
+        "tool_call_1": {
+          "id": "tool_call_1",
+          "message": {
+            "id": "m_tc1",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "recipient": "python",
+            "channel": "commentary",
+            "create_time": 1735000014,
+            "content": {
+              "content_type": "code",
+              "text": "print([1, 1, 2, 3, 5])"
+            }
+          },
+          "parent": "recap_1",
+          "children": [
+            "tool_result_1"
+          ]
+        },
+        "tool_result_1": {
+          "id": "tool_result_1",
+          "message": {
+            "id": "m_tr1",
+            "author": {
+              "role": "tool",
+              "name": "python"
+            },
+            "create_time": 1735000015,
+            "content": {
+              "content_type": "execution_output",
+              "parts": [
+                "[1, 1, 2, 3, 5]"
+              ]
+            }
+          },
+          "parent": "tool_call_1",
+          "children": [
+            "search_1"
+          ]
+        },
+        "search_1": {
+          "id": "search_1",
+          "message": {
+            "id": "m_ws1",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "create_time": 1735000016,
+            "content": {
+              "content_type": "tether_browsing_display",
+              "parts": [
+                "Binet formula reference"
+              ]
+            },
+            "metadata": {
+              "search_query": {
+                "query": "Fibonacci Binet formula"
+              },
+              "content_references": [
+                {
+                  "items": [
+                    {
+                      "title": "Fibonacci Wiki",
+                      "url": "https://en.wikipedia.org/wiki/Fibonacci_sequence?utm_source=chatgpt.com",
+                      "attribution": "Wikipedia"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "parent": "tool_result_1",
+          "children": [
+            "comment_1"
+          ]
+        },
+        "comment_1": {
+          "id": "comment_1",
+          "message": {
+            "id": "m_cm1",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "channel": "commentary",
+            "recipient": "all",
+            "create_time": 1735000017,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "正在整理公式与验证结果…"
+              ]
+            }
+          },
+          "parent": "search_1",
+          "children": [
+            "a1_main",
+            "a1_alt"
+          ]
+        },
+        "a1_main": {
+          "id": "a1_main",
+          "message": {
+            "id": "m_a1",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "create_time": 1735000018,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "斐波那契通项（比内公式）为：\n\n$$F_n = \\frac{\\varphi^n - \\psi^n}{\\sqrt{5}}, \\quad \\varphi_{i} = \\frac{1+\\sqrt{5}}{2}$$\n\n其中 $\\varphi$ 与 $\\psi$ 满足 $\\varphi\\psi = -1$ citeturn0view0，验证矩阵 \n\n| n | F(n) |\n| --- | --- |\n| 1 | 1 |\n| 2 | 1 |\n| 3 | 2 |\n\n```python\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```\n\n结果文件：[下载 fib.csv](sandbox:/mnt/data/fib.csv)"
+              ]
+            },
+            "metadata": {
+              "content_references": [
+                {
+                  "matched_text": "citeturn0view0",
+                  "items": [
+                    {
+                      "title": "Wikipedia Fibonacci",
+                      "url": "https://en.wikipedia.org/wiki/Fibonacci_sequence"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "parent": "comment_1",
+          "children": [
+            "empty_ev_1"
+          ]
+        },
+        "a1_alt": {
+          "id": "a1_alt",
+          "message": {
+            "id": "m_a1_alt",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "create_time": 1735000019,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "这是重新生成的简短回复分支。"
+              ]
+            }
+          },
+          "parent": "comment_1",
+          "children": []
+        },
+        "empty_ev_1": {
+          "id": "empty_ev_1",
+          "message": {
+            "id": "m_ee1",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "status": "finished_successfully",
+            "create_time": 1735000020,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                ""
+              ]
+            },
+            "metadata": {
+              "finish_details": {
+                "type": "stop"
+              }
+            }
+          },
+          "parent": "a1_main",
+          "children": [
+            "canvas_1"
+          ]
+        },
+        "canvas_1": {
+          "id": "canvas_1",
+          "message": {
+            "id": "m_cv1",
+            "author": {
+              "role": "tool",
+              "name": "canmore.create_textdoc"
+            },
+            "create_time": 1735000021,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "{\"title\":\"斐波那契笔记\",\"textdoc\":{\"title\":\"斐波那契笔记\",\"content\":\"# Canvas 标题\\n\\nCanvas 文档正文 **加粗**。\"}}"
+              ]
+            },
+            "metadata": {
+              "canvas": {
+                "title": "斐波那契笔记",
+                "content": "# Canvas 标题\n\nCanvas 文档正文 **加粗**。"
+              }
+            }
+          },
+          "parent": "empty_ev_1",
+          "children": [
+            "u2"
+          ]
+        },
+        "u2": {
+          "id": "u2",
+          "message": {
+            "id": "m_u2",
+            "author": {
+              "role": "user",
+              "name": null
+            },
+            "create_time": 1735000022,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "把上面的推导再压缩成三句话，并附上上传的 notes.md。"
+              ]
+            },
+            "metadata": {
+              "attachments": [
+                {
+                  "id": "file_notes1",
+                  "name": "notes.md",
+                  "mime_type": "text/markdown"
+                },
+                {
+                  "id": "file_exp1",
+                  "name": "expired.pdf",
+                  "mime_type": "application/pdf"
+                }
+              ]
+            }
+          },
+          "parent": "canvas_1",
+          "children": [
+            "a2_unknown_raw"
+          ]
+        },
+        "a2_unknown_raw": {
+          "id": "a2_unknown_raw",
+          "message": {
+            "id": "m_raw1",
+            "author": {
+              "role": "assistant",
+              "name": "weird_plugin"
+            },
+            "create_time": 1735000023,
+            "content": {
+              "content_type": "alien_payload_v9",
+              "custom_blob": {
+                "nested": [
+                  1,
+                  2,
+                  3
+                ]
+              }
+            }
+          },
+          "parent": "u2",
+          "children": [
+            "a2_final"
+          ]
+        },
+        "a2_final": {
+          "id": "a2_final",
+          "message": {
+            "id": "m_a2f",
+            "author": {
+              "role": "assistant",
+              "name": null
+            },
+            "create_time": 1735000024,
+            "content": {
+              "content_type": "text",
+              "parts": [
+                "1. 相邻两项相加得下一项。\n2. 比值趋于黄金分割 $\\varphi$。\n3. 迭代法时间复杂度 $O(n)$。"
+              ]
+            }
+          },
+          "parent": "a2_unknown_raw",
+          "children": []
+        }
+      }
+    }
+  },
+  "realtime_patches": [],
+  "assets": {
+    "asset_0001": {
+      "filename": "diagram.png",
+      "mime_type": "image/png",
+      "size": 68,
+      "encoding": "base64",
+      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "origin": "user_upload",
+      "status": "embedded",
+      "error": null,
+      "message_refs": [
+        "m_u1"
+      ]
+    },
+    "asset_0002": {
+      "filename": "notes.md",
+      "mime_type": "text/markdown",
+      "size": 96,
+      "encoding": "utf8",
+      "data": "# 笔记标题\n\n内含代码围栏测试：\n```js\nconsole.log(\"hello ```\");\n```\n公式 $x_i^2$ 保留。",
+      "origin": "user_upload",
+      "status": "embedded",
+      "error": null,
+      "message_refs": [
+        "m_u2"
+      ]
+    },
+    "asset_0003": {
+      "filename": "expired.pdf",
+      "mime_type": "application/pdf",
+      "size": 0,
+      "encoding": "base64",
+      "data": "",
+      "origin": "user_upload",
+      "status": "failed",
+      "error": "HTTP 403",
+      "message_refs": [
+        "m_u2"
+      ]
+    }
+  }
+}

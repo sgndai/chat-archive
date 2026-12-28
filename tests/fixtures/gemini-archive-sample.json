@@ -1,0 +1,521 @@
+{
+  "archive_format": "conversation-archive",
+  "schema_version": "1.0",
+  "metadata": {
+    "platform": "gemini",
+    "mode": "chat",
+    "conversation_id": "c_0123456789abcdef",
+    "title": "合成 Gemini 多候选与分页测试",
+    "source_url": "https://gemini.google.com/u/1/app/0123456789abcdef",
+    "exported_at": "2026-12-28T09:00:00.000Z",
+    "warnings": []
+  },
+  "raw_snapshot": {
+    "endpoint": "gemini-batchexecute-hNvQHb",
+    "pages_fetched": 2,
+    "payload": [
+      [
+        [
+          [
+            [
+              "c_0123456789abcdef",
+              "r_new3"
+            ],
+            [
+              "c_0123456789abcdef",
+              "r_mid2",
+              "rc_missing_cand"
+            ],
+            [
+              [
+                "第三步请给出研究报告和生成配图。"
+              ],
+              null,
+              null,
+              null,
+              "u_opaque_3"
+            ],
+            [
+              [
+                [
+                  "rc_turn3_c1",
+                  [
+                    "第二轮续答正文含公式 $$\\int_0^1 x_i^2 dx$$ 与行内 $\\alpha_1 + \\beta_2$。详见 [官网](https://example.com/a_b_c)。[cite_start][cite: 1, 2]"
+                  ],
+                  [
+                    [
+                      "**分析问题**\n\n需要先拆解用户的真实目标。\n\n**约束检查**\n\n并检查约束条件与边界情况，保证输出准确可靠。"
+                    ]
+                  ],
+                  null,
+                  [
+                    [
+                      null,
+                      1,
+                      "GenPicA",
+                      "https://lh3.googleusercontent.com/ggmp/AAABCDGenPicA=w800-h600",
+                      null,
+                      null,
+                      null,
+                      null,
+                      null,
+                      null,
+                      null,
+                      "image/png"
+                    ]
+                  ],
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  null,
+                  [
+                    [
+                      "im_canvas001",
+                      null,
+                      "黄金分割研究报告",
+                      null,
+                      "# 黄金分割研究报告\n\n这是 Canvas 正文，引用 [[1]](https://example.com/src1)。\n\n代码片段：`x_i` 与 `y_j` 不应变形。",
+                      null,
+                      null,
+                      null,
+                      null,
+                      "golden.md",
+                      1
+                    ],
+                    [
+                      "im_code002",
+                      null,
+                      "fib.js",
+                      null,
+                      "```javascript\nconst ratio = (1 + Math.sqrt(5)) / 2;\n```",
+                      null,
+                      null,
+                      null,
+                      null,
+                      "fib.js",
+                      2
+                    ]
+                  ]
+                ],
+                [
+                  "rc_turn3_c2",
+                  [
+                    "第三轮候选 B：纯文本短答。"
+                  ]
+                ]
+              ],
+              null,
+              null,
+              "rc_turn3_c1"
+            ],
+            [
+              1735000300,
+              500000000
+            ]
+          ],
+          [
+            [
+              "c_0123456789abcdef",
+              "r_mid2"
+            ],
+            [
+              "c_0123456789abcdef",
+              "r_old1",
+              "rc_old_c1"
+            ],
+            [
+              [
+                "请结合我上传的图片与 spec.md 展开讲第二步。",
+                null,
+                null,
+                null,
+                [
+                  [
+                    null,
+                    null,
+                    null,
+                    [
+                      [
+                        0,
+                        1,
+                        "upload.png",
+                        "https://lh3.googleusercontent.com/a/ACg8oc123=w200-h200",
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        "image/png"
+                      ],
+                      [
+                        0,
+                        3,
+                        "spec.md",
+                        "",
+                        null,
+                        null,
+                        null,
+                        [
+                          null,
+                          "/download/spec.md?token=abc"
+                        ],
+                        null,
+                        null,
+                        null,
+                        "text/markdown"
+                      ]
+                    ]
+                  ]
+                ]
+              ],
+              null,
+              null,
+              null,
+              "u_opaque_2"
+            ],
+            [
+              [
+                [
+                  "rc_turn2_c1",
+                  [
+                    "第二轮默认候选回答：$E = mc^2$，其中 $m_{0}$ 是静质量。"
+                  ],
+                  [
+                    [
+                      "**分析问题**\n\n需要先拆解用户的真实目标。\n\n**约束检查**\n\n并检查约束条件与边界情况，保证输出准确可靠。"
+                    ],
+                    [
+                      "**验证思路**\n\n接着复核中间推导步骤。\n\n**来源检查**\n\n与引用来源，排除遗漏并整理最终回答的结构。"
+                    ],
+                    [
+                      "**分析问题**\n\n需要先拆解用户的真实目标。\n\n**约束检查**\n\n并检查约束条件与边界情况，保证输出准确可靠。"
+                    ]
+                  ]
+                ],
+                [
+                  "rc_turn2_c2",
+                  [
+                    "第二轮重新生成的候选 B 回复（备用分支）。"
+                  ]
+                ]
+              ],
+              null,
+              null,
+              "rc_turn2_c2"
+            ],
+            [
+              1735000200,
+              123000000
+            ]
+          ],
+          [
+            [
+              "c_0123456789abcdef",
+              "r_mid2"
+            ],
+            [
+              "c_0123456789abcdef",
+              "r_old1",
+              "rc_old_c1"
+            ],
+            [
+              [
+                "请结合我上传的图片与 spec.md 展开讲第二步。",
+                null,
+                null,
+                null,
+                [
+                  [
+                    null,
+                    null,
+                    null,
+                    [
+                      [
+                        0,
+                        1,
+                        "upload.png",
+                        "https://lh3.googleusercontent.com/a/ACg8oc123=w200-h200",
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        "image/png"
+                      ],
+                      [
+                        0,
+                        3,
+                        "spec.md",
+                        "",
+                        null,
+                        null,
+                        null,
+                        [
+                          null,
+                          "/download/spec.md?token=abc"
+                        ],
+                        null,
+                        null,
+                        null,
+                        "text/markdown"
+                      ]
+                    ]
+                  ]
+                ]
+              ],
+              null,
+              null,
+              null,
+              "u_opaque_2"
+            ],
+            [
+              [
+                [
+                  "rc_turn2_c1",
+                  [
+                    "第二轮默认候选回答：$E = mc^2$，其中 $m_{0}$ 是静质量。"
+                  ],
+                  [
+                    [
+                      "**分析问题**\n\n需要先拆解用户的真实目标。\n\n**约束检查**\n\n并检查约束条件与边界情况，保证输出准确可靠。"
+                    ],
+                    [
+                      "**验证思路**\n\n接着复核中间推导步骤。\n\n**来源检查**\n\n与引用来源，排除遗漏并整理最终回答的结构。"
+                    ],
+                    [
+                      "**分析问题**\n\n需要先拆解用户的真实目标。\n\n**约束检查**\n\n并检查约束条件与边界情况，保证输出准确可靠。"
+                    ]
+                  ]
+                ],
+                [
+                  "rc_turn2_c2",
+                  [
+                    "第二轮重新生成的候选 B 回复（备用分支）。"
+                  ]
+                ]
+              ],
+              null,
+              null,
+              "rc_turn2_c2"
+            ],
+            [
+              1735000200,
+              123000000
+            ]
+          ]
+        ],
+        "CURSOR_PAGE_2_TOKEN",
+        null,
+        []
+      ],
+      [
+        [
+          [
+            [
+              "c_0123456789abcdef",
+              "r_mid2"
+            ],
+            [
+              "c_0123456789abcdef",
+              "r_old1",
+              "rc_old_c1"
+            ],
+            [
+              [
+                "请结合我上传的图片与 spec.md 展开讲第二步。",
+                null,
+                null,
+                null,
+                [
+                  [
+                    null,
+                    null,
+                    null,
+                    [
+                      [
+                        0,
+                        1,
+                        "upload.png",
+                        "https://lh3.googleusercontent.com/a/ACg8oc123=w200-h200",
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        "image/png"
+                      ],
+                      [
+                        0,
+                        3,
+                        "spec.md",
+                        "",
+                        null,
+                        null,
+                        null,
+                        [
+                          null,
+                          "/download/spec.md?token=abc"
+                        ],
+                        null,
+                        null,
+                        null,
+                        "text/markdown"
+                      ]
+                    ]
+                  ]
+                ]
+              ],
+              null,
+              null,
+              null,
+              "u_opaque_2"
+            ],
+            [
+              [
+                [
+                  "rc_turn2_c1",
+                  [
+                    "第二轮默认候选回答：$E = mc^2$，其中 $m_{0}$ 是静质量。"
+                  ],
+                  [
+                    [
+                      "**分析问题**\n\n需要先拆解用户的真实目标。\n\n**约束检查**\n\n并检查约束条件与边界情况，保证输出准确可靠。"
+                    ],
+                    [
+                      "**验证思路**\n\n接着复核中间推导步骤。\n\n**来源检查**\n\n与引用来源，排除遗漏并整理最终回答的结构。"
+                    ],
+                    [
+                      "**分析问题**\n\n需要先拆解用户的真实目标。\n\n**约束检查**\n\n并检查约束条件与边界情况，保证输出准确可靠。"
+                    ]
+                  ]
+                ],
+                [
+                  "rc_turn2_c2",
+                  [
+                    "第二轮重新生成的候选 B 回复（备用分支）。"
+                  ]
+                ]
+              ],
+              null,
+              null,
+              "rc_turn2_c2"
+            ],
+            [
+              1735000200,
+              123000000
+            ]
+          ],
+          [
+            [
+              "c_0123456789abcdef",
+              "r_old1"
+            ],
+            [
+              "c_0123456789abcdef",
+              null,
+              null
+            ],
+            [
+              [
+                "你好 Gemini，先讲个一句话结论。"
+              ],
+              null,
+              null,
+              null,
+              "u_opaque_1"
+            ],
+            [
+              [
+                [
+                  "rc_old_c1",
+                  [
+                    "一句话结论：斐波那契数列相邻比收敛于黄金分割。"
+                  ]
+                ]
+              ],
+              null,
+              null,
+              "rc_old_c1"
+            ],
+            [
+              1735000100,
+              123000000
+            ]
+          ]
+        ],
+        null,
+        null,
+        []
+      ]
+    ]
+  },
+  "realtime_patches": [],
+  "assets": {
+    "asset_0001": {
+      "filename": "upload.png",
+      "mime_type": "image/png",
+      "size": 70,
+      "encoding": "base64",
+      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "origin": "user_upload",
+      "status": "embedded",
+      "error": null,
+      "message_refs": [
+        "user:r_mid2"
+      ]
+    },
+    "asset_0002": {
+      "filename": "spec.md",
+      "mime_type": "text/markdown",
+      "size": 38,
+      "encoding": "utf8",
+      "data": "# Spec 文档\n\n参数 alpha_beta_gamma = 42",
+      "origin": "user_upload",
+      "status": "embedded",
+      "error": null,
+      "message_refs": [
+        "user:r_mid2"
+      ]
+    },
+    "asset_0003": {
+      "filename": "GenPicA.png",
+      "mime_type": "image/png",
+      "size": 70,
+      "encoding": "base64",
+      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "origin": "assistant_generated",
+      "status": "embedded",
+      "error": null,
+      "message_refs": [
+        "cand:r_new3:rc_turn3_c1"
+      ]
+    }
+  }
+}

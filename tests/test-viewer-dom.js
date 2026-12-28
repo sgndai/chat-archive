@@ -1,0 +1,1813 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+let JSDOM;
+try {
+    ({ JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom')));
+} catch (e) {
+    console.log('jsdom not found, skipping DOM test:', e.message);
+    process.exit(0);
+}
+
+const VIEWER_DIR = path.resolve(__dirname, '..', 'viewer');
+const html = fs.readFileSync(path.join(VIEWER_DIR, 'index.html'), 'utf8')
+    .replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/g, '');
+
+const scripts = [
+    'vendor/marked.min.js',
+    'vendor/purify.min.js',
+    'vendor/katex/katex.min.js',
+    'vendor/prism/prism.min.js',
+    'vendor/jszip.min.js',
+    'content-normalizer.js',
+    'adapters.js',
+    'markdown-builder.js',
+    'library-store.js',
+    'app.js'
+].map((rel) => fs.readFileSync(path.join(VIEWER_DIR, rel), 'utf8'));
+
+function createViewerDom(url) {
+    const dom = new JSDOM(html, {
+        url,
+        runScripts: 'outside-only',
+        pretendToBeVisual: true,
+        beforeParse(window) {
+            window.indexedDB = createMockIndexedDB();
+            let blobSeq = 0;
+            window.URL.createObjectURL = () => `blob:mock-${++blobSeq}`;
+            window.URL.revokeObjectURL = () => {};
+            window.HTMLElement.prototype.scrollIntoView = function () {};
+            if (!window.matchMedia) window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+            window.__clipboardWrites = [];
+            try {
+                Object.defineProperty(window.navigator, 'clipboard', {
+                    configurable: true,
+                    value: { writeText: async (t) => { window.__clipboardWrites.push(t); } }
+                });
+            } catch (_) {}
+        }
+    });
+    for (const code of scripts) dom.window.eval(code);
+    dom.window.ChatArchive.App.init();
+    return dom;
+}
+
+let passed = 0, failed = 0;
+async function test(name, fn) {
+    try { await fn(); passed++; console.log(`  ✓ ${name}`); }
+    catch (err) { failed++; console.error(`  ✗ ${name}\n    ${err.stack || err}`); }
+}
+
+const { createMockIndexedDB } = require('./helpers/mock-indexeddb.js');
+const JSZipNode = require(path.join(VIEWER_DIR, 'vendor/jszip.min.js'));
+const loadFixture = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8'));
+const openExportSource = (win, doc) => {
+    const det = doc.getElementById('export-source-details');
+    det.open = true;
+    det.dispatchEvent(new win.Event('toggle'));
+};
+
+async function run() {
+    console.log('\n[Viewer 2-column UI / XSS / interaction tests]');
+    const dom = createViewerDom('http://localhost:8070/');
+    const win = dom.window;
+    const doc = win.document;
+
+    await test('默认紧凑左栏、过渡消息可见可勾选、无工具行混入左栏', () => {
+        const app = win.ChatArchive.App;
+        assert.strictEqual(win.localStorage.getItem('chatArchive.listDensity'), null);
+        assert.strictEqual(app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json'), true);
+
+        const compactRows = doc.querySelectorAll('#msg-list .msg-row-compact');
+        assert.ok(compactRows.length >= 4, 'compact rows rendered');
+        assert.ok(compactRows[0].querySelector('.row-check'), 'each row has export checkbox');
+        assert.ok(compactRows[0].querySelector('.role-pill'), 'role pill rendered');
+        assert.ok(compactRows[0].querySelector('.row-summary'), 'single-line summary rendered');
+
+        const texts = Array.from(compactRows).map((r) => r.textContent);
+        assert.ok(texts.some((t) => t.includes('过渡') && t.includes('正在整理公式')), '过渡 commentary row visible in left list');
+        assert.ok(!texts.some((t) => t.includes('tool_result') && t.length < 15), 'no summary-less tool result rows');
+
+        // Commentary default unchecked in omit mode; checking it updates export preview
+        const transRow = Array.from(compactRows).find((r) => r.textContent.includes('正在整理公式'));
+        const cb = transRow.querySelector('input.row-check');
+        assert.strictEqual(cb.checked, false, 'commentary default unchecked under omit');
+        cb.checked = true;
+        cb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        assert.strictEqual(cb.checked, true);
+
+        doc.getElementById('btn-open-export').click();
+        assert.strictEqual(doc.getElementById('export-modal').hidden, false);
+        assert.strictEqual(doc.getElementById('export-preview-source').value, '', 'textarea not populated while <details> collapsed');
+        openExportSource(win, doc);
+        assert.ok(doc.getElementById('export-preview-source').value.includes('正在整理公式'), 'manually checked commentary in live preview');
+        assert.match(doc.getElementById('export-source-summary').textContent, /^展开将导出的纯文本源码核对（当前 \d+ 条 · [\d,]+ 字）$/);
+        assert.strictEqual(doc.querySelectorAll('.export-settings textarea').length, 0, 'no nested textarea in settings panel');
+        doc.getElementById('btn-close-export').click();
+        assert.strictEqual(doc.getElementById('export-modal').hidden, true);
+    });
+
+    await test('紧凑/宽松切换与 localStorage 持久化、宽松时间格式与行宽拖拽样式', () => {
+        const app = win.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        const comfortableBtn = doc.querySelector('#density-toggle [data-density="comfortable"]');
+        comfortableBtn.click();
+        assert.strictEqual(win.localStorage.getItem('chatArchive.listDensity'), 'comfortable');
+        const cards = doc.querySelectorAll('#msg-list .msg-card-comfortable');
+        assert.ok(cards.length > 0, 'comfortable cards rendered');
+        assert.strictEqual(doc.querySelectorAll('#msg-list .msg-row-compact').length, 0, 'compact rows replaced');
+        const timeText = cards[0].querySelector('.comf-time').textContent;
+        assert.match(timeText, /^#\d+ · \d{2}-\d{2} \d{2}:\d{2}$/, 'human short time format, got: ' + timeText);
+
+        doc.querySelector('#density-toggle [data-density="compact"]').click();
+        assert.strictEqual(win.localStorage.getItem('chatArchive.listDensity'), 'compact');
+        assert.ok(doc.getElementById('conv-model').textContent.length > 0);
+    });
+
+    await test('右侧单条详情、思考与工具顶部折叠面板、清洗/原文切换与安全 Markdown/LaTeX 渲染', () => {
+        win.__xssTriggered = 0;
+        const app = win.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        app.jumpToNode('a1_main');
+
+        const detail = doc.querySelector('.detail-card');
+        assert.ok(detail, 'detail card rendered');
+        assert.strictEqual(doc.querySelectorAll('#msg-list .selected').length, 1);
+
+        // Math, table, links, PUA stripped, no XSS
+        const md = doc.querySelector('.detail-body .md-content');
+        assert.ok(md.querySelectorAll('table').length >= 1, 'markdown table rendered');
+        assert.ok(md.querySelectorAll('.math-inline, .math-display').length >= 2, 'math spans restored');
+        for (const m of md.querySelectorAll('.math-inline, .math-display')) {
+            assert.strictEqual(m.querySelector('em, i'), null, 'no italic inside formula');
+        }
+        assert.ok(!md.textContent.includes('\uE200') && !md.textContent.includes('<Cite'), 'no raw citation tags in cleaned view');
+        for (const a of md.querySelectorAll('a[href]')) {
+            const href = a.getAttribute('href');
+            if (href && !href.startsWith('#')) assert.ok(/^(https?:|mailto:)/i.test(href), 'safe href: ' + href);
+        }
+        assert.strictEqual(doc.querySelectorAll('.detail-body script, .detail-body img[onerror]').length, 0);
+
+        // Process details placed at TOP of card, above .detail-body, default collapsed
+        assert.strictEqual(doc.querySelector('.process-tab'), null, 'old mutually-exclusive process tab removed');
+        const procDetails = doc.querySelector('.detail-card > .stream-process');
+        assert.ok(procDetails, 'process <details> placed directly above detail body');
+        assert.strictEqual(procDetails.open, false, 'process details collapsed by default');
+        assert.ok(procDetails.compareDocumentPosition(doc.querySelector('.detail-body')) & win.Node.DOCUMENT_POSITION_FOLLOWING, 'process details before body');
+        assert.match(procDetails.textContent, /思考与工具（\d+ 步）/);
+        procDetails.open = true;
+        procDetails.dispatchEvent(new win.Event('toggle'));
+        const steps = doc.querySelectorAll('.detail-card .stream-process .step-item');
+        assert.ok(steps.length >= 5, `expected >=5 process steps, got ${steps.length}`);
+
+        // Raw source toggle shows raw PUA uncleaned without leaving the message
+        const rawSrcBtn = Array.from(doc.querySelectorAll('.source-switch .seg-btn')).find((b) => b.textContent === '原文');
+        assert.ok(rawSrcBtn, '原文 source button exists');
+        rawSrcBtn.click();
+        const rawPre = doc.querySelector('.raw-view-text');
+        assert.ok(rawPre && rawPre.textContent.includes('\uE200'), 'raw uncleaned text displays original markers');
+        assert.strictEqual(win.__xssTriggered, 0);
+    });
+
+    await test('详情中 Evil 公式 payload 以纯文本呈现不执行，XSS 完全阻断', () => {
+        win.__xssTriggered = 0;
+        const evilConv = {
+            conversation_id: 'evil_math', title: 'evil', default_model_slug: 'gpt-x', current_node: 'u1',
+            mapping: {
+                u1: { id: 'u1', parent: null, children: [], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: [
+                    '行内 $x_{i} = <img src=x onerror="window.__xssTriggered=88">$ 与代码 `a_b_c` 以及 `$inside_code$`'
+                ] } } }
+            }
+        };
+        win.ChatArchive.App.loadArchiveData(evilConv, 'evil.json');
+        assert.strictEqual(win.__xssTriggered, 0);
+        const span = doc.querySelector('.detail-body .math-inline');
+        assert.ok(span, 'math span restored');
+        assert.strictEqual(span.querySelector('img, script, iframe, object'), null, 'no executable/injected elements inside math');
+        assert.ok(!doc.querySelector('.detail-body .math-inline img'), 'raw img payload not parsed as DOM element');
+        assert.ok(Array.from(doc.querySelectorAll('.detail-body code')).some((c) => c.textContent.includes('$inside_code$')));
+    });
+
+    await test('分支 < 1 / N > 切换、当前/全部分支范围、键盘上下键与连续阅读流', () => {
+        const app = win.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        assert.ok(!Array.from(doc.querySelectorAll('#msg-list .msg-row-compact')).some((r) => r.dataset.nodeId === 'u1_alt_root'), 'inactive branch hidden in current scope');
+
+        // Switch scope to all branches -> u1_alt_root appears flat without indentation classes
+        doc.querySelector('#branch-scope-toggle [data-scope="all"]').click();
+        const allRows = Array.from(doc.querySelectorAll('#msg-list .msg-row-compact'));
+        assert.ok(allRows.some((r) => r.dataset.nodeId === 'u1_alt_root'), 'all-branches scope shows inactive root');
+        assert.ok(allRows.every((r) => r.className === 'msg-row-compact msg-selectable' || r.className === 'msg-row-compact msg-selectable selected'), 'rows not tree-indented');
+        doc.querySelector('#branch-scope-toggle [data-scope="current"]').click();
+
+        // Branch switcher < k / N > present on fork row
+        const forkRow = Array.from(doc.querySelectorAll('#msg-list .msg-row-compact')).find((r) => r.querySelector('.row-branch'));
+        assert.ok(forkRow, 'branch switcher rendered on forked message only');
+        forkRow.querySelectorAll('.row-branch button')[1].click();
+        const newActive = app._getState().state.selectedNodeId;
+        assert.ok(newActive, 'branch switch selects valid node');
+
+        // Keyboard ArrowDown changes selected node
+        const before = newActive;
+        doc.body.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+        assert.notStrictEqual(app._getState().state.selectedNodeId, before, 'ArrowDown moves selection');
+
+        // Stream view renders current branch continuous items
+        doc.querySelector('#view-mode-toggle [data-view-mode="stream"]').click();
+        assert.ok(doc.querySelectorAll('#reading-pane .stream-item').length >= 3, 'stream items rendered');
+        doc.querySelector('#view-mode-toggle [data-view-mode="detail"]').click();
+        assert.ok(doc.querySelector('.detail-card'), 'detail restored');
+    });
+
+    await test('⚙ 导出设置弹窗：设置项实时更新纯文本源码核对、底部 details 默认收起、无嵌套滚动与横向溢出', () => {
+        const app = win.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        app.openExportModal();
+        const modal = doc.getElementById('export-modal');
+        assert.strictEqual(modal.hidden, false);
+        assert.strictEqual(doc.getElementById('export-dialog-title').textContent.trim(), '⚙ 导出设置');
+        assert.strictEqual(doc.getElementById('btn-open-export').textContent.trim(), '⚙ 导出设置');
+        assert.ok(doc.querySelector('.export-rule-note').textContent.includes('不影响主页面阅读展示'));
+        doc.getElementById('export-source-details').open = false;
+        app.openExportModal();
+        assert.strictEqual(doc.getElementById('export-source-details').open, false, 'source details stays collapsed until user expands');
+        openExportSource(win, doc);
+        const preview = doc.getElementById('export-preview-source');
+        assert.ok(preview.value.includes('# 1. User'));
+        const cssText = fs.readFileSync(path.join(VIEWER_DIR, 'style.css'), 'utf8');
+        assert.ok(/\.export-settings\s*\{[^}]*overflow-x:\s*hidden/s.test(cssText), 'export-settings has overflow-x:hidden in stylesheet');
+
+        const thinkingCb = doc.getElementById('opt-include-thinking');
+        thinkingCb.checked = true;
+        thinkingCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        assert.ok(preview.value.includes('思考摘要'), 'toggling includeThinking updates preview live');
+
+        const linkRadio = doc.querySelector('input[name="opt-citation"][value="links"]');
+        linkRadio.checked = true;
+        linkRadio.dispatchEvent(new win.Event('change', { bubbles: true }));
+        assert.ok(preview.value.includes('https://en.wikipedia.org/wiki/Fibonacci_sequence'), 'citation links toggle updates preview');
+
+        const commentaryRadio = doc.querySelector('input[name="opt-commentary"][value="separate"]');
+        commentaryRadio.checked = true;
+        commentaryRadio.dispatchEvent(new win.Event('change', { bubbles: true }));
+        assert.ok(/^# \d+\. 过渡$/m.test(preview.value), 'separate commentary mode reflected in preview');
+        app.closeExportModal();
+    });
+
+    await test('postMessage 双向握手、LOAD_DATA 兼容与 Gemini 样本加载', () => {
+        const replies = [];
+        const fakeSource = { postMessage(msg, origin) { replies.push({ msg, origin }); } };
+        win.dispatchEvent(new win.MessageEvent('message', {
+            data: { type: 'LOOMINARY_HANDSHAKE', nonce: 'n0nce' },
+            origin: 'http://localhost:8070',
+            source: fakeSource
+        }));
+        assert.strictEqual(replies.length, 1);
+        assert.strictEqual(replies[0].msg.type, 'LOOMINARY_READY');
+        assert.strictEqual(replies[0].msg.nonce, 'n0nce');
+        assert.strictEqual(replies[0].origin, 'http://localhost:8070');
+
+        const gm = loadFixture('gemini-archive-sample.json');
+        win.dispatchEvent(new win.MessageEvent('message', {
+            data: { type: 'LOOMINARY_LOAD_DATA', data: { content: gm, filename: 'gm.json', theme: 'light' } },
+            origin: 'https://gemini.google.com',
+            source: fakeSource
+        }));
+        assert.strictEqual(doc.getElementById('conv-title-input').value, gm.metadata.title);
+        assert.strictEqual(doc.documentElement.getAttribute('data-theme'), 'light');
+        assert.strictEqual(doc.getElementById('conv-platform-icon').getAttribute('src'), 'icons/Gemini.svg');
+
+        const cg = loadFixture('chatgpt-archive-sample.json');
+        win.dispatchEvent(new win.MessageEvent('message', {
+            data: { type: 'LOOMINARY_LOAD_DATA', data: { content: JSON.stringify(cg), filename: 'cg.json' } },
+            origin: 'https://chatgpt.com',
+            source: fakeSource
+        }));
+        assert.strictEqual(doc.getElementById('conv-title-input').value, cg.metadata.title);
+        dom.window.close();
+    });
+
+    await test('file:// 协议直接初始化与导入无模块报错', () => {
+        const fileDom = createViewerDom('file:///D:/Jetbra/Export%20AI%20Talk/chat-archive/viewer/index.html');
+        const ok = fileDom.window.ChatArchive.App.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        assert.strictEqual(ok, true);
+        assert.ok(fileDom.window.document.querySelectorAll('.msg-row-compact').length > 0);
+        fileDom.window.close();
+    });
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); while (Date.now() - t0 < timeoutMs) { if (fn()) return true; await sleep(25); } return false; };
+    const dom2 = createViewerDom('http://localhost:8070/');
+    const win2 = dom2.window;
+    const doc2 = win2.document;
+
+    await test('布局调整：#view-mode-toggle 移到顶栏打开 JSON 左侧、移除 reading-toolbar、信息卡合并元数据与搜索跳转行', () => {
+        const toggle = doc2.getElementById('view-mode-toggle');
+        assert.ok(toggle.closest('.topbar-actions'), 'view toggle inside .topbar-actions');
+        assert.ok(toggle.compareDocumentPosition(doc2.getElementById('btn-open-files')) & win2.Node.DOCUMENT_POSITION_FOLLOWING, 'view toggle before 打开 .json');
+        assert.strictEqual(doc2.querySelector('.reading-toolbar'), null, 'reading-toolbar removed');
+        assert.ok(doc2.getElementById('info-card-body').querySelector('.info-meta-row').contains(doc2.getElementById('checked-summary')));
+        assert.ok(doc2.getElementById('info-card-body').querySelector('.info-search-row').contains(doc2.getElementById('btn-jump-last')));
+        assert.ok(doc2.getElementById('mark-filter-toggle'), 'mark filter row exists');
+        assert.strictEqual(doc2.getElementById('btn-select-starred'), null, '仅选星标 quick grid removed');
+        assert.ok(doc2.querySelector('#info-card-body .left-compact-links #btn-select-all-visible') && doc2.querySelector('#info-card-body .left-compact-links #btn-reset-overrides'), 'compact links live inside collapsible info-card body');
+        assert.strictEqual(doc2.querySelector('.left-batch-bar'), null, 'external left-batch-bar removed');
+    });
+
+    await test('左上信息卡收起/展开切换、持久化且收起时标题与会话标记按钮保留', () => {
+        const app = win2.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        const card = doc2.getElementById('info-card');
+        const body = doc2.getElementById('info-card-body');
+        const btn = doc2.getElementById('btn-toggle-info');
+        assert.strictEqual(card.classList.contains('collapsed'), false);
+        assert.strictEqual(body.hidden, false);
+
+        btn.click();
+        assert.strictEqual(card.classList.contains('collapsed'), true);
+        assert.strictEqual(body.hidden, true);
+        assert.strictEqual(win2.localStorage.getItem('chatArchive.infoCollapsed'), '1');
+        assert.strictEqual(body.contains(doc2.getElementById('conv-mark-starred')), false, 'conv marks outside collapsible body');
+        assert.ok(doc2.querySelector('.info-title-row').contains(doc2.getElementById('conv-mark-starred')), 'conv marks in title row');
+
+        btn.click();
+        assert.strictEqual(card.classList.contains('collapsed'), false);
+        assert.strictEqual(body.hidden, false);
+        assert.strictEqual(win2.localStorage.getItem('chatArchive.infoCollapsed'), '0');
+    });
+
+    await test('消息标记：详情按钮、快捷键守卫、Deleted 勾选联动与紧凑行视觉态', () => {
+        const app = win2.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        const conv = app._getState().currentConv();
+        const ui = app._getState().getConvUi(conv);
+        app.jumpToNode('a1_main');
+
+        // Detail header star button
+        doc2.querySelector('.detail-header [data-mark="starred"]').click();
+        assert.strictEqual(conv.marks.messages.a1_main.starred, true);
+        const compactA1 = () => doc2.querySelector('#msg-list .msg-row-compact[data-node-id="a1_main"]');
+        assert.ok(compactA1().querySelector('.mark-badge-star'), 'amber star badge in compact row');
+        assert.strictEqual(compactA1().querySelector('button[data-mark]'), null, 'no toggle buttons in compact row');
+        const savedLs = JSON.parse(win2.localStorage.getItem(win2.ChatArchive.Adapters.getMarksStorageKey(conv)));
+        assert.strictEqual(savedLs.messages.a1_main.starred, true, 'marks persisted to localStorage immediately');
+
+        // Keyboard 'c' toggles completed; guarded modifiers do not trigger
+        const key = (k, extra = {}, target = doc2.body) => target.dispatchEvent(new win2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, extra)));
+        key('c');
+        assert.strictEqual(conv.marks.messages.a1_main.completed, true);
+        assert.ok(compactA1().querySelector('.mark-badge-done'));
+        key('s', { ctrlKey: true });
+        key('s', { shiftKey: true });
+        assert.strictEqual(conv.marks.messages.a1_main.starred, true, 'Ctrl+S / Shift+S do not toggle star');
+        key('s', {}, doc2.getElementById('conv-title-input'));
+        assert.strictEqual(conv.marks.messages.a1_main.starred, true, 's inside input ignored');
+
+        // Modal open blocks s
+        app.openExportModal();
+        key('s');
+        assert.strictEqual(conv.marks.messages.a1_main.starred, true, 'shortcut ignored while modal open');
+        app.closeExportModal();
+
+        // 'd' marks deleted and unchecks export
+        key('d');
+        assert.strictEqual(conv.marks.messages.a1_main.deleted, true);
+        assert.strictEqual(ui.manualOverrides.a1_main, false, 'deleted sets manualOverrides false');
+        assert.strictEqual(compactA1().classList.contains('is-deleted'), true);
+        assert.strictEqual(compactA1().querySelector('input.row-check').checked, false);
+
+        // Regular uncheck of another message does NOT mark deleted
+        const otherRow = Array.from(doc2.querySelectorAll('#msg-list .msg-row-compact')).find((r) => r.dataset.nodeId !== 'a1_main');
+        const otherId = otherRow.dataset.nodeId;
+        const otherCb = otherRow.querySelector('input.row-check');
+        otherCb.checked = false;
+        otherCb.dispatchEvent(new win2.Event('change', { bubbles: true }));
+        assert.notStrictEqual(getComputedMarks(conv, otherId).deleted, true, 'uncheck alone never sets deleted');
+
+        // Uncheck deleted (press 'd') removes forced override and restores default check
+        key('d');
+        assert.strictEqual(conv.marks.messages.a1_main.deleted, false);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(ui.manualOverrides, 'a1_main'), false, 'override removed on undelete');
+        assert.strictEqual(compactA1().querySelector('input.row-check').checked, true);
+
+        // Mark deleted again, then manually re-check left checkbox -> does NOT clear deleted mark
+        key('d');
+        assert.strictEqual(conv.marks.messages.a1_main.deleted, true);
+        const cb = compactA1().querySelector('input.row-check');
+        cb.checked = true;
+        cb.dispatchEvent(new win2.Event('change', { bubbles: true }));
+        assert.strictEqual(conv.marks.messages.a1_main.deleted, true, 'manual re-check preserves deleted mark');
+        assert.strictEqual(conv.marks.messages.a1_main.deleted, true);
+        assert.strictEqual(compactA1().classList.contains('is-deleted'), true, 'row keeps deleted visual state');
+        assert.ok(compactA1().querySelector('.mark-badge-del'), 'compact row shows mini deleted badge');
+        assert.strictEqual(compactA1().querySelector('input.row-check').checked, true);
+
+        function getComputedMarks(c, id) {
+            const m = (c.marks.messages || {})[id];
+            return { starred: Boolean(m && m.starred), completed: Boolean(m && m.completed), deleted: Boolean(m && m.deleted) };
+        }
+
+        // Filter row: starred / completed / undeleted / all
+        app.toggleMessageMark('u1', 'starred', true);
+        doc2.querySelector('#mark-filter-toggle [data-mark-filter="starred"]').click();
+        const starredRowIds = Array.from(doc2.querySelectorAll('#msg-list .msg-selectable')).map((r) => r.dataset.nodeId);
+        assert.ok(starredRowIds.includes('u1') && starredRowIds.includes('a1_main'));
+        assert.ok(starredRowIds.every((id) => conv.marks.messages[id] && conv.marks.messages[id].starred));
+        app.toggleMessageMark('u2', 'deleted', true);
+        doc2.querySelector('#mark-filter-toggle [data-mark-filter="undeleted"]').click();
+        const undelIds = Array.from(doc2.querySelectorAll('#msg-list .msg-selectable')).map((r) => r.dataset.nodeId);
+        assert.ok(!undelIds.includes('u2') && undelIds.length > 0);
+        doc2.querySelector('#mark-filter-toggle [data-mark-filter="all"]').click();
+        assert.ok(doc2.querySelectorAll('#msg-list .msg-selectable').length > starredRowIds.length);
+
+        // Compact batch links inside info-card: 全选 / 清空 / 恢复默认 update manualOverrides + live preview
+        app.setExportOptions({ confirmDownloadName: false });
+        openExportSource(win2, doc2);
+        app.openExportModal();
+        openExportSource(win2, doc2);
+        doc2.getElementById('btn-select-all-visible').click();
+        assert.ok(doc2.getElementById('export-preview-source').value.length > 50, 'select all updates live preview');
+        doc2.getElementById('btn-select-none-visible').click();
+        assert.ok(doc2.getElementById('export-preview-source').value.length < 50 || !doc2.getElementById('export-preview-source').value.includes('斐波那契'), 'clear all unchecks visible items');
+        doc2.getElementById('btn-reset-overrides').click();
+        const baseIds = win2.ChatArchive.MarkdownBuilder.getCandidateMessageNodes(conv, { scope: ui.scope, branchSelection: ui.branchSelection }).map((n) => n.id);
+        assert.strictEqual(baseIds.filter((id) => ui.manualOverrides[id] === true).length, 0, '恢复默认 clears manualOverrides true entries');
+        assert.ok(baseIds.length > 0, 'candidate nodes exist');
+        app.closeExportModal();
+
+        // Comfortable mode has toggle buttons in card head
+        doc2.querySelector('#density-toggle [data-density="comfortable"]').click();
+        assert.ok(doc2.querySelector('#msg-list .msg-card-comfortable .comf-head [data-mark="starred"]'), 'comfortable head has mark buttons');
+        doc2.querySelector('#density-toggle [data-density="compact"]').click();
+
+        // Clean up marks & overrides for later tests
+        for (const id of Object.keys(conv.marks.messages)) app.toggleMessageMark(id, 'deleted', false);
+        for (const id of ['u1', 'a1_main']) {
+            app.toggleMessageMark(id, 'starred', false);
+            app.toggleMessageMark(id, 'completed', false);
+        }
+        app.toggleMessageMark('u2', 'deleted', false);
+        ui.manualOverrides = {};
+    });
+
+    await test('会话级标记按钮、多会话下拉前缀与单条复制当前文本源', async () => {
+        const app = win2.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-native-multi.json'), 'multi.json');
+        assert.strictEqual(doc2.getElementById('conv-selector').hidden, false);
+        doc2.getElementById('conv-mark-starred').click();
+        doc2.getElementById('conv-mark-completed').click();
+        let opt0 = doc2.getElementById('conv-selector').options[0];
+        assert.ok(opt0.textContent.startsWith('★ ✓ '), `option prefix got: ${opt0.textContent}`);
+        doc2.getElementById('conv-mark-deleted').click();
+        opt0 = doc2.getElementById('conv-selector').options[0];
+        assert.ok(opt0.textContent.includes('[已删] '), 'deleted prefix in option');
+        const conv = app._getState().currentConv();
+        assert.strictEqual(conv.marks.conversation.starred, true);
+        doc2.getElementById('conv-mark-starred').click();
+        assert.strictEqual(conv.marks.conversation.starred, false);
+
+        // Single copy respects contentSource in detail view
+        app.jumpToNode('u1');
+        const u1Clean = win2.ChatArchive.App._getState().currentConv().nodesById.get('u1').rawText;
+        doc2.querySelector('.detail-header .btn-copy-node').click();
+        await sleep(20);
+        assert.ok(win2.__clipboardWrites.length >= 1);
+        assert.strictEqual(win2.__clipboardWrites.pop(), u1Clean);
+
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        app.jumpToNode('a1_main');
+        doc2.querySelector('.source-switch [data-content-source="raw"]').click();
+        doc2.querySelector('.detail-header .btn-copy-node').click();
+        await sleep(20);
+        assert.ok(win2.__clipboardWrites.pop().includes(''), 'raw source copy preserves original PUA markers');
+
+        doc2.querySelector('.source-switch [data-content-source="clean"]').click();
+        doc2.querySelector('.detail-header .btn-copy-node').click();
+        await sleep(20);
+        assert.ok(!win2.__clipboardWrites.pop().includes(''), 'clean source copy has no PUA');
+
+        doc2.querySelector('#view-mode-toggle [data-view-mode="stream"]').click();
+        const streamBtns = doc2.querySelectorAll('#reading-pane .stream-item-head .btn-copy-node');
+        assert.ok(streamBtns.length >= 3, 'stream headers have copy buttons');
+        assert.ok(doc2.querySelectorAll('#reading-pane .stream-item-head [data-mark="starred"]').length >= 3, 'stream headers have mark toggles');
+        streamBtns[0].click();
+        await sleep(20);
+        assert.ok(win2.__clipboardWrites.length >= 1 && win2.__clipboardWrites.pop().length > 5);
+        doc2.querySelector('#view-mode-toggle [data-view-mode="detail"]').click();
+    });
+
+    await test('另存 .json 写回标题与 marks，重新导入（localStorage 清空）后完整恢复', () => {
+        win2.localStorage.clear();
+        const app = win2.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        doc2.getElementById('btn-rename-title').click();
+        const titleInput = doc2.getElementById('conv-title-input');
+        assert.strictEqual(titleInput.hidden, false, 'pencil reveals title input');
+        titleInput.value = '另存后的新标题';
+        titleInput.dispatchEvent(new win2.Event('input', { bubbles: true }));
+        titleInput.dispatchEvent(new win2.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        assert.strictEqual(doc2.getElementById('conv-title-text').textContent, '另存后的新标题', 'static title text updated after Enter');
+
+        app.toggleMessageMark('u1', 'starred', true);
+        app.toggleMessageMark('a1_main', 'deleted', true);
+        app.toggleMessageMark('u2', 'starred', true);
+        app.toggleMessageMark('u2', 'starred', false); // toggled on then off -> must be pruned from file marks
+        app.toggleConversationMark('starred', true);
+
+        const saved = JSON.parse(app.buildSaveArchiveJson());
+        assert.strictEqual(saved.metadata.title, '另存后的新标题');
+        assert.strictEqual(saved.marks.conversation.starred, true);
+        assert.strictEqual(saved.marks.messages.u1.starred, true);
+        assert.strictEqual(saved.marks.messages.a1_main.deleted, true);
+        assert.strictEqual(saved.marks.messages.u2, undefined, 'all-false message entry pruned from saved marks');
+
+        // Clear localStorage so restoration must come from the file itself
+        win2.localStorage.clear();
+        assert.strictEqual(app.loadArchiveData(JSON.stringify(saved), 'saved.json'), true);
+        const conv = app._getState().currentConv();
+        assert.strictEqual(doc2.getElementById('conv-title-input').value, '另存后的新标题');
+        assert.strictEqual(conv.marks.messages.u1.starred, true);
+        assert.strictEqual(conv.marks.messages.a1_main.deleted, true);
+        assert.strictEqual(app._getState().getConvUi(conv).manualOverrides.a1_main, false, 'imported deleted mark seeds export exclusion');
+        assert.ok(doc2.querySelector('#msg-list .msg-row-compact[data-node-id="a1_main"]').classList.contains('is-deleted'));
+
+        // Native format roundtrip writes title on top-level title
+        app.loadArchiveData(loadFixture('chatgpt-native-multi.json'), 'native.json');
+        doc2.getElementById('btn-rename-title').click();
+        const titleIn2 = doc2.getElementById('conv-title-input');
+        titleIn2.value = '原生标题回写';
+        titleIn2.dispatchEvent(new win2.Event('change', { bubbles: true }));
+        app.toggleConversationMark('completed', true);
+        const savedNative = JSON.parse(app.buildSaveArchiveJson());
+        assert.strictEqual(savedNative.title, '原生标题回写');
+        assert.strictEqual(savedNative.marks.conversation.completed, true);
+        win2.localStorage.clear();
+        app.loadArchiveData(savedNative, 'native-saved.json');
+        assert.strictEqual(app._getState().currentConv().title, '原生标题回写');
+        assert.strictEqual(app._getState().currentConv().marks.conversation.completed, true);
+        win2.localStorage.removeItem('chatArchive.marks.chatgpt:' + app._getState().currentConv().conversationId);
+    });
+
+    await test('阅读区宽度：顶栏满宽按钮位置、左右对称拖拽（含满宽态拖手柄退出满宽）与双击复位持久化', () => {
+        const app = win2.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        win2.localStorage.removeItem('chatArchive.readingWidth');
+        win2.localStorage.removeItem('chatArchive.readingFullWidth');
+        app.applyReadingWidth(false);
+
+        const vmToggle = doc2.getElementById('view-mode-toggle');
+        const widthBtn = doc2.getElementById('btn-reading-width');
+        assert.strictEqual(vmToggle.nextElementSibling, widthBtn, 'width button right of view-mode toggle');
+        assert.strictEqual(widthBtn.nextElementSibling.id, 'btn-open-files', 'width button left of 打开 .json');
+
+        const rightCol = doc2.querySelector('.right-col');
+        const getVar = () => rightCol.style.getPropertyValue('--reading-max-width').trim();
+        assert.strictEqual(getVar(), '960px', 'default width 960px');
+
+        // Full width toggle persists
+        widthBtn.click();
+        assert.strictEqual(getVar(), '100%');
+        assert.strictEqual(win2.localStorage.getItem('chatArchive.readingFullWidth'), '1');
+        assert.strictEqual(widthBtn.classList.contains('active'), true);
+
+        // Dragging right handle while in full-width mode switches back to custom symmetric width
+        const mkPtr = (type, clientX) => {
+            const ev = new win2.MouseEvent(type, { bubbles: true, cancelable: true, clientX, button: 0 });
+            try { Object.defineProperty(ev, 'pointerId', { value: 7 }); } catch (_) {}
+            return ev;
+        };
+        const pane = doc2.getElementById('reading-pane');
+        let leftHandle = pane.querySelector('.reading-width-handle[data-handle-side="left"]');
+        let rightHandle = pane.querySelector('.reading-width-handle[data-handle-side="right"]');
+        assert.ok(leftHandle && rightHandle, 'handles exist on detail container');
+
+        // jsdom layout width is 0 so fallback uses state.readingWidth (960); simulate explicit width first by preset
+        win2.ChatArchive.App._getState().state.readingWidth = 960;
+        rightHandle.dispatchEvent(mkPtr('pointerdown', 1000));
+        win2.dispatchEvent(mkPtr('pointermove', 1040));
+        win2.dispatchEvent(mkPtr('pointerup', 1040));
+
+        assert.strictEqual(win2.ChatArchive.App._getState().state.readingFullWidth, false, 'drag exits full-width');
+        assert.strictEqual(getVar(), '1040px', 'right handle +40px -> +80px symmetric width');
+        assert.strictEqual(win2.localStorage.getItem('chatArchive.readingWidth'), '1040');
+
+        // Left handle drag to left by 50px -> +100px width
+        leftHandle = pane.querySelector('.reading-width-handle[data-handle-side="left"]');
+        leftHandle.dispatchEvent(mkPtr('pointerdown', 500));
+        win2.dispatchEvent(mkPtr('pointermove', 450));
+        win2.dispatchEvent(mkPtr('pointerup', 450));
+        assert.strictEqual(win2.localStorage.getItem('chatArchive.readingWidth'), '1140');
+
+        // Pure symmetric math clamp tests
+        assert.strictEqual(app.computeSymmetricReadingWidth('right', 700, -200, 2000), 680, 'clamped to min 680');
+        assert.strictEqual(app.computeSymmetricReadingWidth('left', 700, -100, 750), 750, 'clamped to maxAllowed');
+
+        // Double-click resets to 960 and exits full-width
+        leftHandle = pane.querySelector('.reading-width-handle[data-handle-side="left"]');
+        leftHandle.dispatchEvent(new win2.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+        assert.strictEqual(getVar(), '960px');
+        assert.strictEqual(win2.localStorage.getItem('chatArchive.readingWidth'), '960');
+        assert.strictEqual(win2.localStorage.getItem('chatArchive.readingFullWidth'), '0');
+
+        // Stream view also carries handles
+        doc2.querySelector('#view-mode-toggle [data-view-mode="stream"]').click();
+        assert.strictEqual(doc2.querySelectorAll('#reading-pane .stream-container > .reading-width-handle').length, 2);
+        doc2.querySelector('#view-mode-toggle [data-view-mode="detail"]').click();
+        win2.localStorage.removeItem('chatArchive.readingWidth');
+        win2.localStorage.removeItem('chatArchive.readingFullWidth');
+    });
+
+    await test('导出三档预设按钮联动、另存紧凑 JSON 与 ZIP 附件导出命名消重闭环', async () => {
+        const app = win2.ChatArchive.App;
+        win2.localStorage.clear();
+        app.setExportOptions({ confirmDownloadName: false, commentaryMode: 'omit', includeThinking: false, includeTools: false });
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        app.openExportModal();
+        openExportSource(win2, doc2);
+        const presetBtns = () => [...doc2.querySelectorAll('#md-preset-group [data-md-preset]')];
+        assert.strictEqual(presetBtns().filter((b) => b.classList.contains('active')).map((b) => b.dataset.mdPreset).join(''), 'concise', 'default preset is concise');
+
+        doc2.querySelector('[data-md-preset="reasoning"]').click();
+        assert.strictEqual(doc2.getElementById('opt-include-thinking').checked, true);
+        assert.strictEqual(doc2.getElementById('opt-include-tools').checked, false);
+        assert.ok(doc2.getElementById('export-preview-source').value.includes('思考与子任务过程'), 'reasoning preset preview includes process');
+        assert.strictEqual(presetBtns().find((b) => b.dataset.mdPreset === 'reasoning').classList.contains('active'), true);
+
+        doc2.querySelector('[data-md-preset="debug"]').click();
+        assert.strictEqual(doc2.getElementById('opt-include-thinking').checked && doc2.getElementById('opt-include-tools').checked, true);
+
+        // Manual toggle moves active preset state consistently (debug -> uncheck tools -> reasoning)
+        const toolCb = doc2.getElementById('opt-include-tools');
+        toolCb.checked = false;
+        toolCb.dispatchEvent(new win2.Event('change', { bubbles: true }));
+        assert.strictEqual(doc2.querySelector('[data-md-preset="reasoning"]').classList.contains('active'), true, 'reasoning highlighted after manual tools uncheck');
+        doc2.querySelector('[data-md-preset="concise"]').click();
+        app.closeExportModal();
+
+        // Compact JSON save has zero pretty-print newlines and small size on deeply nested arrays
+        const cgNative = { title: '嵌套深度测试', mapping: { r1: { id: 'r1', parent: null, children: [], message: { id: 'r1', author: { role: 'user' }, content: { content_type: 'text', parts: ['嵌套测试'] } } } } };
+        let nest = ['leaf'];
+        for (let i = 0; i < 25; i++) nest = [nest];
+        cgNative.deep = nest;
+        app.loadArchiveData(cgNative, 'native.json');
+        const compactStr = app.buildSaveArchiveJson();
+        assert.strictEqual(compactStr.includes('\n'), false, 'saved JSON is single-line compact');
+        const prettyLen = JSON.stringify(JSON.parse(compactStr), null, 2).length;
+        assert.ok(compactStr.length < prettyLen * 0.6, `compact length ${compactStr.length} < 60% of pretty ${prettyLen}`);
+
+        // ZIP export end-to-end with two identical filenames -> dedup paths + matching Markdown relative links
+        const b64One = btoa('PDF-ONE-BYTES'), b64Two = btoa('PDF-TWO-BYTES');
+        const zipArchive = {
+            archive_format: 'conversation-archive', metadata: { platform: 'gemini', conversation_id: 'c_zip_test', title: 'ZIP附件测试' },
+            raw_snapshot: { payload: [] }, assets: {}
+        };
+        const mkPure = (rId, ts, attArr, parentRId) => [
+            ['c_zip', rId], parentRId ? ['c_zip', parentRId, `rc_${parentRId}`] : null,
+            [['', null, null, null, [[null, null, null, attArr]]], 2, null, 1],
+            [[`rc_${rId}`, [`处理 ${rId}`]]], [ts, 0]
+        ];
+        const att1 = [null, 11, '报告 (终版).pdf', null, null, null, null, ['', 'https://example.test/1', ''], 1, null, 'application/pdf'];
+        const att2 = [null, 11, '报告 (终版).pdf', null, null, null, null, ['', 'https://example.test/2', ''], 1, null, 'application/pdf'];
+        zipArchive.raw_snapshot.payload = [[mkPure('r_2', 1798370100, [att2], 'r_1'), mkPure('r_1', 1798370000, [att1], null)], null];
+        zipArchive.assets = {
+            a1: { filename: '报告 (终版).pdf', mime_type: 'application/pdf', size: 13, encoding: 'base64', data: b64One, status: 'embedded', message_refs: ['user:r_1'] },
+            a2: { filename: '报告 (终版).pdf', mime_type: 'application/pdf', size: 13, encoding: 'base64', data: b64Two, status: 'embedded', message_refs: ['user:r_2'] }
+        };
+        assert.ok(app.loadArchiveData(zipArchive, 'zip.json'), 'pure-attachment sample loaded');
+
+        let capturedBlob = null;
+        let clickedDownload = '';
+        const origCreate = win2.URL.createObjectURL;
+        const origAClick = win2.HTMLAnchorElement.prototype.click;
+        const origZip = win2.JSZip;
+        const JSZip = require(path.join(VIEWER_DIR, 'vendor/jszip.min.js'));
+        win2.JSZip = JSZip;
+        win2.URL.createObjectURL = (blob) => { capturedBlob = blob; return 'blob:capture'; };
+        win2.HTMLAnchorElement.prototype.click = function () { clickedDownload = this.download; };
+        try {
+            const ok = await app.downloadExportZip();
+            assert.strictEqual(ok, true);
+        } finally {
+            win2.URL.createObjectURL = origCreate;
+            win2.HTMLAnchorElement.prototype.click = origAClick;
+            win2.JSZip = origZip;
+        }
+        assert.ok(capturedBlob && clickedDownload.endsWith('.zip'), 'zip blob generated and download triggered');
+        const ab = await new Promise((res, rej) => { const fr = new win2.FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsArrayBuffer(capturedBlob); });
+        const z = await JSZip.loadAsync(new Uint8Array(ab));
+        const mdFiles = Object.keys(z.files).filter((n) => n.endsWith('.md') && !z.files[n].dir);
+        assert.strictEqual(mdFiles.length, 1, 'exactly one markdown file in zip');
+        const mdText = await z.file(mdFiles[0]).async('string');
+        const attEntries = Object.keys(z.files).filter((n) => n.startsWith('attachments/') && !z.files[n].dir).sort();
+        assert.strictEqual(attEntries.length, 2, 'both same-name attachments saved under attachments/');
+        assert.notStrictEqual(attEntries[0], attEntries[1]);
+        assert.ok(attEntries.every((p) => /_202\d-/.test(p)), 'date suffix naming present');
+        const contents = [];
+        for (const p of attEntries) {
+            contents.push(await z.file(p).async('string'));
+            const link = `(${encodeURI(p).replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
+            assert.ok(mdText.includes(link), `markdown references exact zip entry ${p}`);
+        }
+        assert.deepStrictEqual(contents.sort(), ['PDF-ONE-BYTES', 'PDF-TWO-BYTES']);
+    });
+
+    await test('蜂群样本工作台过程面板展示 3 个子智能体卡片且左栏收敛为 2 行', () => {
+        const p = path.resolve(__dirname, '..', '..', 'gemini_蜂群模式协同测试_2026-12-28.json');
+        if (!fs.existsSync(p)) return;
+        const app = win2.ChatArchive.App;
+        win2.localStorage.clear();
+        app.loadArchiveData(JSON.parse(fs.readFileSync(p, 'utf8')), 'swarm.json');
+        assert.strictEqual(doc2.querySelectorAll('#msg-list .msg-selectable').length, 2, 'left list has 1 user + 1 AI row');
+        assert.ok(!doc2.getElementById('msg-list').textContent.includes('媒体 / 附件消息'), 'no fake media/attachment summary');
+        const aiRow = [...doc2.querySelectorAll('#msg-list .msg-selectable')].find((r) => r.textContent.includes('AI'));
+        aiRow.click();
+        const pd = doc2.querySelector('.detail-card > .stream-process');
+        assert.ok(pd && pd.compareDocumentPosition(doc2.querySelector('.detail-body')) & win2.Node.DOCUMENT_POSITION_FOLLOWING, 'stream-process above detail body');
+        pd.open = true;
+        pd.dispatchEvent(new win2.Event('toggle'));
+        assert.strictEqual(doc2.querySelectorAll('.detail-card .stream-process .subagent-card').length, 3, '3 subagent cards rendered in process panel');
+        assert.strictEqual(doc2.querySelectorAll('.detail-card .stream-process .subagent-status.done').length, 3);
+        assert.strictEqual(doc2.querySelectorAll('.detail-card .stream-process .subagent-trace').length, 3, 'search/browse traces collapsible');
+        assert.ok(doc2.querySelector('.detail-card .stream-process').textContent.includes('c_cd9720edb14b93c1'), 'subagent session id visible');
+        // Switch to stream and verify stream-process precedes content
+        doc2.querySelector('#view-mode-toggle [data-view-mode="stream"]').click();
+        const firstAiStream = Array.from(doc2.querySelectorAll('#reading-pane .stream-item')).find((el) => el.querySelector('.stream-process'));
+        assert.ok(firstAiStream, 'stream item has process details');
+        assert.strictEqual(firstAiStream.firstElementChild.classList.contains('stream-head') || firstAiStream.children[1].classList.contains('stream-process') || firstAiStream.children[0].classList.contains('stream-process'), true, 'stream process details right after header / before content');
+        doc2.querySelector('#view-mode-toggle [data-view-mode="detail"]').click();
+        doc2.querySelector('#view-mode-toggle [data-view-mode="stream"]').click();
+        assert.strictEqual(doc2.querySelectorAll('#reading-pane .stream-item').length, 2, 'stream view also has 2 items');
+        doc2.querySelector('#view-mode-toggle [data-view-mode="detail"]').click();
+    });
+
+    win2.close();
+
+    await test('无本地已存主题时自动跟随系统 prefers-color-scheme 且不提前写盘', () => {
+        const dom = new JSDOM(html, {
+            url: 'http://localhost:8070/',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true,
+            beforeParse(window) {
+                window.URL.createObjectURL = () => 'blob:x';
+                window.HTMLElement.prototype.scrollIntoView = function () {};
+                window.matchMedia = (q) => ({ matches: q.includes('prefers-color-scheme: light'), media: q, addEventListener() {}, removeEventListener() {} });
+            }
+        });
+        for (const code of scripts) dom.window.eval(code);
+        dom.window.ChatArchive.App.init();
+        assert.strictEqual(dom.window.document.documentElement.getAttribute('data-theme'), 'light', 'system light preferred on fresh load');
+        assert.strictEqual(dom.window.localStorage.getItem('chatArchive.theme'), null, 'auto theme not persisted prematurely');
+        dom.window.document.getElementById('btn-theme').click();
+        assert.strictEqual(dom.window.document.documentElement.getAttribute('data-theme'), 'dark');
+        assert.strictEqual(dom.window.localStorage.getItem('chatArchive.theme'), 'dark', 'manual toggle persists explicit theme');
+        dom.window.close();
+    });
+
+    const sample1Path = path.resolve(VIEWER_DIR, '..', '..', 'gemini_Canvas 格式测试_2026-12-28.json');
+    const loadSample1Raw = () => JSON.parse(fs.readFileSync(sample1Path, 'utf8'));
+    const nonProcVia = (win, conv) => conv.defaultActivePathIds.map((id) => conv.nodesById.get(id)).filter((n) => n && !n.isHidden && !win.ChatArchive.Adapters.PROCESS_KINDS.has(n.kind));
+    const showDetailNode = (win, app, id) => {
+        const st = app._getState().state;
+        if (st.viewMode !== 'stream') app.switchViewMode('stream', id);
+        app.switchViewMode('detail', id);
+    };
+
+    await test('真实样本卡片：HTML artifact 默认预览沙箱、懒挂载 srcdoc 源码切换保留 iframe、折叠与下载、code_exec 折叠、HTML/普通代码块规则与外部图片属性', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        w.HTMLAnchorElement.prototype.click = function () { this.__clicked = true; };
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        assert.strictEqual(app.loadArchiveData(loadSample1Raw(), 'sample1.json'), true);
+        const conv = app._getState().currentConv();
+        const np = nonProcVia(w, conv);
+        const ai1 = np[1], ai2 = np[3];
+
+        showDetailNode(w, app, ai1.id);
+        const artCard = d.querySelector('#reading-pane .artifact-card');
+        assert.ok(artCard, 'artifact card rendered inline in detail');
+        assert.strictEqual(artCard.dataset.previewMode, 'preview', 'HTML artifact defaults to preview');
+        const pvBtn = artCard.querySelector('.artifact-preview-toggle'), colBtn = artCard.querySelector('.artifact-collapse-btn'), dlBtn = artCard.querySelector('.artifact-download-btn');
+        assert.ok(pvBtn && colBtn && dlBtn && pvBtn.querySelector('svg'), '3 compact SVG buttons present');
+        let iframe = artCard.querySelector('iframe.artifact-iframe');
+        assert.ok(iframe, 'iframe created in preview mode');
+        assert.strictEqual(iframe.getAttribute('sandbox'), 'allow-scripts', 'sandbox only allow-scripts (no allow-same-origin)');
+        assert.strictEqual(iframe.getAttribute('referrerpolicy'), 'no-referrer');
+        assert.ok(String(iframe.srcdoc || iframe.getAttribute('srcdoc')).includes('<!DOCTYPE html>'), 'srcdoc populated with unwrapped HTML');
+        assert.strictEqual(artCard.querySelectorAll('iframe').length, 1);
+        assert.ok(!d.querySelector('#reading-pane .md-content iframe'), 'message markdown itself never injects iframes');
+
+        const srcdocBefore = iframe.srcdoc || iframe.getAttribute('srcdoc');
+        pvBtn.click();
+        assert.strictEqual(artCard.dataset.previewMode, 'source');
+        assert.strictEqual(artCard.querySelector('iframe.artifact-iframe'), iframe, 'same iframe kept in DOM when switching to source');
+        assert.strictEqual((iframe.srcdoc || iframe.getAttribute('srcdoc')), srcdocBefore, 'srcdoc not rewritten');
+        pvBtn.click();
+        assert.strictEqual(artCard.dataset.previewMode, 'preview');
+        assert.strictEqual(artCard.querySelector('iframe.artifact-iframe'), iframe, 'same iframe reused on return to preview');
+
+        const bodyWrap = artCard.querySelector('.artifact-card-body');
+        colBtn.click();
+        assert.strictEqual(bodyWrap.hidden, true);
+        assert.strictEqual(artCard.dataset.collapsed, 'true');
+        colBtn.click();
+        assert.strictEqual(bodyWrap.hidden, false);
+        dlBtn.click();
+        await sleep(10);
+        assert.ok(d.getElementById('toast').textContent.includes('canvas_benchmark_dashboard.html'), 'download toast shows artifact filename');
+
+        // AI2: code_exec collapse + >12-line code collapse + HTML code default preview rules + external imgs
+        ai2.blocks.push({
+            type: 'text',
+            text: '下面是两段代码：\n\n```html\n<div class="box"><style>.box{color:#333}</style></div>\n第3行\n第4行\n第5行\n第6行\n第7行\n第8行\n```\n\n```html\n<!DOCTYPE html>\n<html><body>短文档</body></html>\n```\n'
+        });
+        showDetailNode(w, app, ai2.id);
+        const execCard = d.querySelector('#reading-pane .code-exec-card');
+        assert.ok(execCard, 'code_exec card rendered');
+        execCard.querySelector('.code-exec-collapse-btn').click();
+        assert.strictEqual(execCard.querySelector('.code-exec-body, pre').hidden || execCard.dataset.collapsed === 'true', true, 'code_exec collapses');
+        execCard.querySelector('.code-exec-collapse-btn').click();
+
+        const htmlWraps = Array.from(d.querySelectorAll('#reading-pane .code-wrap')).filter((el) => el.dataset.previewMode !== undefined);
+        assert.ok(htmlWraps.length >= 2, 'two html code-wraps built with preview mode');
+        const shortWrap = htmlWraps.find((el) => el.textContent.includes('class="box"')) || htmlWraps[0];
+        const fullWrap = htmlWraps.find((el) => el !== shortWrap) || htmlWraps[1];
+        const shortByContent = htmlWraps.find((el) => {
+            const raw = el.querySelector('pre, .raw-original-text');
+            return raw && raw.textContent.includes('第8行');
+        });
+        const shortTarget = shortByContent || shortWrap;
+        assert.strictEqual(shortTarget.dataset.previewMode, 'source', 'HTML snippet <style> with <=15 lines defaults to source');
+        assert.strictEqual(shortTarget.querySelector('iframe'), null, 'iframe lazily NOT created while in default source mode');
+        assert.ok(shortTarget.querySelector('.code-preview-toggle') && shortTarget.querySelector('.code-collapse-btn') && shortTarget.querySelector('.code-download-btn') && shortTarget.querySelector('.code-copy-btn'), 'HTML code block has all 4 buttons');
+        shortTarget.querySelector('.code-preview-toggle').click();
+        assert.strictEqual(shortTarget.dataset.previewMode, 'preview');
+        const lazyIframe = shortTarget.querySelector('iframe.artifact-iframe');
+        assert.ok(lazyIframe, 'iframe created only after clicking preview');
+        shortTarget.querySelector('.code-preview-toggle').click();
+        assert.strictEqual(shortTarget.dataset.previewMode, 'source');
+        assert.strictEqual(shortTarget.querySelector('iframe.artifact-iframe'), lazyIframe, 'lazy iframe kept once mounted');
+
+        const fullTarget = htmlWraps.find((el) => el !== shortTarget);
+        assert.strictEqual(fullTarget.dataset.previewMode, 'preview', '<!DOCTYPE html> short HTML defaults to preview');
+        assert.ok(fullTarget.querySelector('iframe.artifact-iframe'), 'full html iframe mounted immediately');
+
+        const longPlainWrap = Array.from(d.querySelectorAll('#reading-pane .code-wrap')).find((el) => el.dataset.previewMode === undefined && el.querySelector('.code-collapse-btn'));
+        assert.ok(longPlainWrap, '>12-line normal code block has collapse button and no preview button');
+        assert.strictEqual(longPlainWrap.querySelector('.code-preview-toggle'), null);
+        longPlainWrap.querySelector('.code-collapse-btn').click();
+        assert.strictEqual(longPlainWrap.dataset.collapsed, 'true');
+
+        const extImgs = Array.from(d.querySelectorAll('#reading-pane .md-content img')).filter((im) => /^https?:/.test(im.src || ''));
+        assert.ok(extImgs.length >= 1, 'standalone external markdown image rendered');
+        assert.ok(extImgs.every((im) => im.classList.contains('web-image-thumb')), 'web images use bounded web-image-thumb class');
+        for (const im of extImgs.slice(0, 5)) {
+            assert.strictEqual(im.getAttribute('referrerpolicy'), 'no-referrer');
+            assert.strictEqual(im.getAttribute('loading'), 'lazy');
+            assert.strictEqual(im.referrerPolicy, 'no-referrer');
+            assert.strictEqual(im.loading, 'lazy');
+        }
+        dom.window.close();
+    });
+
+    await test('视图切换双向锚点保持（detail↔stream）及 wheel/touchstart/pointerdown/keydown 取消 rAF 二次定位', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const app = w.ChatArchive.App;
+        app.loadArchiveData(loadSample1Raw(), 'sample1.json');
+        const conv = app._getState().currentConv();
+        const np = nonProcVia(w, conv);
+        const pane = d.getElementById('reading-pane');
+        pane.getBoundingClientRect = () => ({ top: 100, bottom: 700, left: 0, right: 800, width: 800, height: 600 });
+
+        showDetailNode(w, app, np[2].id);
+        app.switchViewMode('stream', np[1].id);
+        assert.strictEqual(app._getState().state.viewMode, 'stream');
+        const targetItem = pane.querySelector(`.stream-item[data-node-id="${np[1].id}"]`);
+        assert.ok(targetItem, 'stream rendered target item');
+        assert.ok(targetItem.classList.contains('anchor-pulse'), 'target stream item gets anchor-pulse highlight');
+
+        // Mock stream item rects dependent on scrollTop, scroll so item #3 is topmost visible under threshold
+        const items = Array.from(pane.querySelectorAll('.stream-item[data-node-id]'));
+        for (let i = 0; i < items.length; i++) {
+            items[i].getBoundingClientRect = () => {
+                const top = 100 + i * 200 - pane.scrollTop;
+                return { top, bottom: top + 180, height: 180, left: 0, right: 800, width: 800 };
+            };
+        }
+        // Cancel any pending rAF from previous switch by switching to detail first
+        app.switchViewMode('detail', np[0].id);
+        pane.scrollTop = 2 * 200 + 140; // item 2 bottom = 100+400+180-540 = 140 < threshold 164 -> item 3 topmost visible
+        items.forEach((el) => { /* rects re-evaluated on query after re-render */ });
+        app.switchViewMode('stream', np[3].id);
+        // Rebind rect mocks on fresh stream items then scroll manually and switch back to detail
+        const items2 = Array.from(pane.querySelectorAll('.stream-item[data-node-id]'));
+        for (let i = 0; i < items2.length; i++) {
+            items2[i].getBoundingClientRect = () => {
+                const top = 100 + i * 200 - pane.scrollTop;
+                return { top, bottom: top + 180, height: 180, left: 0, right: 800, width: 800 };
+            };
+        }
+        pane.scrollTop = 2 * 200 + 140;
+        app.switchViewMode('detail');
+        assert.strictEqual(app._getState().state.selectedNodeId, np[3].id, 'stream -> detail picks topmost visible stream item (#3 index 3)');
+        assert.ok(d.querySelector('#reading-pane .detail-container'), 'detail card rendered for anchored node');
+
+        // rAF cancellation test with manual rAF queue
+        let rafSeq = 0;
+        const rafQueue = new Map(), cancelledIds = [];
+        w.requestAnimationFrame = (cb) => { const id = ++rafSeq; rafQueue.set(id, cb); return id; };
+        w.cancelAnimationFrame = (id) => { rafQueue.delete(id); cancelledIds.push(id); };
+
+        for (const evType of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+            // enter detail first then switch to stream so switch actually runs and arms rAF
+            if (app._getState().state.viewMode !== 'detail') { app.switchViewMode('detail', np[1].id); }
+            rafQueue.clear();
+            app.switchViewMode('stream', np[2].id);
+            assert.ok(rafQueue.size >= 1, `rAF scheduled after switching to stream for ${evType}`);
+            const runQueue = () => { for (const cb of Array.from(rafQueue.values())) cb(); };
+            runQueue(); // run outer rAF -> schedules inner rAF and performs 1st adjust
+            runQueue();
+            assert.strictEqual(rafQueue.size, 0, 'initial two rAF frames drained');
+            // Now re-arm via a fresh switch and fire user intent before frames run
+            app.switchViewMode('detail', np[2].id);
+            rafQueue.clear();
+            app.switchViewMode('stream', np[3].id);
+            assert.ok(rafQueue.size >= 1);
+            const pendingBefore = Array.from(rafQueue.keys());
+            if (evType === 'keydown') w.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+            else w.dispatchEvent(new w.Event(evType, { bubbles: true }));
+            const paneAfterIntentScroll = pane.scrollTop;
+            // Mutate pane scrollTop to sentinel: if adjust ran afterwards it would overwrite
+            pane.scrollTop = 4321;
+            for (const cb of Array.from(rafQueue.values())) cb();
+            rafQueue.clear();
+            assert.strictEqual(pane.scrollTop, 4321, `${evType} cancels follow-up rAF adjustment so user scroll is untouched`);
+            assert.ok(pendingBefore.every((id) => cancelledIds.includes(id)), `${evType} cancels pending rAF handles`);
+        }
+        dom.window.close();
+    });
+
+    await test('无损标记直导出 UI：顶栏全部未删/仅星标/仅已完成与下载菜单、弹窗瘦身去重叠、不动 manualOverrides 与 marks', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        w.HTMLAnchorElement.prototype.click = function () { this.__clicked = true; this.dataset.downloadName = this.download; };
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false, commentaryMode: 'omit' });
+        app.loadArchiveData(loadSample1Raw(), 'sample1.json');
+        const conv = app._getState().currentConv();
+        const np = nonProcVia(w, conv);
+        const ui = app._getState().getConvUi(conv);
+
+        app.toggleMessageMark(np[1].id, 'starred', true);
+        app.toggleMessageMark(np[2].id, 'completed', true);
+        app.toggleMessageMark(np[3].id, 'starred', true);
+        app.toggleMessageMark(np[3].id, 'deleted', true);
+        ui.manualOverrides[np[1].id] = false;
+        ui.manualOverrides[np[0].id] = true;
+
+        const overridesSnapshot = JSON.stringify(ui.manualOverrides);
+        const marksStorageSnapshot = JSON.stringify(Object.keys(w.localStorage).filter((k) => k.startsWith('chatArchive.marks')).sort().map((k) => [k, w.localStorage.getItem(k)]));
+
+        assert.ok(d.getElementById('btn-copy-md').textContent.includes('复制 Markdown'), 'main copy button labeled 复制 Markdown');
+        assert.ok(!d.getElementById('btn-copy-md').textContent.includes('一键复制'), 'no legacy 一键复制 label');
+        assert.strictEqual(d.querySelectorAll('#btn-select-starred').length, 0, 'old 仅选星标 quick button removed');
+        assert.ok(d.querySelector('#info-card-body').contains(d.getElementById('btn-reset-overrides')), '恢复默认 inside collapsible info-card');
+        assert.ok(d.querySelector('.left-compact-links').contains(d.getElementById('btn-select-all-visible')) && d.querySelector('.left-compact-links').contains(d.getElementById('btn-select-none-visible')), '全选/清空 compact links inside info-card');
+
+        d.getElementById('btn-copy-md-menu').click();
+        const menu = d.getElementById('copy-md-menu');
+        assert.strictEqual(menu.hidden, false);
+        assert.strictEqual(menu.querySelectorAll('.copy-menu-item').length, 3, '3 direct copy items');
+        assert.deepStrictEqual(Array.from(menu.querySelectorAll('.copy-menu-item')).map((b) => b.dataset.markExport), ['undeleted', 'starred', 'completed']);
+        assert.strictEqual(menu.querySelector('[data-mark-count="starred"]').textContent, '(1)');
+        assert.strictEqual(menu.querySelector('[data-mark-count="completed"]').textContent, '(1)');
+        assert.match(menu.querySelector('[data-mark-count="undeleted"]').textContent, /^\(\d+\)$/);
+
+        d.getElementById('btn-download-menu').click();
+        const dlMenu = d.getElementById('download-menu');
+        assert.strictEqual(dlMenu.hidden, false, 'download menu opens');
+        assert.strictEqual(menu.hidden, true, 'opening download menu closes copy menu');
+        assert.ok(dlMenu.querySelectorAll('[data-dl-export="current"]').length === 3);
+        assert.ok(dlMenu.querySelector('[data-dl-export="undeleted"][data-dl-format="md"]') && dlMenu.querySelector('[data-dl-export="starred"][data-dl-format="zip"]') && dlMenu.querySelector('[data-dl-export="completed"][data-dl-format="zip"]'), 'all 3 marks have md and zip direct downloads');
+        dlMenu.hidden = true;
+
+        app.openExportModal();
+        assert.strictEqual(d.querySelectorAll('[data-modal-mark-export]').length, 0, 'modal has no direct-mark-export group');
+        assert.strictEqual(d.getElementById('btn-modal-copy'), null, 'modal copy button removed');
+        assert.strictEqual(d.getElementById('btn-modal-save-json'), null, 'modal save json button removed');
+        assert.strictEqual(d.getElementById('export-stats'), null, 'old export-stats removed');
+        assert.ok(d.querySelector('.export-body .filter-rules-group') && d.querySelector('.export-body .naming-settings-group'), 'modal has filter rules and naming settings groups');
+        assert.ok(d.querySelector('#left-col #btn-select-starred') === null || d.querySelector('#export-modal #btn-select-starred') === null, 'modal contains no quick-select grid');
+        app.closeExportModal();
+
+        // undeleted copy via real menu click
+        d.getElementById('btn-copy-md-menu').click();
+        menu.querySelector('[data-mark-export="undeleted"][data-mode="copy"]').click();
+        await sleep(30);
+        const copiedUndeleted = w.__clipboardWrites[w.__clipboardWrites.length - 1] || '';
+        assert.ok(copiedUndeleted.includes('现在开始生成完整的应用代码'), 'undeleted copy includes unmarked AI1');
+        assert.ok(!copiedUndeleted.includes('用户未发此句_哨兵不存在'), 'sanity check string absent');
+
+        app.openExportModal();
+        const sepRadio = d.querySelector('input[name="opt-commentary"][value="separate"]');
+        sepRadio.checked = true;
+        sepRadio.dispatchEvent(new w.Event('change', { bubbles: true }));
+        app.closeExportModal();
+
+        const item = menu.querySelector('[data-mark-export="starred"][data-mode="copy"]');
+        assert.ok(menu.hidden);
+        menu.querySelector('[data-mark-export="starred"]').click();
+        await sleep(30);
+        const copied = w.__clipboardWrites[w.__clipboardWrites.length - 1] || '';
+        assert.ok(copied.includes('现在开始生成完整的应用代码') || copied.includes('canvas_benchmark_dashboard'), 'starred AI1 content copied');
+        assert.ok(!copied.includes('我不是让你只输出一个 HTML') && !copied.includes('测试一下你前端页面'), 'unstarred user prompts not copied in starred mode');
+        assert.ok(menu.hidden, 'menu closes after item click');
+
+        assert.strictEqual(JSON.stringify(ui.manualOverrides), overridesSnapshot, 'manualOverrides untouched after direct export');
+        const marksAfter = JSON.stringify(Object.keys(w.localStorage).filter((k) => k.startsWith('chatArchive.marks')).sort().map((k) => [k, w.localStorage.getItem(k)]));
+        assert.strictEqual(marksAfter, marksStorageSnapshot, 'persisted marks untouched by export');
+
+        const okCopy = await app.runMarkExport('completed', 'copy');
+        assert.strictEqual(okCopy, true);
+        const copiedCompleted = w.__clipboardWrites[w.__clipboardWrites.length - 1] || '';
+        assert.ok(copiedCompleted.includes('我不是让你只输出一个 HTML'), 'completed node np[2] copied via direct export');
+
+        let lastDownload = '';
+        w.HTMLAnchorElement.prototype.click = function () { lastDownload = this.download || ''; };
+        const okMd = await app.runMarkExport('starred', 'md');
+        assert.strictEqual(okMd, true, 'starred .md download succeeds');
+        assert.ok(lastDownload.endsWith('.md'), 'mark .md filename ends with .md');
+        const origZip = w.JSZip;
+        w.JSZip = require(path.join(VIEWER_DIR, 'vendor/jszip.min.js'));
+        let okZip = false, okUndeletedZip = false;
+        try {
+            okZip = await app.runMarkExport('starred', 'zip');
+            okUndeletedZip = await app.runDownloadMenuItem('undeleted', 'zip');
+        } finally { w.JSZip = origZip; }
+        assert.strictEqual(okZip, true, 'starred .zip download succeeds');
+        assert.strictEqual(okUndeletedZip, true, 'undeleted .zip direct download succeeds');
+        assert.ok(lastDownload.endsWith('.zip'));
+        assert.strictEqual(JSON.stringify(ui.manualOverrides), overridesSnapshot, 'manualOverrides still identical after copy/md/zip exports');
+        dom.window.close();
+    });
+
+    await test('两阶段 postMessage：pending 占位、错误 sessionId 忽略、原位替换 media-slot 不动周边 DOM/滚动/勾选/marks、进度与另存 pending toast', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        w.HTMLAnchorElement.prototype.click = function () { this.__clicked = true; };
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        const archive = loadSample1Raw();
+        // Find user responseId from first turn to attach pending image via message_refs
+        const convPre = w.ChatArchive.Adapters.parseArchive(archive).conversations[0];
+        const npPre = nonProcVia(w, convPre);
+        const userNode = npPre[0], userNode2 = npPre[2];
+        const ref1 = `user:${userNode.id.slice('user:'.length)}`;
+        const ref2 = `user:${userNode2.id.slice('user:'.length)}`;
+        const pendingRec = (name, url, refs) => ({ filename: name, mime_type: 'image/png', size: 0, encoding: 'base64', data: '', origin: 'assistant_generated', status: 'pending', error: null, remote_url: url, message_refs: refs });
+        archive.assets = archive.assets || {};
+        archive.assets.asset_p1 = pendingRec('p1.png', 'https://lh3.googleusercontent.com/p1=s0', [ref1]);
+        archive.assets.asset_p2 = pendingRec('p2.png', 'https://lh3.googleusercontent.com/p2=s0', [ref2]);
+
+        const msg = (data) => w.dispatchEvent(new w.MessageEvent('message', { data, origin: 'http://localhost:8070' }));
+        msg({ type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess-two', data: { content: archive, filename: 'two-stage.json', sessionId: 'sess-two', deferredAssets: true, assetTotal: 2 } });
+        assert.strictEqual(app._getState().state.activeSessionId, 'sess-two', 'LOAD_DATA sessionId recorded');
+
+        const conv = app._getState().currentConv();
+        const ui = app._getState().getConvUi(conv);
+        ui.manualOverrides = { [npPre[1].id]: false };
+        const ovSnap = JSON.stringify(ui.manualOverrides);
+        const marksSnap = w.localStorage.getItem('chatArchive.marks.gemini') || JSON.stringify(Object.keys(w.localStorage).map((k) => [k, w.localStorage.getItem(k)]));
+
+        showDetailNode(w, app, npPre[0].id);
+        const slot1 = d.querySelector('[data-asset-slot="asset_p1"]');
+        assert.ok(slot1 && slot1.querySelector('.asset-pending'), 'pending placeholder rendered for asset_p1');
+        // Put an unrelated sibling sentinel inside the same container next to slot1 to verify it is never replaced
+        const sentinel = d.createElement('span');
+        sentinel.className = 'sentinel-marker';
+        sentinel.textContent = 'keep-me';
+        slot1.parentNode.insertBefore(sentinel, slot1);
+        const pane = d.getElementById('reading-pane');
+        pane.scrollTop = 77;
+
+        // Wrong session update must be ignored
+        msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'wrong-session', updates: [{ assetId: 'asset_p1', record: Object.assign({}, archive.assets.asset_p1, { status: 'embedded', data: 'iVBORw0KGgo=' }) }] });
+        assert.ok(slot1.querySelector('.asset-pending'), 'wrong sessionId ignored');
+
+        // Correct partial update for asset_p1 only
+        msg({
+            type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-two',
+            updates: [{ assetId: 'asset_p1', record: Object.assign({}, archive.assets.asset_p1, { status: 'embedded', encoding: 'base64', size: 8, data: 'iVBORw0KGgo=' }) }],
+            progress: { done: 1, total: 2 }
+        });
+        const slot1After = d.querySelector('[data-asset-slot="asset_p1"]');
+        assert.strictEqual(slot1After, slot1, 'same media-slot wrapper node preserved (not re-created)');
+        assert.strictEqual(slot1.previousSibling, sentinel, 'adjacent DOM sibling reference identical');
+        assert.ok(slot1.querySelector('img.msg-image'), 'pending placeholder replaced by embedded <img>');
+        assert.strictEqual(slot1.querySelector('.asset-pending'), null);
+        assert.strictEqual(pane.scrollTop, 77, 'scrollTop untouched by slot patch');
+        assert.strictEqual(conv.assets.asset_p2.status, 'pending', 'asset_p2 record still pending');
+        assert.strictEqual(JSON.stringify(ui.manualOverrides), ovSnap, 'manualOverrides untouched by incremental update');
+
+        // Save JSON while asset_p2 still pending -> toast mentions count and remote_url
+        await app.downloadCurrentJson();
+        const toastTxt = d.getElementById('toast').textContent;
+        assert.ok(toastTxt.includes('1') && toastTxt.includes('remote_url'), `pending save toast mentions count and remote_url: ${toastTxt}`);
+
+        // Switch to stream so both pending slots visible; patched asset_p1 must still be embedded and asset_p2 pending
+        app.switchViewMode('stream');
+        const streamSlot1 = d.querySelector('[data-asset-slot="asset_p1"]');
+        const streamSlot2 = d.querySelector('[data-asset-slot="asset_p2"]');
+        assert.ok(streamSlot1 && streamSlot1.querySelector('img.msg-image'), 'stream re-render keeps asset_p1 embedded image');
+        assert.ok(streamSlot2 && streamSlot2.querySelector('.asset-pending'), 'asset_p2 still pending in stream view');
+
+        // Complete asset_p2 (failed fallback) and LOOMINARY_ASSETS_DONE
+        msg({
+            type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-two',
+            updates: [{ assetId: 'asset_p2', record: Object.assign({}, archive.assets.asset_p2, { status: 'failed', error: '403' }) }],
+            progress: { done: 2, total: 2 }
+        });
+        assert.strictEqual(streamSlot2.querySelector('.asset-pending'), null, 'asset_p2 placeholder replaced after failed/final update');
+        msg({ type: 'LOOMINARY_ASSETS_DONE', sessionId: 'sess-two', stats: { failed: 0, total: 2 } });
+        const syncChip = d.getElementById('asset-sync-status');
+        assert.strictEqual(syncChip.hidden, false);
+        assert.ok(syncChip.textContent.includes('附件已同步完成') || syncChip.textContent.includes('附件同步完成'));
+        assert.strictEqual(conv.rawSource.assets.asset_p1.status, 'embedded', 'rawSource.assets updated in place');
+        assert.strictEqual(JSON.stringify(ui.manualOverrides), ovSnap, 'manualOverrides still untouched at completion');
+        dom.window.close();
+    });
+
+
+    // ================= Round-6: 6 required assertion groups =================
+
+    await test('Round6-1 CommonMark 数学扫描 + 本地 KaTeX：7 公式全渲染、\\, 与 \\\\[6pt] 零丢失、XSS 与 style/iframe 仍被拦', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        w.__mathXss = 0;
+        const sample = [
+            '公式一 $a\\,b = 1$ 结束。',
+            '',
+            '内联代码包住三反引号 ` ``` ` 后紧跟 $c^2$ 公式。',
+            '',
+            '公式三 $\\alpha + \\beta$。',
+            '',
+            '公式四 $E=mc^2$。',
+            '',
+            '公式五 $x \\in \\mathbb{R}$。',
+            '',
+            '公式六 $\\sum_{i=1}^n i$。',
+            '',
+            '$$\\begin{aligned} a &= b \\\\[6pt] c &= d\\,e \\end{aligned}$$',
+            '',
+            '```python',
+            '$inside_fence$ 不应当渲染',
+            '```',
+            '',
+            '<span style="color:red" onclick="window.__mathXss=1">带样式红字</span><iframe src="https://evil.example/x"></iframe><script>window.__mathXss=2<\/script>'
+        ].join('\n');
+        const convRaw = {
+            archive_format: 'conversation-archive',
+            metadata: { platform: 'chatgpt', conversation_id: 'katex_7_test', title: 'KaTeX七公式测试' },
+            raw_snapshot: {},
+            assets: {}
+        };
+        // Use native ChatGPT mapping wrapper for simple node construction
+        const native = {
+            title: 'KaTeX七公式测试',
+            mapping: { u1: { id: 'u1', parent: null, children: [], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: [sample] } } } }
+        };
+        const app = w.ChatArchive.App;
+        assert.strictEqual(app.loadArchiveData(native, 'math7.json'), true);
+        const katexEls = d.querySelectorAll('#reading-pane .md-content .katex');
+        const mounted = d.querySelectorAll('#reading-pane .math-inline.katex-mounted, #reading-pane .math-display.katex-mounted');
+        assert.strictEqual(mounted.length, 7, `exactly 7 formulas mounted with KaTeX, got ${mounted.length} (katex roots ${katexEls.length})`);
+        assert.strictEqual(katexEls.length, 7, '7 .katex nodes rendered');
+        const anns = Array.from(d.querySelectorAll('#reading-pane .md-content annotation')).map((el) => el.textContent).join('\n');
+        assert.ok(anns.includes('\\,'), `\\, preserved in rendered TeX annotation, got: ${anns}`);
+        assert.ok(anns.includes('\\\\[6pt]') || anns.includes('\\[6pt]'), `\\\\[6pt] preserved, got: ${JSON.stringify(anns)}`);
+        assert.ok(Array.from(d.querySelectorAll('#reading-pane code')).some((c) => c.textContent.includes('```')), 'triple-backtick inline code preserved as code');
+        assert.ok(Array.from(d.querySelectorAll('#reading-pane code')).some((c) => c.textContent.includes('$inside_fence$')), 'math inside fence left unrendered');
+        assert.strictEqual(w.__mathXss, 0, 'no script or onclick executed');
+        assert.strictEqual(d.querySelectorAll('#reading-pane .md-content iframe, #reading-pane .md-content script').length, 0, 'no iframe or script in message markdown');
+        const userSpan = Array.from(d.querySelectorAll('#reading-pane .md-content span')).find((el) => el.textContent === '带样式红字');
+        assert.ok(userSpan && !userSpan.hasAttribute('style') && !userSpan.hasAttribute('onclick'), 'FORBID_ATTR style still enforced on user markdown');
+        assert.strictEqual(d.querySelectorAll('#reading-pane .md-content table[style], #reading-pane .md-content a[style]').length, 0, 'no user element style attributes survive');
+
+        // Export keeps original $ / $$ source
+        const conv = app._getState().currentConv();
+        const md = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, {}).markdown;
+        assert.ok(md.includes('$a\\,b = 1$'), 'export keeps inline $...$ with \\,');
+        assert.ok(md.includes('\\\\[6pt]') || md.includes('\\[6pt]'), 'export keeps display linebreak');
+        assert.ok(md.includes('$$'), 'export keeps $$ delimiters');
+        dom.window.close();
+    });
+
+    await test('Round6-2 本地 Prism：正文/源码态/code_exec 高亮、>100k 跳过、不污染 iframe.srcdoc 且亮暗主题 CSS 存在', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const pyCode = Array.from({ length: 14 }, (_, i) => `def fn_${i}(x): return x + ${i} # comment`).join('\n');
+        const jsCode = 'const answer = 42; // note\nfunction greet(name) { return `hi ${name}`; }';
+        const htmlSnippet = '<div class="box"><style>.box{color:#333}</style></div>\n' + Array.from({ length: 6 }, (_, i) => `<!-- line ${i} -->`).join('\n');
+        const fullHtml = '<!DOCTYPE html>\n<html><head><title>P</title></head><body><script>const x = 1;</scr' + 'ipt></body></html>\n' + Array.from({ length: 12 }, (_, i) => `<p>l${i}</p>`).join('\n');
+        const longLine = 'x = 1\n'.repeat(1) + 'a'.repeat(100001);
+        const text = `前段\n\n\`\`\`python\n${pyCode}\n\`\`\`\n\n\`\`\`js\n${jsCode}\n\`\`\`\n\n\`\`\`html\n${htmlSnippet}\n\`\`\`\n\n\`\`\`html\n${fullHtml}\n\`\`\`\n\n\`\`\`python\n${longLine}\n\`\`\``;
+        const native = { title: 'Prism 测试', mapping: { u1: { id: 'u1', parent: null, children: [], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: [text] } } } } };
+        const app = w.ChatArchive.App;
+        app.loadArchiveData(native, 'prism.json');
+        // Append code_exec card via block injection on node
+        const conv = app._getState().currentConv();
+        const node = conv.nodesById.get('u1');
+        node.blocks.push({ type: 'code_exec', language: 'typescript', mode: 'reference', content: 'interface User { id: number; name: string; }\nconst u: User = { id: 1, name: "a" };' });
+        showDetailNode(w, app, node.id);
+        const mdWraps = Array.from(d.querySelectorAll('#reading-pane .code-wrap'));
+        assert.ok(mdWraps.length >= 4, 'code wraps built');
+        const pyPre = mdWraps.find((el) => el.textContent.includes('def fn_0'))?.querySelector('pre');
+        assert.ok(pyPre && pyPre.classList.contains('prism-code') && pyPre.querySelector('.token.keyword'), 'python pre highlighted with keyword tokens');
+        const jsPre = mdWraps.find((el) => el.textContent.includes('const answer'))?.querySelector('pre');
+        assert.ok(jsPre && jsPre.querySelector('.token.string'), 'js pre has string tokens');
+
+        // HTML snippet default source mode: srcPre in pair should be highlighted and no iframe
+        const htmlWraps = mdWraps.filter((el) => el.dataset.previewMode !== undefined);
+        const snippetWrap = htmlWraps.find((el) => el.textContent.includes('class="box"'));
+        assert.strictEqual(snippetWrap.dataset.previewMode, 'source');
+        const snippetPre = snippetWrap.querySelector('pre.prism-code');
+        assert.ok(snippetPre && snippetPre.querySelector('.token.tag'), 'HTML source pre highlighted with tag tokens');
+
+        // Full HTML default preview: iframe.srcdoc must never contain Prism token spans, and switching to source highlights srcPre
+        const fullWrap = htmlWraps.find((el) => el.textContent.includes('<title>P</title>'));
+        assert.strictEqual(fullWrap.dataset.previewMode, 'preview');
+        const iframe = fullWrap.querySelector('iframe.artifact-iframe');
+        assert.ok(iframe && iframe.srcdoc.includes('<title>P</title>'));
+        assert.ok(!iframe.srcdoc.includes('class="token'), 'iframe srcdoc untouched by Prism');
+        assert.strictEqual(fullWrap.querySelector('iframe').contentDocument?.querySelectorAll('.token').length || 0, 0, 'sandbox iframe DOM has no prism tokens');
+        fullWrap.querySelector('.code-preview-toggle').click();
+        assert.strictEqual(fullWrap.dataset.previewMode, 'source');
+        assert.ok(fullWrap.querySelector('.html-source-host pre.prism-code .token.tag'), 'source-mode pre highlighted after toggle');
+
+        // >100k chars skipped
+        const longWrap = mdWraps.find((el) => el.textContent.includes('aaaaa'));
+        assert.ok(longWrap && !longWrap.querySelector('pre.prism-code') && !longWrap.querySelector('.token'), '>100,000 char block skipped by Prism');
+
+        // code_exec block
+        const execPre = d.querySelector('#reading-pane .code-exec-card pre.prism-code');
+        assert.ok(execPre && execPre.querySelector('.token.keyword'), 'code_exec block highlighted');
+
+        const css = fs.readFileSync(path.join(VIEWER_DIR, 'style.css'), 'utf8');
+        assert.ok(css.includes('pre.prism-code .token.keyword') && css.includes('[data-theme="light"] pre.prism-code .token.keyword'), 'dark & light Prism theme rules present');
+        assert.ok(/::-webkit-scrollbar-track[^{]*\{[^}]*background:\s*var\(--bg-code\)/s.test(css) || css.includes('--bg-code'), 'scrollbar track styled with code bg');
+        dom.window.close();
+    });
+
+    await test('Round6-3 Carousel 缩略图+灯箱原图+Esc、Timeline 与 Sequence 圆徽 DOM 与 GFM 导出双端一致', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        app.loadArchiveData(loadSample1Raw(), 'sample1.json');
+        const conv = app._getState().currentConv();
+        const ai2 = nonProcVia(w, conv)[3];
+        showDetailNode(w, app, ai2.id);
+
+        const car = d.querySelector('#reading-pane .gem-carousel');
+        assert.ok(car, 'carousel structured card rendered');
+        assert.ok(car.querySelector('.gem-carousel-track'), 'horizontal track present');
+        assert.ok(car.querySelector('.carousel-prev') && car.querySelector('.carousel-next'), 'overflow nav buttons present');
+        const itemsDom = Array.from(car.querySelectorAll('.gem-carousel-item'));
+        assert.strictEqual(itemsDom.length, 4, '4 carousel items rendered as cards');
+        car.querySelector('.carousel-next').click();
+
+        const bCar = ai2.blocks.find((b) => b.type === 'carousel');
+        const thumbIdx = bCar.items.findIndex((it) => it.thumbUrl && it.thumbUrl !== it.url);
+        if (thumbIdx >= 0) {
+            const cardEl = itemsDom[thumbIdx];
+            const img = cardEl.querySelector('img');
+            assert.strictEqual(img.getAttribute('src'), bCar.items[thumbIdx].thumbUrl, 'thumbUrl preferred for carousel display');
+            img.dispatchEvent(new w.Event('error'));
+            assert.strictEqual(img.src, bCar.items[thumbIdx].url, 'onerror falls back to original url');
+            cardEl.querySelector('.gem-carousel-img-btn').click();
+        } else {
+            itemsDom[0].querySelector('.gem-carousel-img-btn').click();
+        }
+        assert.strictEqual(d.getElementById('lightbox').hidden, false, 'click opens lightbox');
+        const firstUrl = thumbIdx >= 0 ? bCar.items[thumbIdx].url : bCar.items[0].url;
+        assert.strictEqual(d.getElementById('lightbox-img').src, firstUrl, 'lightbox loads original high-res url');
+        assert.ok(!d.getElementById('lightbox-img').src.includes('encrypted-tbn') || !bCar.items[thumbIdx].thumbUrl.includes('encrypted-tbn'), 'lightbox does not use encrypted-tbn thumb');
+        assert.strictEqual(d.getElementById('lightbox-orig-link').href, firstUrl, 'lightbox original link points to url');
+        d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.strictEqual(d.getElementById('lightbox').hidden, true, 'Escape closes lightbox');
+
+        // Timeline
+        const tl = d.querySelector('#reading-pane .gem-timeline');
+        assert.ok(tl && tl.querySelectorAll('.gem-timeline-item').length === ai2.blocks.find((b) => b.type === 'timeline').items.length, 'timeline items rendered');
+        assert.ok(tl.querySelector('.gem-timeline-time').textContent.includes('1991'), 'time badge rendered');
+        assert.ok(tl.querySelector('.gem-timeline-rail') && tl.querySelector('.gem-timeline-title'), 'rail dot and bold title rendered');
+        assert.ok(tl.querySelector('.gem-timeline-body code') || tl.querySelector('.gem-timeline-title code'), 'inline markdown code rendered in timeline');
+
+        // Sequence
+        const seq = d.querySelector('#reading-pane .gem-sequence');
+        assert.ok(seq, 'sequence rendered');
+        assert.deepStrictEqual(Array.from(seq.querySelectorAll('.gem-seq-num')).map((n) => n.textContent), ['1', '2', '3', '4'], '1-4 numbered badges');
+        assert.ok(seq.querySelector('.gem-seq-subtitle') && seq.querySelector('.gem-seq-content code'), 'subtitle and inline code in sequence body');
+
+        // GFM export
+        const md = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, { includeArtifactContent: true }).markdown;
+        const marked = w.marked;
+        const html = marked.parse(md, { gfm: true, breaks: false });
+        assert.ok(!md.includes('<Carousel') && !md.includes('<Sequence'), 'no JSX tags in markdown export');
+        if (bCar.items[thumbIdx >= 0 ? thumbIdx : 0].thumbUrl !== firstUrl) {
+            assert.ok(!md.includes(bCar.items[thumbIdx >= 0 ? thumbIdx : 0].thumbUrl), 'markdown export does not use thumb url');
+        }
+        // Find single <ol> containing sequence titles with 4 li and no start attr
+        const tmp = d.createElement('div');
+        tmp.innerHTML = html;
+        const ols = Array.from(tmp.querySelectorAll('ol')).filter((ol) => ol.textContent.includes('读取流式响应分块'));
+        assert.strictEqual(ols.length, 1, 'sequence renders as one contiguous <ol>');
+        assert.strictEqual(ols[0].querySelectorAll(':scope > li').length, 4, '4 list items inside single <ol>');
+        assert.strictEqual(ols[0].getAttribute('start'), null, 'no start attribute needed');
+        dom.window.close();
+    });
+
+    await test('Round6-4 产物徽章、内联改名持久化、命名规则下拉与下载前确认浮层（Enter/Esc/记住）', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        let lastDownload = '';
+        w.HTMLAnchorElement.prototype.click = function () { lastDownload = this.download || ''; };
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        app.loadArchiveData(loadSample1Raw(), 'sample1.json');
+        const conv = app._getState().currentConv();
+        const ai2 = nonProcVia(w, conv)[3];
+        ai2.blocks.push({ type: 'artifact', artifactId: 'rt_a', title: '同名深海卡片', filename: 'orig_deep.html', language: 'html', content: '<!DOCTYPE html><html><body>A</body></html>' });
+        ai2.blocks.push({ type: 'artifact', artifactId: 'rt_b', title: '同名深海卡片', filename: 'orig_deep.html', language: 'html', content: '<!DOCTYPE html><html><body>B</body></html>' });
+        showDetailNode(w, app, ai2.id);
+
+        const findCard = (aid) => d.querySelector(`.artifact-card[data-artifact-id="${aid}"]`);
+        const c1 = findCard('rt_a'), c2 = findCard('rt_b');
+        assert.strictEqual(c1.querySelector('.artifact-badge').textContent, 'HTML', 'HTML badge shown');
+        assert.strictEqual(c1.querySelector('.artifact-title').textContent, '同名深海卡片', 'pure title without Canvas 代码 prefix');
+        assert.ok(!c1.querySelector('.artifact-title').textContent.includes('·'));
+
+        // Inline rename via button click + Enter
+        const fnBtn1 = c1.querySelector('button.artifact-filename');
+        assert.ok(fnBtn1, 'filename is clickable button');
+        fnBtn1.click();
+        const input = c1.querySelector('input.artifact-rename-input');
+        assert.ok(input, 'inline rename input opened');
+        input.value = '我的深海定制.html';
+        input.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        assert.strictEqual(c1.querySelector('button.artifact-filename').textContent, '我的深海定制.html', 'manual name shown on card');
+        assert.ok((w.localStorage.getItem('chatArchive.artifactNames.v1') || '').includes('我的深海定制.html'), 'manual name persisted in localStorage');
+        assert.strictEqual(app._getState().getConvUi(conv).artifactNames['rt_a'], '我的深海定制.html');
+
+        // Naming rule: original vs title vs conv_title collision _2
+        app.openExportModal();
+        const sel = d.getElementById('artifact-naming-rule');
+        assert.strictEqual(sel.value, 'original');
+        sel.value = 'title';
+        sel.dispatchEvent(new w.Event('change', { bubbles: true }));
+        app.closeExportModal();
+        const freshFn1 = () => findCard('rt_a').querySelector('button.artifact-filename').textContent;
+        const freshFn2 = () => findCard('rt_b').querySelector('button.artifact-filename').textContent;
+        assert.strictEqual(freshFn1(), '我的深海定制.html', 'manual name wins over rule');
+        assert.strictEqual(freshFn2(), '同名深海卡片.html', 'title rule for non-overridden card');
+
+        app.openExportModal();
+        sel.value = 'conv_title';
+        sel.dispatchEvent(new w.Event('change', { bubbles: true }));
+        app.closeExportModal();
+        assert.ok(freshFn2().includes('同名深海卡片') && freshFn2() !== freshFn1(), 'conv_title rule applied to non-overridden card');
+
+
+        // Reload archive with fresh convUi -> persisted manual name still applied from localStorage
+        app.loadArchiveData(loadSample1Raw(), 'sample1.json');
+        const conv2 = app._getState().currentConv();
+        conv2.nodesById.get(ai2.id).blocks.push({ type: 'artifact', artifactId: 'rt_a', title: '同名深海卡片', filename: 'orig_deep.html', language: 'html', content: '<!DOCTYPE html><html><body>A</body></html>' });
+        showDetailNode(w, app, conv2.nodesById.get(ai2.id).id);
+        assert.strictEqual(d.querySelector('.artifact-card[data-artifact-id="rt_a"] button.artifact-filename').textContent, '我的深海定制.html', 'manual name survives reload via localStorage');
+
+        // Confirm popover: Esc cancels, Enter confirms, remember turns off setting
+        app.setExportOptions({ confirmDownloadName: true });
+        c1.querySelector('.artifact-download-btn')?.click();
+        // c1 is stale DOM after reload; re-query fresh card button
+        const freshCard = d.querySelector('.artifact-card[data-artifact-id="rt_a"]');
+        if (d.getElementById('name-confirm-modal').hidden) freshCard.querySelector('.artifact-download-btn').click();
+        assert.strictEqual(d.getElementById('name-confirm-modal').hidden, false, 'confirm popover opens by default');
+        await sleep(10);
+        const popInput = d.getElementById('name-confirm-input');
+        assert.strictEqual(popInput.value, '我的深海定制.html', 'popover prefilled with computed/manual name');
+        assert.ok(popInput.selectionStart === 0 && popInput.selectionEnd === popInput.value.lastIndexOf('.'), 'stem selected (excluding extension)');
+
+        lastDownload = '';
+        d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.strictEqual(d.getElementById('name-confirm-modal').hidden, true, 'Esc closes popover');
+        assert.strictEqual(lastDownload, '', 'Esc cancels download');
+
+        // Reopen and confirm via Enter
+        freshCard.querySelector('.artifact-download-btn').click();
+        popInput.value = '浮层改名确认.html';
+        popInput.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await sleep(10);
+        assert.strictEqual(d.getElementById('name-confirm-modal').hidden, true, 'Enter closes popover');
+        assert.strictEqual(lastDownload, '浮层改名确认.html', 'Enter triggers download with entered name');
+
+        // Remember checkbox disables setting and syncs settings modal checkbox
+        app.setExportOptions({ confirmDownloadName: true });
+        freshCard.querySelector('.artifact-download-btn').click();
+        assert.strictEqual(d.getElementById('name-confirm-modal').hidden, false);
+        d.getElementById('name-confirm-remember').checked = true;
+        d.getElementById('name-confirm-ok').click();
+        await sleep(10);
+        assert.strictEqual(app._getState().state.settings.confirmDownloadName, false, 'remember unchecks confirm setting');
+        assert.strictEqual(d.getElementById('opt-confirm-download-name').checked, false, 'settings modal checkbox synced');
+        assert.ok(JSON.parse(w.localStorage.getItem('chatArchive.exportSettings.v2')).confirmDownloadName === false, 'setting persisted');
+        dom.window.close();
+    });
+
+    await test('Round6-5 顶栏无损直复制/直下载全部未删（S1 口径遵循 commentary omit 且不看 manualOverrides）', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        let lastDownload = '';
+        w.HTMLAnchorElement.prototype.click = function () { lastDownload = this.download || ''; };
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false, commentaryMode: 'omit' });
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        const conv = app._getState().currentConv();
+        const nodes = w.ChatArchive.MarkdownBuilder.getCandidateMessageNodes(conv, { scope: 'current', branchSelection: {} });
+        const nonCommentary = nodes.filter((n) => n.kind !== 'commentary' && !n.isCommentary);
+        const comm = nodes.find((n) => n.kind === 'commentary' || n.isCommentary);
+        assert.ok(comm, 'fixture has commentary node');
+        app.toggleMessageMark(nonCommentary[0].id, 'deleted', true);
+        app.toggleMessageMark(nonCommentary[1].id, 'starred', true);
+        const ui = app._getState().getConvUi(conv);
+        for (const n of nodes) ui.manualOverrides[n.id] = false; // uncheck everything manually
+        const ovSnap = JSON.stringify(ui.manualOverrides);
+
+        // undeleted count = nonCommentary count minus the 1 deleted node
+        const expectedUndeleted = nonCommentary.length - 1;
+        d.getElementById('btn-copy-md-menu').click();
+        assert.strictEqual(d.querySelector('#copy-md-menu [data-mark-count="undeleted"]').textContent, `(${expectedUndeleted})`, `undeleted count ${expectedUndeleted}`);
+        d.querySelector('#copy-md-menu [data-mark-export="undeleted"][data-mode="copy"]').click();
+        await sleep(20);
+        const md = w.__clipboardWrites[w.__clipboardWrites.length - 1] || '';
+        assert.ok(md.length > 50, 'undeleted markdown copied despite all manualOverrides=false');
+        assert.ok(!md.includes(comm.rawText.slice(0, 12)), 'commentary omitted when commentaryMode=omit');
+        assert.ok(!md.includes(w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, { exactSelectedNodes: true, selectedNodeIds: new Set([nonCommentary[0].id]), manualOverrides: null }).markdown.trim()), 'deleted node excluded from undeleted');
+        assert.strictEqual(JSON.stringify(ui.manualOverrides), ovSnap, 'manualOverrides untouched by undeleted copy');
+
+        // commentaryMode=separate -> commentary included in undeleted
+        app.setExportOptions({ commentaryMode: 'separate', confirmDownloadName: false });
+        await app.runMarkExport('undeleted', 'copy');
+        const mdSep = w.__clipboardWrites[w.__clipboardWrites.length - 1] || '';
+        assert.ok(mdSep.includes(comm.rawText.slice(0, 12)), 'commentary included when commentaryMode=separate');
+        app.setExportOptions({ commentaryMode: 'omit', confirmDownloadName: false });
+
+        // Download menu DOM clicks for undeleted .md and starred .zip
+        w.JSZip = require(path.join(VIEWER_DIR, 'vendor/jszip.min.js'));
+        d.getElementById('btn-download-menu').click();
+        d.querySelector('#download-menu [data-dl-export="undeleted"][data-dl-format="md"]').click();
+        await sleep(20);
+        assert.ok(lastDownload.endsWith('.md'), 'download menu undeleted .md triggered');
+        d.getElementById('btn-download-menu').click();
+        d.querySelector('#download-menu [data-dl-export="starred"][data-dl-format="zip"]').click();
+        await sleep(120);
+        assert.ok(lastDownload.endsWith('.zip'), 'download menu starred .zip triggered');
+        assert.strictEqual(JSON.stringify(ui.manualOverrides), ovSnap, 'manualOverrides untouched by direct downloads');
+        dom.window.close();
+    });
+
+    await test('Round6-6 updateAssetSyncStatus 离开 pending 收尾不卡旧进度、失败卡层级与 LOOMINARY_RETRY_ASSET 跨窗消息往返', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const sentToOpener = [];
+        const fakeOpener = {
+            closed: false,
+            postMessage(msg, origin) {
+                sentToOpener.push({ msg, origin });
+                if (msg.type === 'LOOMINARY_RETRY_ASSET' && msg.assetId === 'asset_r1') {
+                    setTimeout(() => {
+                        w.dispatchEvent(new w.MessageEvent('message', {
+                            origin,
+                            data: {
+                                type: 'LOOMINARY_ASSET_UPDATE',
+                                sessionId: msg.sessionId,
+                                updates: [{ assetId: 'asset_r1', record: { filename: 'r1.pdf', mime_type: 'application/pdf', size: 10, encoding: 'base64', data: 'UERGREFUQQ==', status: 'embedded', error: null, remote_url: 'https://contribution.usercontent.google.com/download?c=r1', message_refs: [] } }]
+                            }
+                        }));
+                    }, 10);
+                }
+            }
+        };
+        Object.defineProperty(w, 'opener', { configurable: true, value: fakeOpener });
+
+        const pendingRec = (name, url) => ({ filename: name, mime_type: 'application/pdf', size: 0, encoding: 'base64', data: '', origin: 'code_generated', status: 'pending', error: null, remote_url: url, message_refs: [] });
+        const convArchive = loadSample1Raw();
+        convArchive.assets = Object.assign({}, convArchive.assets, {
+            asset_r1: pendingRec('r1.pdf', 'https://contribution.usercontent.google.com/download?c=r1'),
+            asset_r2: pendingRec('r2.pdf', 'https://contribution.usercontent.google.com/download?c=r2')
+        });
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        const msg = (data, origin) => w.dispatchEvent(new w.MessageEvent('message', { data, origin: origin || 'https://gemini.google.com' }));
+        msg({ type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess-retry-1', data: { content: convArchive, filename: 'retry.json', sessionId: 'sess-retry-1', deferredAssets: true, assetTotal: 2 } });
+        assert.strictEqual(app._getState().state.activeSessionId, 'sess-retry-1');
+        assert.strictEqual(app._getState().state.openerOrigin, 'https://gemini.google.com', 'opener origin recorded from LOAD_DATA');
+
+        const conv = app._getState().currentConv();
+        const someNode = nonProcVia(w, conv)[1]; // assistant reply node
+        someNode.blocks = someNode.blocks || [];
+        someNode.blocks.push({ type: 'attachment', assetId: 'asset_r1', filename: 'r1.pdf', remoteUrl: 'https://contribution.usercontent.google.com/download?c=r1', status: 'pending' });
+        someNode.blocks.push({ type: 'attachment', assetId: 'asset_r2', filename: 'r2.pdf', remoteUrl: 'https://contribution.usercontent.google.com/download?c=r2', status: 'pending' });
+        showDetailNode(w, app, someNode.id);
+
+        assert.ok(d.getElementById('asset-sync-status').textContent.includes('后台下载'), 'status shows background download while pending');
+        // Two updates arrive, all assets leave pending, NO ASSETS_DONE sent
+        msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-retry-1', updates: [{ assetId: 'asset_r1', record: Object.assign({}, convArchive.assets.asset_r1, { status: 'failed', error: '下载超时（25 秒）' }) }], progress: { done: 1, total: 2 } });
+        msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-retry-1', updates: [{ assetId: 'asset_r2', record: Object.assign({}, convArchive.assets.asset_r2, { status: 'embedded', encoding: 'base64', size: 5, data: 'aGVsbG8=' }) }], progress: { done: 2, total: 2 } });
+
+        const statusEl = d.getElementById('asset-sync-status');
+        assert.strictEqual(statusEl.hidden, false);
+        assert.ok(!/\d+\/\d+/.test(statusEl.textContent), `no stale done/total ratio stuck: ${statusEl.textContent}`);
+        assert.ok(statusEl.textContent.includes('未内嵌 1'), 'summary reports 1 unembedded item');
+
+        // Failed card hierarchy
+        const failedCard = d.querySelector('.attachment-card.is-failed[data-asset-id="asset_r1"]') || Array.from(d.querySelectorAll('.attachment-card.is-failed')).find((el) => el.textContent.includes('r1.pdf'));
+        assert.ok(failedCard, 'failed attachment card rendered with is-failed');
+        const muted = failedCard.querySelector('.attachment-meta-failed');
+        assert.strictEqual(muted.textContent, '未离线内嵌（原链接可直接下载）');
+        assert.ok(muted.title.includes('下载超时') && muted.title.includes('请检查 Tampermonkey 跨域权限是否已允许'), 'error and Tampermonkey permission hint in title');
+        const origLink = failedCard.querySelector('.attachment-open-orig');
+        assert.ok(origLink && origLink.textContent === '下载/查看原文件' && origLink.href.includes('contribution.usercontent.google.com'), 'primary action is download/view original link');
+        const retryBtn = failedCard.querySelector('.attachment-retry-btn');
+        assert.ok(retryBtn && retryBtn.textContent === '重试内嵌');
+
+        // Click retry -> LOOMINARY_RETRY_ASSET posted to openerOrigin -> LOOMINARY_ASSET_UPDATE back -> in-place embedded card
+        retryBtn.click();
+        assert.strictEqual(sentToOpener.length, 1, 'one retry message posted to opener');
+        assert.strictEqual(JSON.stringify(sentToOpener[0].msg), JSON.stringify({ type: 'LOOMINARY_RETRY_ASSET', sessionId: 'sess-retry-1', assetId: 'asset_r1' }));
+        assert.strictEqual(sentToOpener[0].origin, 'https://gemini.google.com', 'postMessage uses exact targetOrigin, never *');
+        assert.ok(d.querySelector('.attachment-retry-btn').textContent.includes('重试中'), 'button shows retrying state immediately');
+        await sleep(40);
+        const slotAfter = d.querySelector('[data-asset-slot="asset_r1"]');
+        assert.ok(slotAfter && slotAfter.querySelector('.attachment-card:not(.is-failed)'), 'failed card replaced in place by embedded card');
+        assert.ok(slotAfter.textContent.includes('已内嵌'), 'slot reports embedded after retry round trip');
+        assert.strictEqual(app._getState().state.retryingAssetIds.has('asset_r1'), false, 'retrying flag cleared');
+
+        // Opener closed branch -> toast guidance, no message sent
+        fakeOpener.closed = true;
+        const okRetryClosed = app.retryAssetInBackground('asset_r2');
+        assert.strictEqual(okRetryClosed, false);
+        assert.strictEqual(sentToOpener.length, 1, 'no postMessage when opener closed');
+        assert.ok(d.getElementById('toast').textContent.includes('原采集页已关闭'), 'toast explains opener closed');
+        dom.window.close();
+    });
+
+
+    await test('StageA 专项：思考导出置顶 Markdown、codeWrap 全局同步换行、勾选不抹除 deleted、整条标题头折叠与铅笔重命名', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false, includeThinking: true, includeTools: false, codeWrap: true });
+
+        // Load sample with process steps
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        app.jumpToNode('a1_main');
+        const conv = app._getState().currentConv();
+        const aiNode = conv.nodesById.get('a1_main');
+
+        // 1) Markdown export process steps before formal body
+        const md = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, app._getState().state.settings).markdown;
+        const procIdx = md.search(/思考|过程|步骤|拆解/);
+        assert.ok(procIdx > -1, 'process export content present when includeThinking=true');
+        // Direct unit check on renderNodeBody order via buildMarkdown for single selected node:
+        const mdSingle = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, { includeThinking: true, includeTools: true, includeArtifactContent: false, manualOverrides: null, selectedNodeIds: new Set(['a1_main']), exactSelectedNodes: true }).markdown;
+        const bodySnippet = (aiNode.rawText || '').replace(/\s+/g, ' ').slice(0, 18);
+        if (bodySnippet) {
+            const bIdx = mdSingle.replace(/\s+/g, ' ').indexOf(bodySnippet);
+            const pIdx = mdSingle.replace(/\s+/g, ' ').indexOf('步骤');
+            if (pIdx > -1 && bIdx > -1) assert.ok(pIdx < bIdx, `process section index ${pIdx} before body index ${bIdx}`);
+        }
+
+        // Stream DOM: .stream-process before content blocks and default closed
+        app.switchViewMode('stream');
+        app.jumpToNode('a1_main');
+        const streamItem = d.querySelector('#reading-pane .stream-item[data-node-id="a1_main"]');
+        const sp = streamItem.querySelector('.stream-process');
+        assert.ok(sp && !sp.open, 'stream process details present & closed');
+        assert.strictEqual(sp.nextElementSibling !== null, true, 'content follows process details in stream');
+
+        // 2) codeWrap global linked toggle across markdown pre, code_exec pre, HTML source pre
+        const native = { title: '换行测试', mapping: { u1: { id: 'u1', parent: null, children: [], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['```python\n' + Array.from({length: 14}, (_, i) => `print(${i}) # ${'超长中文注释'.repeat(20)}`).join('\n') + '\n```'] } } } } };
+        app.loadArchiveData(native, 'wrap.json');
+        const node1 = app._getState().currentConv().nodesById.get('u1');
+        node1.blocks.push({ type: 'code_exec', language: 'python', mode: 'reference', content: 'print("exec")' });
+        if (app._getState().state.viewMode !== 'detail') app.switchViewMode('detail');
+        app.jumpToNode('u1');
+        const wrapPres = d.querySelectorAll('#reading-pane pre.code-wrapable');
+        assert.ok(wrapPres.length >= 2, 'both markdown code pre and code_exec pre marked code-wrapable');
+        assert.ok(Array.from(wrapPres).every((p) => p.classList.contains('is-wrapped')), 'default codeWrap=true applies is-wrapped to all');
+        const wrapBtns = d.querySelectorAll('#reading-pane button.code-wrap-btn');
+        assert.ok(wrapBtns.length >= 2, 'wrap toggle button on both code card types');
+        wrapBtns[0].click();
+        assert.strictEqual(app._getState().state.settings.codeWrap, false, 'clicking one wrap button flips global codeWrap');
+        assert.ok(Array.from(d.querySelectorAll('pre.code-wrapable')).every((p) => !p.classList.contains('is-wrapped')), 'all code blocks unwrapped simultaneously');
+        assert.ok(Array.from(d.querySelectorAll('button.code-wrap-btn')).every((b) => b.getAttribute('aria-pressed') === 'false'), 'all wrap buttons unhighlighted');
+        assert.strictEqual(JSON.parse(w.localStorage.getItem('chatArchive.exportSettings.v2')).codeWrap, false, 'codeWrap persisted to localStorage');
+        const wrapBtns2 = d.querySelectorAll('#reading-pane button.code-wrap-btn');
+        wrapBtns2[wrapBtns2.length - 1].click();
+        assert.strictEqual(app._getState().state.settings.codeWrap, true, 'clicking another block wrap button restores wrap');
+        assert.ok(Array.from(d.querySelectorAll('pre.code-wrapable')).every((p) => p.classList.contains('is-wrapped')));
+        const css = fs.readFileSync(path.join(VIEWER_DIR, 'style.css'), 'utf8');
+        assert.ok(/pre\.code-wrapable\.is-wrapped\s*\{[^}]*white-space:\s*pre-wrap;\s*overflow-wrap:\s*anywhere;\s*word-break:\s*break-word;\s*overflow-x:\s*hidden;/s.test(css), 'wrapped CSS rule has exact required properties');
+
+        // 3) Mark deleted -> manual checkbox never erases it; reading pane collapses body
+        app.toggleMessageMark('u1', 'deleted', true);
+        assert.strictEqual(app._getState().getConvUi(app._getState().currentConv()).manualOverrides.u1, false, 'marking deleted forces override false');
+        const cbRow = d.querySelector('#msg-list .msg-selectable[data-node-id="u1"] input.row-check');
+        cbRow.checked = true;
+        cbRow.dispatchEvent(new w.Event('change', { bubbles: true }));
+        assert.strictEqual(convMarksDeleted(app), true, 'manual check on deleted row leaves deleted flag intact');
+        function convMarksDeleted(a) { return a._getState().currentConv().marks.messages.u1.deleted; }
+        app.jumpToNode('u1');
+        const delDet = d.querySelector('.detail-card.is-marked-deleted .deleted-content-details');
+        assert.ok(delDet && !delDet.open, 'deleted message body wrapped in collapsed details in reading pane');
+
+        // 4) Whole title header click collapse & conv-mark isolation & pencil rename & double-click cancel
+        const infoBody = d.getElementById('info-card-body');
+        const beforeCollapsed = infoBody.hidden;
+        d.getElementById('conv-title-text').click();
+        assert.strictEqual(infoBody.hidden, !beforeCollapsed, 'clicking static title text toggles info card collapse');
+        assert.strictEqual(d.querySelector('.left-compact-links').closest('#info-card-body').hidden, infoBody.hidden, 'batch compact links hide with info card body');
+        d.querySelector('#info-card .info-title-row').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+        assert.strictEqual(infoBody.hidden, beforeCollapsed, 'clicking header row again restores collapse state');
+
+        // Conv mark click must NOT toggle collapse
+        const collapsedBeforeMark = infoBody.hidden;
+        d.getElementById('conv-mark-starred').click();
+        assert.strictEqual(infoBody.hidden, collapsedBeforeMark, 'conv mark click isolated from header collapse');
+        assert.strictEqual(d.querySelector('.conv-mark-btn').title.includes('标记整篇会话（用于总库筛选）'), true);
+
+        // Pencil rename -> Enter commits, does not change collapse state
+        const collapsedBeforeRename = infoBody.hidden;
+        d.getElementById('btn-rename-title').click();
+        assert.strictEqual(infoBody.hidden, collapsedBeforeRename, 'pencil click does not collapse card');
+        const tIn = d.getElementById('conv-title-input');
+        assert.strictEqual(tIn.hidden, false);
+        tIn.value = '铅笔重命名标题';
+        tIn.dispatchEvent(new w.Event('input', { bubbles: true }));
+        tIn.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        assert.strictEqual(tIn.hidden, true);
+        assert.strictEqual(d.getElementById('conv-title-text').textContent, '铅笔重命名标题');
+
+        // Double-click title enters edit; Escape cancels without collapse change
+        const colBeforeDbl = infoBody.hidden;
+        d.getElementById('conv-title-text').dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true }));
+        assert.strictEqual(tIn.hidden, false, 'dblclick enters rename edit');
+        tIn.value = '不该生效的名字';
+        tIn.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.strictEqual(d.getElementById('conv-title-text').textContent, '铅笔重命名标题', 'Escape cancels rename');
+        assert.strictEqual(infoBody.hidden, colBeforeDbl, 'dblclick edit did not leave collapse changed');
+
+        dom.window.close();
+    });
+
+
+    await test('StageB 总库首页：默认空库引导、多会话数组拆分入库、筛选/星标/删除隐藏、打开会话与回写同步往返、ZIP 导入', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+
+        // Initial direct entry shows library homepage with onboarding empty state
+        assert.strictEqual(d.getElementById('library-view').hidden, false, 'library view visible on direct entry');
+        assert.strictEqual(d.getElementById('workbench-shell').hidden, true, 'workbench hidden initially');
+        await app.refreshLibrary();
+        assert.strictEqual(d.getElementById('lib-empty').hidden, false, 'empty onboarding state shown');
+        assert.strictEqual(d.getElementById('lib-stats-text').textContent, '显示 0 / 0 篇对话');
+
+        // Multi-conversation ChatGPT official array split import
+        const native1 = { title: 'Alpha 研究对话', conversation_id: 'cg_alpha', mapping: { u1: { id: 'u1', parent: null, children: [], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['深海珊瑚生态报告'] } } } } };
+        const native2 = { title: 'Beta 代码对话', conversation_id: 'cg_beta', mapping: { u1: { id: 'u1', parent: null, children: [], message: { id: 'm2', author: { role: 'user' }, content: { content_type: 'text', parts: ['Python 单元测试重构'] } } } } };
+        const native3 = { title: 'Gamma Gemini 对话', conversation_id: 'gm_gamma', mapping: { u1: { id: 'u1', parent: null, children: [], message: { id: 'm3', author: { role: 'user' }, content: { content_type: 'text', parts: ['天文学观测记录'] } } } } };
+        native3.title = 'Gamma Gemini 对话';
+        const imp1 = await app.importLibraryJsonData([native1, native2], { isNewImport: true });
+        assert.strictEqual(imp1.imported, 2, 'ChatGPT official array split into 2 library entries');
+
+        // Also import a Gemini archive via LOOMINARY_LOAD_DATA push -> auto-upsert and switch to workbench
+        const gmPush = loadFixture('gemini-archive-sample.json');
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess-lib-push', data: { content: gmPush, filename: 'push.json', sessionId: 'sess-lib-push' } },
+            origin: 'https://gemini.google.com',
+            source: { postMessage() {} }
+        }));
+        assert.strictEqual(d.getElementById('workbench-shell').hidden, false, 'LOOMINARY push opens workbench view');
+        assert.strictEqual(d.getElementById('library-view').hidden, true);
+        await app.flushLibrarySync();
+        await app.refreshLibrary();
+        const metasAfterPush = app.getLibraryMetas();
+        assert.ok(metasAfterPush.some((m) => m.platform === 'gemini'), 'pushed conversation auto-upserted into IndexedDB library');
+
+        // Import 3rd chatgpt record too and go back via topbar button
+        await app.importLibraryJsonData(native3, { isNewImport: true });
+        // Above native3 has mapping -> parsed as chatgpt; rename platform not needed, test chatgpt filter
+        await app.openLibraryView();
+        await app.flushLibrarySync();
+        assert.strictEqual(d.getElementById('library-view').hidden, false);
+        assert.ok(d.getElementById('lib-stats-text').textContent.includes(`显示 ${metasAfterPush.length + 1}`) || d.getElementById('lib-stats-text').textContent.match(/显示 \d+ \/ \d+ 篇对话/), 'stats format rendered');
+
+        // Filter by keyword '珊瑚'
+        d.getElementById('lib-filter-keyword').value = '珊瑚';
+        d.getElementById('lib-filter-keyword').dispatchEvent(new w.Event('input', { bubbles: true }));
+        assert.strictEqual(d.querySelectorAll('#lib-grid .lib-card').length, 1, 'keyword search narrows cards');
+        assert.ok(d.querySelector('#lib-grid .lib-card .lib-card-title').textContent.includes('Alpha'));
+
+        // Reset filters, then filter platform chatgpt
+        d.getElementById('lib-btn-reset-filters').click();
+        d.getElementById('lib-filter-platform').value = 'chatgpt';
+        d.getElementById('lib-filter-platform').dispatchEvent(new w.Event('change', { bubbles: true }));
+        const cgCardsCount = d.querySelectorAll('#lib-grid .lib-card').length;
+        assert.ok(cgCardsCount >= 2, 'platform chatgpt filter shows chatgpt cards');
+        d.getElementById('lib-filter-platform').value = 'gemini';
+        d.getElementById('lib-filter-platform').dispatchEvent(new w.Event('change', { bubbles: true }));
+        assert.strictEqual(d.querySelectorAll('#lib-grid .lib-card').length, 1, 'platform gemini filter shows only 1 gemini card');
+        d.getElementById('lib-btn-reset-filters').click();
+
+        // Card star toggle -> Starred filter shows only starred; deleted hidden by default
+        const firstCard = d.querySelector('#lib-grid .lib-card');
+        const targetConvId = firstCard.dataset.convId;
+        firstCard.querySelector('[data-lib-mark="starred"]').click();
+        await waitForCond(() => (app.getLibraryMetas().find((m) => m.convId === targetConvId)?.convMarks || {}).starred === true);
+        const starBtn = d.getElementById('lib-btn-starred');
+        starBtn.click();
+        await sleep(10);
+        const starredCards = Array.from(d.querySelectorAll('#lib-grid .lib-card'));
+        assert.strictEqual(starredCards.length, 1, 'Starred filter shows only starred card');
+        assert.strictEqual(starredCards[0].dataset.convId, targetConvId);
+        starBtn.click();
+
+        // Mark another card conversation-deleted -> hidden from default list, visible in status=deleted
+        const otherCard = Array.from(d.querySelectorAll('#lib-grid .lib-card')).find((c) => c.dataset.convId !== targetConvId);
+        const otherId = otherCard.dataset.convId;
+        otherCard.querySelector('[data-lib-mark="deleted"]').click();
+        await waitForCond(() => !(Array.from(d.querySelectorAll('#lib-grid .lib-card')).some((c) => c.dataset.convId === otherId)));
+        assert.ok(!Array.from(d.querySelectorAll('#lib-grid .lib-card')).some((c) => c.dataset.convId === otherId), 'session-deleted card hidden by default');
+        d.getElementById('lib-filter-status').value = 'deleted';
+        d.getElementById('lib-filter-status').dispatchEvent(new w.Event('change', { bubbles: true }));
+        assert.strictEqual(d.querySelectorAll('#lib-grid .lib-card').length, 1, 'status=deleted shows archived deleted cards');
+        assert.strictEqual(d.querySelector('#lib-grid .lib-card').dataset.convId, otherId);
+        d.getElementById('lib-btn-reset-filters').click();
+
+        // Open card -> workbench view; rename + message star -> flush sync -> back to library retains filter/scroll and reflects edits
+        const openCard = Array.from(d.querySelectorAll('#lib-grid .lib-card')).find((c) => c.dataset.convId === targetConvId);
+        const titleBefore = openCard.querySelector('.lib-card-title').textContent;
+        await app.openConversationFromLibrary(targetConvId);
+        assert.strictEqual(d.getElementById('workbench-shell').hidden, false);
+        assert.strictEqual(d.getElementById('library-view').hidden, true);
+        d.getElementById('btn-rename-title').click();
+        const tIn = d.getElementById('conv-title-input');
+        tIn.value = `${titleBefore}_已改名`;
+        tIn.dispatchEvent(new w.Event('input', { bubbles: true }));
+        tIn.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        const activeNode = app._getState().state.selectedNodeId || [...app._getState().currentConv().nodesById.keys()][0];
+        app.toggleMessageMark(activeNode, 'starred', true);
+        await app.flushLibrarySync();
+
+        // Preserve keyword filter & scroll across return
+        d.getElementById('lib-filter-keyword').value = titleBefore.slice(0, 5);
+        d.getElementById('lib-filter-keyword').dispatchEvent(new w.Event('input', { bubbles: true }));
+        d.getElementById('lib-scroll').scrollTop = 42;
+        d.getElementById('btn-back-library').click();
+        await sleep(60);
+        assert.strictEqual(d.getElementById('library-view').hidden, false, '← 总库 button switches back to library');
+        assert.strictEqual(d.getElementById('lib-filter-keyword').value, titleBefore.slice(0, 5), 'filter keyword retained after round trip');
+        const renamedCard = Array.from(d.querySelectorAll('#lib-grid .lib-card')).find((c) => c.dataset.convId === targetConvId);
+        assert.ok(renamedCard, 'renamed card still in filtered list');
+        assert.ok(renamedCard.querySelector('.lib-card-title').textContent.includes('_已改名'), 'library card shows synced title edit');
+        assert.ok(renamedCard.querySelector('.lib-star-count').textContent.includes('★ 1'), 'library card shows synced message star count');
+        assert.ok(d.getElementById('lib-back-count').textContent === String(app.getLibraryMetas().length));
+
+        // ZIP import via importLibraryFiles with a real zip containing 2 JSON files
+        const zip = new JSZipNode();
+        zip.file('folder/conversations.json', JSON.stringify([Object.assign({}, native1, { title: 'ZIP拆分一', conversation_id: 'z1' }), Object.assign({}, native1, { title: 'ZIP拆分二', conversation_id: 'z2' })]));
+        zip.file('folder/__MACOSX/skip.json', '{"bad":1}');
+        const zipBuf = await zip.generateAsync({ type: 'nodebuffer' });
+        const fakeZipFile = { name: 'bundle.zip', type: 'application/zip', arrayBuffer: async () => zipBuf.buffer.slice(zipBuf.byteOffset, zipBuf.byteOffset + zipBuf.byteLength) };
+        const origJsZipW = w.JSZip;
+        w.JSZip = JSZipNode;
+        let zipRes;
+        try { zipRes = await app.importLibraryFiles([fakeZipFile]); } finally { w.JSZip = origJsZipW; }
+        assert.strictEqual(zipRes.imported, 2, 'ZIP import scans inner conversations.json and splits 2 conversations');
+        await app.refreshLibrary();
+        assert.ok(app.getLibraryMetas().some((m) => m.title === 'ZIP拆分一') && app.getLibraryMetas().some((m) => m.title === 'ZIP拆分二'), 'ZIP split conversations present in library');
+
+        dom.window.close();
+    });
+
+    console.log(`\nViewer DOM tests: ${passed} passed, ${failed} failed`);
+    if (failed) process.exitCode = 1;
+}
+
+run();

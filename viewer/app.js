@@ -1,0 +1,4292 @@
+(function () {
+    'use strict';
+
+    const root = typeof window !== 'undefined' ? window : globalThis;
+    root.ChatArchive = root.ChatArchive || {};
+
+    const LS_KEYS = {
+        theme: 'chatArchive.theme',
+        density: 'chatArchive.listDensity',
+        leftWidth: 'chatArchive.leftWidth',
+        infoCollapsed: 'chatArchive.infoCollapsed',
+        readingWidth: 'chatArchive.readingWidth',
+        readingFullWidth: 'chatArchive.readingFullWidth',
+        settings: 'chatArchive.exportSettings.v2',
+        artifactNames: 'chatArchive.artifactNames.v1'
+    };
+
+    const DEFAULT_READING_WIDTH = 960;
+    const MIN_READING_WIDTH = 680;
+
+    const SUN_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
+    const MOON_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+
+    const state = {
+        inited: false,
+        conversations: [],
+        activeConvIndex: 0,
+        selectedNodeId: null,
+        searchQuery: '',
+        density: 'compact',
+        leftWidth: 380,
+        viewMode: 'detail',
+        infoCollapsed: false,
+        readingWidth: DEFAULT_READING_WIDTH,
+        readingFullWidth: false,
+        activeSessionId: null,
+        activeLibraryConvId: null,
+        titleEditing: false,
+        openerOrigin: null,
+        retryingAssetIds: new Set(),
+        settings: {
+            commentaryMode: 'omit',
+            citationMode: 'strip',
+            dilPriority: 'dil',
+            includeThinking: false,
+            includeTools: false,
+            includeTextAttachments: true,
+            includeArtifactContent: true,
+            artifactNamingRule: 'original',
+            confirmDownloadName: true,
+            codeWrap: true
+        },
+        convUi: new Map()
+    };
+
+    function $(id) { return (typeof document !== 'undefined' && document) ? document.getElementById(id) : null; }
+
+    function lsGet(key) {
+        try { return window.localStorage ? window.localStorage.getItem(key) : null; } catch (_) { return null; }
+    }
+    function lsSet(key, value) {
+        try { if (window.localStorage) window.localStorage.setItem(key, value); } catch (_) {}
+    }
+
+    function clampLeftWidth(w) {
+        if (!Number.isFinite(w)) return 380;
+        const maxW = Math.min(760, Math.max(360, window.innerWidth - 480));
+        return Math.min(maxW, Math.max(280, Math.round(w)));
+    }
+
+    function Adapters() { return root.ChatArchive.Adapters; }
+    function Normalizer() { return root.ChatArchive.ContentNormalizer; }
+    function Builder() { return root.ChatArchive.MarkdownBuilder; }
+    function LibStoreApi() { return root.ChatArchive.LibraryStore; }
+
+    function loadAllArtifactNames() {
+        try {
+            const raw = JSON.parse(lsGet(LS_KEYS.artifactNames) || '{}');
+            return raw && typeof raw === 'object' ? raw : {};
+        } catch (_) { return {}; }
+    }
+
+    function loadConvArtifactNames(conv) {
+        const all = loadAllArtifactNames();
+        const entry = all[conv.id];
+        return entry && typeof entry === 'object' ? Object.assign({}, entry) : {};
+    }
+
+    function persistConvArtifactNames(conv) {
+        const ui = getConvUi(conv);
+        const all = loadAllArtifactNames();
+        if (Object.keys(ui.artifactNames).length) all[conv.id] = ui.artifactNames;
+        else delete all[conv.id];
+        lsSet(LS_KEYS.artifactNames, JSON.stringify(all));
+    }
+
+    function artifactKeyOf(b) { return String(b.artifactId || b.filename || b.title || 'artifact'); }
+
+    function artifactExtOf(b) {
+        const m = /\.([A-Za-z0-9]{1,12})$/.exec(String(b.filename || ''));
+        if (m) return `.${m[1]}`;
+        if (b.language === 'html') return '.html';
+        if (b.language === 'markdown') return '.md';
+        return '.txt';
+    }
+
+    function computeArtifactNameFor(conv, b) {
+        const ui = getConvUi(conv);
+        const usedNames = new Set();
+        let result = '';
+        const all = [];
+        if (conv && conv.nodesById) {
+            for (const node of conv.nodesById.values()) {
+                for (const blk of node.blocks || []) if (blk && blk.type === 'artifact') all.push(blk);
+            }
+        }
+        const targets = all.length ? all : [b];
+        for (const blk of targets) {
+            const name = Builder().computeArtifactDownloadName({
+                rule: state.settings.artifactNamingRule,
+                convTitle: conv ? conv.title : '',
+                title: blk.title,
+                origFilename: blk.filename,
+                ext: artifactExtOf(blk),
+                manualName: ui.artifactNames[artifactKeyOf(blk)] || '',
+                usedNames
+            });
+            usedNames.add(name);
+            if (blk === b) result = name;
+        }
+        if (!result) {
+            result = Builder().computeArtifactDownloadName({
+                rule: state.settings.artifactNamingRule,
+                convTitle: conv ? conv.title : '',
+                title: b.title,
+                origFilename: b.filename,
+                ext: artifactExtOf(b),
+                manualName: ui.artifactNames[artifactKeyOf(b)] || '',
+                usedNames
+            });
+        }
+        return result;
+    }
+
+    // ----- Prism local highlighting (never touches sandbox iframe documents) -----
+    const PRISM_LANG_ALIASES = {
+        html: 'markup', htm: 'markup', xml: 'markup', svg: 'markup', rss: 'markup',
+        js: 'javascript', mjs: 'javascript', cjs: 'javascript',
+        ts: 'typescript', py: 'python', sh: 'bash', shell: 'bash', zsh: 'bash',
+        ps1: 'powershell', pwsh: 'powershell', yml: 'yaml', md: 'markdown', 'c++': 'cpp'
+    };
+    const PRISM_LANG_SET = new Set([
+        'markup', 'css', 'clike', 'javascript', 'typescript', 'jsx', 'tsx', 'python', 'bash', 'powershell',
+        'json', 'yaml', 'sql', 'rust', 'go', 'c', 'cpp', 'java', 'diff', 'markdown'
+    ]);
+
+    function resolvePrismLang(lang) {
+        const raw = String(lang || '').toLowerCase().replace(/^language-/, '').trim();
+        const mapped = PRISM_LANG_ALIASES[raw] || raw;
+        return PRISM_LANG_SET.has(mapped) ? mapped : '';
+    }
+
+    function applyPrismHighlight(pre, codeEl, lang, sourceText) {
+        const text = sourceText !== undefined ? String(sourceText) : String(pre.textContent || '');
+        const resolved = resolvePrismLang(lang);
+        if (!resolved || text.length > 100000) return false;
+        const Prism = root.Prism;
+        if (!Prism || typeof Prism.highlight !== 'function' || !Prism.languages || !Prism.languages[resolved]) return false;
+        try {
+            const html = Prism.highlight(text, Prism.languages[resolved], resolved);
+            pre.classList.add('prism-code');
+            const targetCode = codeEl || pre.querySelector('code');
+            if (targetCode) {
+                targetCode.innerHTML = html;
+                if (!targetCode.classList.contains(`language-${resolved}`)) targetCode.classList.add(`language-${resolved}`);
+            } else {
+                pre.innerHTML = html;
+            }
+            return true;
+        } catch (_) { return false; }
+    }
+
+    function currentConv() { return state.conversations[state.activeConvIndex] || null; }
+
+    function getConvUi(conv) {
+        if (!conv) return null;
+        if (!state.convUi.has(conv.id)) {
+            state.convUi.set(conv.id, {
+                branchSelection: Adapters().initBranchSelection(conv),
+                scope: 'current',
+                detailTab: 'content',
+                contentSource: 'clean',
+                manualOverrides: seedManualOverrides(conv, {}),
+                markFilter: 'all',
+                expandedStreamProcess: new Set(),
+                artifactNames: loadConvArtifactNames(conv)
+            });
+        }
+        return state.convUi.get(conv.id);
+    }
+
+    // ----- Persistent marks (conversation-level + node.id keyed message-level) -----
+
+    const MARK_TYPES = ['starred', 'completed', 'deleted'];
+    const MARK_LABELS = { starred: '星标', completed: '完成', deleted: '删除' };
+
+    const STAR_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><polygon points="12 2.6 15 8.7 21.6 9.6 16.8 14.3 17.9 20.9 12 17.8 6.1 20.9 7.2 14.3 2.4 9.6 9 8.7"/></svg>';
+    const DONE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.7 2.7L16.2 9"/></svg>';
+    const DEL_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+    const COPY_BTN_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+    const CHEVRON_UP_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 15l-6-6-6 6"/></svg>';
+    const CHEVRON_DOWN_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
+    const PREVIEW_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01"/></svg>';
+    const CODE_VIEW_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 7l-5 5 5 5M15.5 7l5 5-5 5M13.5 5l-3 14"/></svg>';
+    const DOWNLOAD_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg>';
+    const MARK_SVGS = { starred: STAR_SVG, completed: DONE_SVG, deleted: DEL_SVG };
+
+    function ensureConvMarks(conv) {
+        if (!conv) return null;
+        if (!conv.marks || typeof conv.marks !== 'object') {
+            conv.marks = { updated_at: new Date(0).toISOString(), conversation: { starred: false, completed: false, deleted: false }, messages: {} };
+        }
+        if (!conv.marks.conversation) conv.marks.conversation = { starred: false, completed: false, deleted: false };
+        if (!conv.marks.messages) conv.marks.messages = {};
+        return conv.marks;
+    }
+
+    function getMsgMarkFlags(conv, nodeId) {
+        const m = ensureConvMarks(conv).messages[nodeId];
+        return {
+            starred: Boolean(m && m.starred),
+            completed: Boolean(m && m.completed),
+            deleted: Boolean(m && m.deleted)
+        };
+    }
+
+    function persistConvMarks(conv) {
+        const marks = ensureConvMarks(conv);
+        for (const id of Object.keys(marks.messages)) {
+            const m = marks.messages[id];
+            if (!m || (!m.starred && !m.completed && !m.deleted)) delete marks.messages[id];
+        }
+        marks.updated_at = new Date().toISOString();
+        lsSet(Adapters().getMarksStorageKey(conv), JSON.stringify(marks));
+    }
+
+    function seedManualOverrides(conv, baseOverrides) {
+        const out = Object.assign({}, baseOverrides || {});
+        const marks = ensureConvMarks(conv);
+        for (const [id, m] of Object.entries(marks.messages)) {
+            if (m && m.deleted) out[id] = false;
+        }
+        return out;
+    }
+
+    function toggleMessageMark(conv, nodeId, type, forceValue) {
+        if (!conv || !MARK_TYPES.includes(type) || !nodeId || !conv.nodesById.has(nodeId)) return;
+        const marks = ensureConvMarks(conv);
+        const cur = Object.assign({ starred: false, completed: false, deleted: false }, marks.messages[nodeId] || {});
+        const nextVal = forceValue !== undefined ? Boolean(forceValue) : !cur[type];
+        cur[type] = nextVal;
+        marks.messages[nodeId] = cur;
+        const ui = getConvUi(conv);
+        if (type === 'deleted') {
+            if (nextVal) ui.manualOverrides[nodeId] = false;
+            else delete ui.manualOverrides[nodeId];
+        }
+        persistConvMarks(conv);
+        renderLeftList({ keepListScroll: true });
+        renderReadingPane();
+        refreshMarkExportCounts();
+        refreshOpenExportPreview();
+        if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
+    }
+
+    function toggleConversationMark(conv, type, forceValue) {
+        if (!conv || !MARK_TYPES.includes(type)) return;
+        const marks = ensureConvMarks(conv);
+        const nextVal = forceValue !== undefined ? Boolean(forceValue) : !marks.conversation[type];
+        marks.conversation[type] = nextVal;
+        persistConvMarks(conv);
+        renderLeftHeader(conv);
+        if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
+    }
+
+    function buildMarkButtons(conv, node, large) {
+        const flags = getMsgMarkFlags(conv, node.id);
+        const wrap = document.createElement('span');
+        wrap.className = large ? 'detail-mark-group' : 'comf-mark-group';
+        for (const type of MARK_TYPES) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'mark-btn' + (large ? ' mark-btn-lg' : '') + (flags[type] ? ' active' : '');
+            b.dataset.mark = type;
+            b.dataset.markNodeId = node.id;
+            b.title = `${MARK_LABELS[type]}标记${type === 'deleted' ? '（默认不导出）' : ''} · 快捷键 ${type === 'starred' ? 'S' : type === 'completed' ? 'C' : 'D'}`;
+            b.setAttribute('aria-label', `切换${MARK_LABELS[type]}标记`);
+            b.setAttribute('aria-pressed', String(flags[type]));
+            b.innerHTML = MARK_SVGS[type];
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                toggleMessageMark(conv, node.id, type);
+            });
+            wrap.appendChild(b);
+        }
+        return wrap;
+    }
+
+    function buildMarkBadges(conv, nodeId) {
+        const flags = getMsgMarkFlags(conv, nodeId);
+        if (!flags.starred && !flags.completed && !flags.deleted) return null;
+        const wrap = document.createElement('span');
+        wrap.className = 'mark-badges';
+        if (flags.deleted) {
+            const d = document.createElement('span');
+            d.className = 'mark-badge mark-badge-del';
+            d.title = '已标删除';
+            d.textContent = '🗑';
+            wrap.appendChild(d);
+        }
+        if (flags.starred) {
+            const s = document.createElement('span');
+            s.className = 'mark-badge mark-badge-star';
+            s.title = '已标星标';
+            s.innerHTML = STAR_SVG.replace('width="14" height="14"', 'width="12" height="12"');
+            wrap.appendChild(s);
+        }
+        if (flags.completed) {
+            const d = document.createElement('span');
+            d.className = 'mark-badge mark-badge-done';
+            d.title = '已标完成';
+            d.innerHTML = DONE_SVG.replace('width="14" height="14"', 'width="12" height="12"');
+            wrap.appendChild(d);
+        }
+        return wrap;
+    }
+
+    function getNodeSourceText(conv, node, sourceKey) {
+        if (sourceKey === 'raw') return nodeRawText(node);
+        if (sourceKey === 'fallback') return getCleanedText(conv, node, 'fallback');
+        return getCleanedText(conv, node, 'clean');
+    }
+
+    async function copyNodeText(nodeId, sourceKey) {
+        const conv = currentConv();
+        if (!conv) return false;
+        const node = conv.nodesById.get(nodeId);
+        if (!node) return false;
+        const key = sourceKey || (getConvUi(conv).contentSource === 'raw' ? 'raw' : getConvUi(conv).contentSource);
+        const text = getNodeSourceText(conv, node, key);
+        const ok = await copyText(text);
+        if (ok) showToast(`已复制本条消息（${key === 'raw' ? '原文' : key === 'fallback' ? 'fallbackMarkdown' : '清洗后'}，${text.length} 字符）`);
+        else showToast('复制失败，请检查浏览器剪贴板权限');
+        return ok;
+    }
+
+    // ----- Formatting helpers -----
+
+    function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+    function formatShortTime(iso) {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (!Number.isFinite(d.getTime())) return '';
+        return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+
+    function formatFullTime(iso) {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (!Number.isFinite(d.getTime())) return '';
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+
+    function roleLabel(node) {
+        if (node.kind === 'commentary' || node.isCommentary) return '过渡';
+        if (node.role === 'user' || node.kind === 'user_message') return 'User';
+        return 'AI';
+    }
+
+    function rolePillClass(node) {
+        const lbl = roleLabel(node);
+        return lbl === '过渡' ? 'role-commentary' : (lbl === 'User' ? 'role-user' : 'role-ai');
+    }
+
+    function nodeRawText(node) {
+        const blocks = Array.isArray(node.blocks) ? node.blocks : [];
+        const fromBlocks = blocks
+            .filter((b) => b.type === 'text' || b.type === 'commentary')
+            .map((b) => (b.rawText !== undefined ? b.rawText : b.text))
+            .filter((s) => typeof s === 'string' && s.trim())
+            .join('\n\n');
+        return fromBlocks || node.rawText || '';
+    }
+
+    function getCleanedText(conv, node, sourceMode) {
+        const meta = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
+        const dilPriority = sourceMode === 'fallback' ? 'fallback' : state.settings.dilPriority;
+        return Normalizer().normalizeMarkdown(nodeRawText(node), {
+            metadata: meta,
+            citationMode: state.settings.citationMode,
+            dilPriority,
+            fallbackMarkdown: node.fallbackMarkdown || ''
+        });
+    }
+
+    const USER_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg>';
+    const AI_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.4L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.6z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>';
+    const TRANS_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-8 8H5l-2 2V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/><path d="M8 10h8M8 14h5"/></svg>';
+
+    function roleIconSvg(node) {
+        const lbl = roleLabel(node);
+        return lbl === '过渡' ? TRANS_ICON_SVG : (lbl === 'User' ? USER_ICON_SVG : AI_ICON_SVG);
+    }
+
+    function summaryOf(conv, node) {
+        const clean = getCleanedText(conv, node, 'clean');
+        const codeBlocks = [];
+        clean.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code) => { codeBlocks.push(code); return ' '; });
+        let summary;
+        if (codeBlocks.length && node.contentType === 'code') {
+            const firstLine = codeBlocks.map((c) => c.split('\n').map((l) => l.trim()).find(Boolean)).find(Boolean) || '';
+            summary = `代码 · ${firstLine}`;
+        } else {
+            summary = clean.replace(/```[\s\S]*?```/g, ' [代码] ').replace(/[#>*_`|~\-]+/g, ' ').replace(/\s+/g, ' ').trim();
+            if (codeBlocks.length) {
+                const firstLine = codeBlocks[0].split('\n').map((l) => l.trim()).find(Boolean) || '';
+                summary = `${summary.replace(/\s*\[代码\]/g, '').trim()} [代码: ${firstLine}]`;
+            }
+        }
+        return summary.replace(/(\[代码\]\s*){2,}/g, '[代码] ').replace(/\s+/g, ' ').trim();
+    }
+
+    // ----- Selection & checkboxes -----
+
+    function builderOptions(conv) {
+        const ui = getConvUi(conv);
+        return Object.assign({}, state.settings, {
+            scope: ui.scope,
+            manualOverrides: ui.manualOverrides,
+            branchSelection: ui.branchSelection
+        });
+    }
+
+    function isChecked(node) {
+        return Builder().isNodeChecked(node, { manualOverrides: getConvUi(currentConv()).manualOverrides, ...state.settings });
+    }
+
+    function setNodeChecked(conv, node, checked) {
+        if (!conv || !node) return false;
+        getConvUi(conv).manualOverrides[node.id] = Boolean(checked);
+        return false;
+    }
+
+    function handleNodeCheckboxChange(conv, node, checked) {
+        setNodeChecked(conv, node, checked);
+        updateCheckedSummary();
+        refreshOpenExportPreview();
+    }
+
+    function getBaseLeftItems(conv) {
+        const ui = getConvUi(conv);
+        return Builder().getCandidateMessageNodes(conv, { scope: ui.scope, branchSelection: ui.branchSelection });
+    }
+
+    function getFilteredLeftItems(conv) {
+        const base = getBaseLeftItems(conv);
+        const filter = getConvUi(conv).markFilter || 'all';
+        let marked = base;
+        if (filter === 'starred') marked = base.filter((n) => getMsgMarkFlags(conv, n.id).starred);
+        else if (filter === 'completed') marked = base.filter((n) => getMsgMarkFlags(conv, n.id).completed);
+        else if (filter === 'undeleted') marked = base.filter((n) => !getMsgMarkFlags(conv, n.id).deleted);
+        const q = state.searchQuery.trim().toLowerCase();
+        if (!q) return { base, filtered: marked };
+        const filtered = marked.filter((n) => summaryOf(conv, n).toLowerCase().includes(q) || roleLabel(n).toLowerCase().includes(q));
+        return { base, filtered };
+    }
+
+    function selectNode(nodeId, opts = {}) {
+        state.selectedNodeId = nodeId;
+        highlightLeftSelection();
+        if (state.viewMode === 'detail') renderReadingPane();
+        else {
+            updateStreamSelection(opts.scrollRight !== false);
+        }
+        if (opts.scrollLeft !== false) {
+            const row = $('msg-list').querySelector(`.msg-selectable[data-node-id="${cssEscape(nodeId)}"]`);
+            if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' });
+        }
+    }
+
+    function cssEscape(s) {
+        if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(String(s));
+        return String(s).replace(/["\\]/g, '\\$&');
+    }
+
+    function highlightLeftSelection() {
+        const listEl = $('msg-list');
+        if (!listEl) return;
+        listEl.querySelectorAll('.msg-selectable').forEach((el) => {
+            el.classList.toggle('selected', el.dataset.nodeId === state.selectedNodeId);
+        });
+    }
+
+    function switchBranchRelative(conv, node, delta) {
+        const ui = getConvUi(conv);
+        const info = Adapters().getBranchInfo(conv, node, ui.branchSelection);
+        if (!info || info.siblings.length < 2) return;
+        const nextIdx = (info.index + delta + info.siblings.length) % info.siblings.length;
+        const target = info.siblings[nextIdx];
+
+        let offset = 0;
+        let cur = node;
+        while (cur && cur.id !== info.anchorId && offset < 12) {
+            cur = cur.parentId ? conv.nodesById.get(cur.parentId) : null;
+            if (cur) offset++;
+        }
+        ui.branchSelection[info.parentKey] = target.id;
+        const newPath = Adapters().getActivePathIds(conv, ui.branchSelection);
+        const idxNew = newPath.indexOf(target.id);
+        if (idxNew >= 0) {
+            const nonProcFrom = (startIdx) => newPath.slice(Math.max(0, startIdx)).map((id) => conv.nodesById.get(id)).find((n) => n && !n.isHidden && !Adapters().PROCESS_KINDS.has(n.kind));
+            const chosen = nonProcFrom(idxNew + (offset || 0)) || nonProcFrom(idxNew) || target;
+            state.selectedNodeId = chosen.id;
+        } else {
+            state.selectedNodeId = target.id;
+        }
+        renderAll({ keepListScroll: true });
+    }
+
+    // ----- DOM builders for controls -----
+
+    function makeCheckbox(checked, onChange, labelText) {
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = checked;
+        cb.addEventListener('click', (e) => e.stopPropagation());
+        cb.addEventListener('change', (e) => {
+            e.stopPropagation();
+            onChange(cb.checked);
+        });
+        void labelText;
+        return cb;
+    }
+
+    function makeBranchSwitcher(conv, node) {
+        const ui = getConvUi(conv);
+        const info = Adapters().getBranchInfo(conv, node, ui.branchSelection);
+        if (!info || info.siblings.length < 2) return null;
+        const wrap = document.createElement('span');
+        wrap.className = 'row-branch';
+        wrap.addEventListener('click', (e) => e.stopPropagation());
+
+        const prev = document.createElement('button');
+        prev.type = 'button';
+        prev.textContent = '<';
+        prev.title = '上一个分支';
+        prev.setAttribute('aria-label', '上一个分支');
+        prev.addEventListener('click', (e) => { e.stopPropagation(); switchBranchRelative(conv, node, -1); });
+
+        const label = document.createElement('span');
+        label.textContent = `${info.index + 1}/${info.siblings.length}`;
+
+        const next = document.createElement('button');
+        next.type = 'button';
+        next.textContent = '>';
+        next.title = '下一个分支';
+        next.setAttribute('aria-label', '下一个分支');
+        next.addEventListener('click', (e) => { e.stopPropagation(); switchBranchRelative(conv, node, 1); });
+
+        wrap.appendChild(prev);
+        wrap.appendChild(label);
+        wrap.appendChild(next);
+        return wrap;
+    }
+
+    // ----- Left list rendering -----
+
+    function renderLeftList(opts = {}) {
+        const listEl = $('msg-list');
+        const prevScroll = listEl.scrollTop;
+        listEl.textContent = '';
+        const conv = currentConv();
+        if (!conv) {
+            const hint = document.createElement('div');
+            hint.className = 'empty-list-hint';
+            hint.textContent = '尚未加载归档。\n点击右上角「打开 .json」或拖入文件。';
+            listEl.appendChild(hint);
+            return;
+        }
+
+        const { filtered } = getFilteredLeftItems(conv);
+        const seqMap = new Map(getBaseLeftItems(conv).map((n, i) => [n.id, i + 1]));
+
+        if (!filtered.length) {
+            const hint = document.createElement('div');
+            hint.className = 'empty-list-hint';
+            const ui = getConvUi(conv);
+            hint.textContent = state.searchQuery ? '没有匹配搜索条件的消息'
+                : (ui.markFilter && ui.markFilter !== 'all') ? '没有符合当前标记筛选的消息'
+                : '当前分支暂无可读消息';
+            listEl.appendChild(hint);
+        }
+
+        for (const node of filtered) {
+            const seq = seqMap.get(node.id) || 1;
+            if (state.density === 'comfortable') {
+                listEl.appendChild(buildComfortableRow(conv, node, seq));
+            } else {
+                listEl.appendChild(buildCompactRow(conv, node, seq));
+            }
+        }
+
+        if (!opts.keepListScroll) listEl.scrollTop = 0;
+        else listEl.scrollTop = prevScroll;
+        highlightLeftSelection();
+        updateCheckedSummary();
+    }
+
+    function buildCompactRow(conv, node, seq) {
+        const marks = getMsgMarkFlags(conv, node.id);
+        const row = document.createElement('div');
+        row.className = 'msg-row-compact msg-selectable' + (node.id === state.selectedNodeId ? ' selected' : '') + (marks.deleted ? ' is-deleted' : '');
+        row.dataset.nodeId = node.id;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', String(node.id === state.selectedNodeId));
+
+        row.appendChild(makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v)));
+        row.querySelector('input').className = 'row-check';
+
+        const num = document.createElement('span');
+        num.className = 'row-num';
+        num.textContent = '#' + seq;
+        row.appendChild(num);
+
+        const pill = document.createElement('span');
+        pill.className = 'role-pill ' + rolePillClass(node);
+        pill.textContent = roleLabel(node);
+        row.appendChild(pill);
+
+        const summary = document.createElement('span');
+        summary.className = 'row-summary';
+        summary.textContent = summaryOf(conv, node) || '（媒体 / 附件消息）';
+        summary.title = summary.textContent;
+        row.appendChild(summary);
+
+        const stepCount = Array.isArray(node.processNodeIds) ? node.processNodeIds.length : 0;
+        if (stepCount > 0) {
+            const st = document.createElement('span');
+            st.className = 'row-steps';
+            st.textContent = `${stepCount} 步`;
+            st.title = `关联 ${stepCount} 条思考 / 工具步骤`;
+            row.appendChild(st);
+        }
+
+        const badges = buildMarkBadges(conv, node.id);
+        if (badges) row.appendChild(badges);
+
+        const bs = makeBranchSwitcher(conv, node);
+        if (bs) row.appendChild(bs);
+
+        row.addEventListener('click', () => selectNode(node.id));
+        return row;
+    }
+
+    function buildComfortableRow(conv, node, seq) {
+        const marks = getMsgMarkFlags(conv, node.id);
+        const card = document.createElement('div');
+        card.className = 'msg-card-comfortable msg-selectable' + (node.id === state.selectedNodeId ? ' selected' : '') + (marks.deleted ? ' is-deleted' : '');
+        card.dataset.nodeId = node.id;
+        card.setAttribute('role', 'option');
+
+        const head = document.createElement('div');
+        head.className = 'comf-head';
+        const cb = makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v));
+        cb.className = 'row-check';
+        head.appendChild(cb);
+
+        const pill = document.createElement('span');
+        pill.className = 'role-pill ' + rolePillClass(node);
+        pill.textContent = roleLabel(node);
+        head.appendChild(pill);
+
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'comf-role-icon ' + rolePillClass(node);
+        iconSpan.style.background = 'transparent';
+        iconSpan.innerHTML = roleIconSvg(node);
+        head.appendChild(iconSpan);
+
+        const time = document.createElement('span');
+        time.className = 'comf-time';
+        time.textContent = `${'#' + seq}${formatShortTime(node.timestamp) ? ' · ' + formatShortTime(node.timestamp) : ''}`;
+        head.appendChild(time);
+
+        const spacer = document.createElement('span');
+        spacer.className = 'comf-spacer';
+        head.appendChild(spacer);
+
+        const steps = Array.isArray(node.processNodeIds) ? node.processNodeIds.length : 0;
+        if (steps > 0) {
+            const stepBadge = document.createElement('span');
+            stepBadge.className = 'row-steps';
+            stepBadge.textContent = `${steps} 步`;
+            head.appendChild(stepBadge);
+        }
+
+        head.appendChild(buildMarkButtons(conv, node, false));
+
+        const bs = makeBranchSwitcher(conv, node);
+        if (bs) head.appendChild(bs);
+        card.appendChild(head);
+
+        const excerpt = document.createElement('p');
+        excerpt.className = 'comf-excerpt';
+        excerpt.textContent = summaryOf(conv, node) || '（媒体 / 附件消息）';
+        card.appendChild(excerpt);
+
+        card.addEventListener('click', () => selectNode(node.id));
+        return card;
+    }
+
+    function updateCheckedSummary() {
+        const conv = currentConv();
+        const el = $('checked-summary');
+        if (!conv) {
+            if (el) el.textContent = '已选 0 / 0 条';
+            if ($('conv-count')) $('conv-count').textContent = '0 条';
+            return;
+        }
+        const base = getBaseLeftItems(conv);
+        const checked = base.filter((n) => isChecked(n)).length;
+        if (el) el.textContent = `已选 ${checked} / ${base.length} 条`;
+        const countEl = $('conv-count');
+        if (countEl) countEl.textContent = `${base.length} 条`;
+    }
+
+    function renderConvSelectorOptions() {
+        const sel = $('conv-selector');
+        sel.textContent = '';
+        state.conversations.forEach((c, idx) => {
+            const opt = document.createElement('option');
+            opt.value = String(idx);
+            const cm = ensureConvMarks(c).conversation;
+            const prefix = `${cm.starred ? '★ ' : ''}${cm.completed ? '✓ ' : ''}${cm.deleted ? '[已删] ' : ''}`;
+            opt.textContent = `${prefix}${c.title} (${c.platform === 'gemini' ? 'Gemini' : 'ChatGPT'})`;
+            sel.appendChild(opt);
+        });
+        sel.hidden = state.conversations.length <= 1;
+        sel.value = String(state.activeConvIndex);
+    }
+
+    function applyInfoCollapsed(collapsed, persist) {
+        state.infoCollapsed = Boolean(collapsed);
+        const card = $('info-card');
+        const body = $('info-card-body');
+        const btn = $('btn-toggle-info');
+        card.classList.toggle('collapsed', state.infoCollapsed);
+        body.hidden = state.infoCollapsed;
+        btn.setAttribute('aria-expanded', String(!state.infoCollapsed));
+        btn.title = state.infoCollapsed ? '展开信息卡' : '收起信息卡';
+        btn.innerHTML = state.infoCollapsed ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+        if (persist) lsSet(LS_KEYS.infoCollapsed, state.infoCollapsed ? '1' : '0');
+    }
+
+    function renderLeftHeader(conv) {
+        const titleInput = $('conv-title-input');
+        const titleText = $('conv-title-text');
+        const val = conv ? conv.title : '打开 JSON 开始阅读';
+        if (!state.titleEditing) {
+            titleInput.value = val;
+            titleInput.hidden = true;
+            if (titleText) { titleText.hidden = false; titleText.textContent = val || '未命名会话'; }
+        }
+        $('conv-model').textContent = (conv && conv.modelSlug) || '未知模型';
+        const icon = $('conv-platform-icon');
+        icon.src = conv && conv.platform === 'gemini' ? 'icons/Gemini.svg' : 'icons/ChatGPT.svg';
+        icon.parentElement.style.background = conv && conv.platform === 'gemini' ? 'transparent' : '#efece6';
+        icon.alt = conv && conv.platform === 'gemini' ? 'Gemini' : 'ChatGPT';
+
+        const cm = conv ? ensureConvMarks(conv).conversation : { starred: false, completed: false, deleted: false };
+        document.querySelectorAll('[data-conv-mark]').forEach((b) => {
+            const on = Boolean(cm[b.dataset.convMark]);
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-pressed', String(on));
+        });
+        applyInfoCollapsed(state.infoCollapsed, false);
+        renderConvSelectorOptions();
+
+        document.querySelectorAll('#branch-scope-toggle .seg-btn').forEach((b) => {
+            b.classList.toggle('active', b.dataset.scope === (conv ? getConvUi(conv).scope : 'current'));
+        });
+        document.querySelectorAll('#density-toggle .seg-btn').forEach((b) => {
+            b.classList.toggle('active', b.dataset.density === state.density);
+        });
+        const markFilter = conv ? (getConvUi(conv).markFilter || 'all') : 'all';
+        document.querySelectorAll('#mark-filter-toggle .seg-btn').forEach((b) => {
+            b.classList.toggle('active', b.dataset.markFilter === markFilter);
+        });
+        document.querySelectorAll('#view-mode-toggle .seg-btn').forEach((b) => {
+            b.classList.toggle('active', b.dataset.viewMode === state.viewMode);
+        });
+        refreshMarkExportCounts();
+    }
+
+    // ----- Right reading pane -----
+
+    function renderReadingPane() {
+        const pane = $('reading-pane');
+        pane.textContent = '';
+        const conv = currentConv();
+        if (!conv) {
+            const hint = document.createElement('div');
+            hint.className = 'empty-list-hint';
+            hint.textContent = '打开任意 conversation-archive 或 ChatGPT 原生 JSON 开始阅读。\n左栏勾选消息，顶部「一键复制 Markdown」或「导出设置与预览」导出。';
+            pane.appendChild(hint);
+            return;
+        }
+        const ui = getConvUi(conv);
+        const base = getBaseLeftItems(conv);
+        if (!base.length) {
+            const hint = document.createElement('div');
+            hint.className = 'empty-list-hint';
+            hint.textContent = '当前范围没有可读消息';
+            pane.appendChild(hint);
+            return;
+        }
+        if (!state.selectedNodeId || !conv.nodesById.has(state.selectedNodeId)) {
+            state.selectedNodeId = base[0].id;
+        }
+
+        if (state.viewMode === 'stream') {
+            renderStreamView(pane, conv);
+        } else {
+            pane.appendChild(buildDetailCard(conv, conv.nodesById.get(state.selectedNodeId) || base[0], base));
+        }
+    }
+
+    function buildDetailCard(conv, node, base) {
+        const ui = getConvUi(conv);
+        const wrap = document.createElement('div');
+        wrap.className = 'detail-container';
+        const card = document.createElement('div');
+        const nodeMarks = getMsgMarkFlags(conv, node.id);
+        card.className = 'detail-card' + (nodeMarks.deleted ? ' is-deleted' : '');
+        wrap.appendChild(card);
+        wrap.appendChild(createReadingHandles());
+
+        const seq = base.findIndex((n) => n.id === node.id) + 1;
+
+        // Header
+        const header = document.createElement('div');
+        header.className = 'detail-header';
+        const meta = document.createElement('div');
+        meta.className = 'detail-title-meta';
+
+        const pill = document.createElement('span');
+        pill.className = 'role-pill detail-role ' + rolePillClass(node);
+        pill.textContent = roleLabel(node);
+        meta.appendChild(pill);
+
+        if (seq > 0) {
+            const numSpan = document.createElement('span');
+            numSpan.className = 'detail-model';
+            numSpan.textContent = '#' + seq;
+            meta.appendChild(numSpan);
+        }
+        const timeStr = formatFullTime(node.timestamp);
+        if (timeStr) {
+            const t = document.createElement('span');
+            t.className = 'detail-time';
+            t.textContent = timeStr;
+            meta.appendChild(t);
+        }
+        const mSlug = node.modelSlug || conv.modelSlug;
+        if (mSlug) {
+            const m = document.createElement('span');
+            m.className = 'detail-model';
+            m.textContent = mSlug;
+            meta.appendChild(m);
+        }
+        header.appendChild(meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'detail-header-actions';
+
+        actions.appendChild(buildMarkButtons(conv, node, true));
+        actions.appendChild(makeCopyNodeButton(conv, node, ui.contentSource));
+
+        const checkLabel = document.createElement('label');
+        checkLabel.className = 'check-inline';
+        const dCb = document.createElement('input');
+        dCb.type = 'checkbox';
+        dCb.className = 'detail-check';
+        dCb.checked = isChecked(node);
+        dCb.addEventListener('change', () => handleNodeCheckboxChange(conv, node, dCb.checked));
+        checkLabel.appendChild(dCb);
+        checkLabel.appendChild(document.createTextNode('纳入导出'));
+        actions.appendChild(checkLabel);
+
+        const bs = makeBranchSwitcher(conv, node);
+        if (bs) actions.appendChild(bs);
+
+        const rawBtn = document.createElement('button');
+        rawBtn.type = 'button';
+        rawBtn.className = 'btn btn-small';
+        rawBtn.textContent = '原始 JSON';
+        rawBtn.addEventListener('click', () => openRawModal(node.rawRef, `原始消息 JSON（${String(node.id).slice(0, 18)}）`));
+        actions.appendChild(rawBtn);
+
+        header.appendChild(actions);
+        card.appendChild(header);
+
+        const procIds = (node.processNodeIds || []).filter((id) => conv.nodesById.has(id));
+
+        if (procIds.length) card.appendChild(buildStreamProcessDetails(conv, procIds));
+
+        if (nodeRawText(node).trim()) {
+            const tabs = document.createElement('div');
+            tabs.className = 'detail-tabs detail-source-bar';
+            const srcGroup = document.createElement('div');
+            srcGroup.className = 'seg-group source-switch';
+            const sources = [{ key: 'clean', label: '清洗后' }];
+            if (node.fallbackMarkdown && node.fallbackMarkdown.trim()) sources.push({ key: 'fallback', label: 'fallbackMarkdown' });
+            sources.push({ key: 'raw', label: '原文' });
+            for (const s of sources) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'seg-btn' + ((ui.contentSource === s.key || (ui.contentSource === 'fallback' && !node.fallbackMarkdown && s.key === 'clean')) ? ' active' : '');
+                b.textContent = s.label;
+                b.dataset.contentSource = s.key;
+                b.addEventListener('click', () => { ui.contentSource = s.key; renderReadingPane(); });
+                srcGroup.appendChild(b);
+            }
+            tabs.appendChild(srcGroup);
+            card.appendChild(tabs);
+        }
+
+        const body = document.createElement('div');
+        body.className = 'detail-body';
+        const sourceMode = ui.contentSource === 'fallback' && node.fallbackMarkdown ? 'fallback' : 'clean';
+        if (ui.contentSource === 'raw' && (node.rawSourceText || nodeRawText(node)).trim()) {
+            const pre = document.createElement('pre');
+            pre.className = 'raw-original-text raw-view-text';
+            pre.textContent = node.rawSourceText || nodeRawText(node);
+            body.appendChild(pre);
+        } else {
+            renderOrderedContentBlocks(body, conv, node, sourceMode);
+        }
+
+        if (getMsgMarkFlags(conv, node.id).deleted) {
+            card.classList.add('is-marked-deleted');
+            const delWrap = document.createElement('details');
+            delWrap.className = 'deleted-content-details';
+            const sum = document.createElement('summary');
+            sum.textContent = '已标删除 · 默认不导出（点击展开正文）';
+            delWrap.appendChild(sum);
+            delWrap.appendChild(body);
+            card.appendChild(delWrap);
+        } else {
+            card.appendChild(body);
+        }
+        return wrap;
+    }
+
+    function buildStreamProcessDetails(conv, procIds) {
+        const details = document.createElement('details');
+        details.className = 'stream-process';
+        const summary = document.createElement('summary');
+        summary.textContent = `思考与工具（${procIds.length} 步）`;
+        details.appendChild(summary);
+        let loaded = false;
+        details.addEventListener('toggle', () => {
+            if (details.open && !loaded) {
+                loaded = true;
+                details.appendChild(buildProcessStepsList(conv, procIds));
+            }
+        });
+        return details;
+    }
+
+    function safeDownloadFileName(name, fallback = 'file.txt') {
+        const clean = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim();
+        return clean || fallback;
+    }
+
+    function mimeForLanguage(language, filename) {
+        const lang = String(language || '').toLowerCase();
+        if (lang === 'html' || /\.html?$/i.test(String(filename || ''))) return 'text/html';
+        if (lang === 'markdown' || lang === 'md') return 'text/markdown';
+        if (lang === 'json') return 'application/json';
+        if (lang === 'css') return 'text/css';
+        if (lang === 'javascript') return 'text/javascript';
+        return 'text/plain';
+    }
+
+    function makeCardIconBtn(title, svg, onClick, cls) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'card-icon-btn' + (cls ? ` ${cls}` : '');
+        btn.title = title;
+        btn.setAttribute('aria-label', title);
+        btn.innerHTML = svg;
+        btn.addEventListener('click', (e) => { e.stopPropagation(); onClick(btn); });
+        return btn;
+    }
+
+    function markCodeWrapTarget(pre) {
+        if (!pre) return;
+        pre.classList.add('code-wrapable');
+        pre.classList.toggle('is-wrapped', Boolean(state.settings.codeWrap));
+    }
+
+    function makeCodeWrapButton(clsSuffix) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'code-wrap-btn' + (clsSuffix ? ` ${clsSuffix}` : '');
+        const sync = () => {
+            const on = Boolean(state.settings.codeWrap);
+            btn.classList.toggle('active', on);
+            btn.setAttribute('aria-pressed', String(on));
+            btn.textContent = on ? '自动换行 ✓' : '自动换行';
+            btn.title = on ? '当前全局自动换行已开启，点击切换全部代码块为横向滚动' : '当前为横向滚动，点击让全部代码块一起自动换行';
+        };
+        sync();
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            state.settings.codeWrap = !state.settings.codeWrap;
+            persistSettings();
+            syncAllCodeWrapDom();
+        });
+        btn._syncWrapState = sync;
+        return btn;
+    }
+
+    function syncAllCodeWrapDom() {
+        const on = Boolean(state.settings.codeWrap);
+        document.querySelectorAll('pre.code-wrapable').forEach((pre) => pre.classList.toggle('is-wrapped', on));
+        document.querySelectorAll('button.code-wrap-btn').forEach((btn) => {
+            if (btn._syncWrapState) btn._syncWrapState();
+            else {
+                btn.classList.toggle('active', on);
+                btn.setAttribute('aria-pressed', String(on));
+            }
+        });
+    }
+
+    // Lazy srcdoc preview host pair: iframe is created and srcdoc written only when preview is active.
+    function createHtmlPreviewPair(content, initialMode) {
+        const previewHost = document.createElement('div');
+        previewHost.className = 'html-preview-host';
+        const frameWrap = document.createElement('div');
+        frameWrap.className = 'artifact-preview-frame';
+        previewHost.appendChild(frameWrap);
+
+        const sourceHost = document.createElement('div');
+        sourceHost.className = 'html-source-host';
+        const srcPre = document.createElement('pre');
+        srcPre.className = 'raw-original-text';
+        srcPre.textContent = content || '';
+        applyPrismHighlight(srcPre, srcPre, 'html', content || '');
+        markCodeWrapTarget(srcPre);
+        sourceHost.appendChild(srcPre);
+
+        let iframe = null;
+        let srcdocLoaded = false;
+        let mode = 'source';
+
+        const setMode = (nextMode) => {
+            mode = nextMode === 'preview' ? 'preview' : 'source';
+            if (mode === 'preview') {
+                if (!iframe) {
+                    iframe = document.createElement('iframe');
+                    iframe.className = 'artifact-iframe';
+                    iframe.setAttribute('sandbox', 'allow-scripts');
+                    iframe.setAttribute('referrerpolicy', 'no-referrer');
+                    iframe.referrerPolicy = 'no-referrer';
+                    iframe.setAttribute('loading', 'lazy');
+                    iframe.loading = 'lazy';
+                    frameWrap.appendChild(iframe);
+                }
+                if (!srcdocLoaded) {
+                    iframe.srcdoc = String(content || '');
+                    srcdocLoaded = true;
+                }
+            }
+            previewHost.hidden = mode !== 'preview';
+            sourceHost.hidden = mode !== 'source';
+        };
+        setMode(initialMode || 'source');
+        return { previewHost, sourceHost, getMode: () => mode, setMode, getIframe: () => iframe };
+    }
+
+    function artifactTypeBadge(b) {
+        if (b.language === 'html' || /\.html?$/i.test(b.filename || '')) return 'HTML';
+        if (b.kindLabel && /文档/.test(b.kindLabel)) return '文档';
+        if (b.language === 'markdown') return '文档';
+        if (b.kindLabel && /Slides|Quiz/i.test(b.kindLabel)) return 'HTML';
+        return 'Canvas';
+    }
+
+    function downloadArtifactBlock(conv, b) {
+        const targetConv = conv || currentConv();
+        const fallbackExt = artifactExtOf(b);
+        const defName = targetConv ? computeArtifactNameFor(targetConv, b) : safeDownloadFileName(b.filename, `${b.title || 'artifact'}${fallbackExt}`);
+        confirmDownloadNameDialog(defName, '确认产物下载文件名').then((chosen) => {
+            if (!chosen) return;
+            downloadBlob(b.content || '', chosen, mimeForLanguage(b.language, chosen));
+            showToast(`已下载产物：${chosen}`);
+        });
+    }
+
+    function buildArtifactCardElement(b, conv) {
+        const targetConv = conv || currentConv();
+        const box = document.createElement('div');
+        box.className = 'step-card media-block artifact-card';
+        box.dataset.artifactId = b.artifactId || '';
+
+        const head = document.createElement('div');
+        head.className = 'step-header artifact-head';
+        const titleWrap = document.createElement('span');
+        titleWrap.className = 'artifact-head-text';
+
+        const titleLine = document.createElement('div');
+        titleLine.className = 'artifact-title-line';
+        const badge = document.createElement('span');
+        badge.className = 'artifact-badge';
+        badge.textContent = artifactTypeBadge(b);
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'artifact-title';
+        titleSpan.textContent = b.title || 'Untitled';
+        titleLine.appendChild(badge);
+        titleLine.appendChild(titleSpan);
+        titleWrap.appendChild(titleLine);
+
+        const fnWrap = document.createElement('div');
+        fnWrap.className = 'artifact-fn-wrap';
+        const renderFnButton = () => {
+            const currentName = targetConv ? computeArtifactNameFor(targetConv, b) : safeDownloadFileName(b.filename, `${b.title || 'artifact'}${artifactExtOf(b)}`);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'artifact-filename';
+            btn.textContent = currentName;
+            btn.title = '点击修改文件名（仅改本地命名，不改产物内容）';
+            btn.dataset.artifactRename = artifactKeyOf(b);
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                startInlineArtifactRename(fnWrap, targetConv, b, renderFnButton);
+            });
+            fnWrap.replaceChildren(btn);
+        };
+        renderFnButton();
+        titleWrap.appendChild(fnWrap);
+        head.appendChild(titleWrap);
+
+        const isHtml = b.language === 'html' || /\.html?$/i.test(b.filename || '');
+        const actions = document.createElement('span');
+        actions.className = 'card-icon-actions';
+
+        const bodyWrap = document.createElement('div');
+        bodyWrap.className = 'artifact-card-body';
+        let collapsed = false;
+
+        if (isHtml) {
+            const pair = createHtmlPreviewPair(b.content || '', 'preview');
+            bodyWrap.appendChild(pair.previewHost);
+            bodyWrap.appendChild(pair.sourceHost);
+            const syncModeUi = () => {
+                const m = pair.getMode();
+                box.dataset.previewMode = m;
+                pvBtn.innerHTML = m === 'preview' ? CODE_VIEW_SVG : PREVIEW_SVG;
+                pvBtn.title = m === 'preview' ? '预览 / 源码（不渲染）切换（当前预览，点击看源码）' : '预览 / 源码（不渲染）切换（当前源码，点击预览）';
+                pvBtn.setAttribute('aria-pressed', String(m === 'preview'));
+                pvBtn.setAttribute('aria-label', pvBtn.title);
+            };
+            const pvBtn = makeCardIconBtn('', pair.getMode() === 'preview' ? CODE_VIEW_SVG : PREVIEW_SVG, () => {
+                pair.setMode(pair.getMode() === 'preview' ? 'source' : 'preview');
+                syncModeUi();
+            }, 'artifact-preview-toggle');
+            const collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
+                collapsed = !collapsed;
+                bodyWrap.hidden = collapsed;
+                box.dataset.collapsed = String(collapsed);
+                collapseBtn.innerHTML = collapsed ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+                collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+            }, 'artifact-collapse-btn');
+            collapseBtn.setAttribute('aria-expanded', 'true');
+            const dlBtn = makeCardIconBtn('按文件名单独下载', DOWNLOAD_ICON_SVG, () => downloadArtifactBlock(targetConv, b), 'artifact-download-btn');
+            actions.appendChild(pvBtn);
+            actions.appendChild(collapseBtn);
+            actions.appendChild(dlBtn);
+            syncModeUi();
+        } else {
+            const pvHost = document.createElement('div');
+            pvHost.className = 'artifact-md-preview md-content';
+            renderMarkdownSafeInto(pvHost, b.content || '');
+            const srcPre = document.createElement('pre');
+            srcPre.className = 'raw-original-text artifact-source-pre';
+            srcPre.textContent = b.content || '';
+            applyPrismHighlight(srcPre, srcPre, b.language, b.content || '');
+            markCodeWrapTarget(srcPre);
+            srcPre.hidden = true;
+            bodyWrap.appendChild(pvHost);
+            bodyWrap.appendChild(srcPre);
+            let mode = 'preview';
+            box.dataset.previewMode = mode;
+            const syncModeUi = () => {
+                box.dataset.previewMode = mode;
+                pvHost.hidden = mode !== 'preview';
+                srcPre.hidden = mode !== 'source';
+                pvBtn.innerHTML = mode === 'preview' ? CODE_VIEW_SVG : PREVIEW_SVG;
+                pvBtn.title = mode === 'preview' ? '预览 / 源码（不渲染）切换（当前预览）' : '预览 / 源码（不渲染）切换（当前源码）';
+                pvBtn.setAttribute('aria-pressed', String(mode === 'preview'));
+                pvBtn.setAttribute('aria-label', pvBtn.title);
+            };
+            const pvBtn = makeCardIconBtn('', CODE_VIEW_SVG, () => {
+                mode = mode === 'preview' ? 'source' : 'preview';
+                syncModeUi();
+            }, 'artifact-preview-toggle');
+            const collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
+                collapsed = !collapsed;
+                bodyWrap.hidden = collapsed;
+                box.dataset.collapsed = String(collapsed);
+                collapseBtn.innerHTML = collapsed ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+                collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+            }, 'artifact-collapse-btn');
+            collapseBtn.setAttribute('aria-expanded', 'true');
+            const dlBtn = makeCardIconBtn('按文件名单独下载', DOWNLOAD_ICON_SVG, () => downloadArtifactBlock(targetConv, b), 'artifact-download-btn');
+            actions.appendChild(pvBtn);
+            actions.appendChild(collapseBtn);
+            actions.appendChild(dlBtn);
+        }
+
+        box.dataset.collapsed = 'false';
+        head.appendChild(actions);
+        box.appendChild(head);
+        box.appendChild(bodyWrap);
+        return box;
+    }
+
+    function startInlineArtifactRename(fnWrap, conv, b, onDone) {
+        const key = artifactKeyOf(b);
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'artifact-rename-input';
+        input.value = computeArtifactNameFor(conv, b);
+        input.setAttribute('aria-label', '编辑产物文件名');
+        let settled = false;
+        const finish = (commit) => {
+            if (settled) return;
+            settled = true;
+            const val = input.value.trim();
+            if (conv) {
+                if (commit && val) uiSetArtifactName(conv, key, val);
+                else if (commit && !val) { delete getConvUi(conv).artifactNames[key]; persistConvArtifactNames(conv); }
+            }
+            onDone();
+        };
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+        });
+        input.addEventListener('blur', () => finish(true));
+        fnWrap.replaceChildren(input);
+        input.focus();
+        try {
+            const dot = input.value.lastIndexOf('.');
+            if (dot > 0) input.setSelectionRange(0, dot); else input.select();
+        } catch (_) {}
+    }
+
+    function uiSetArtifactName(conv, key, val) {
+        const ui = getConvUi(conv);
+        ui.artifactNames[key] = val;
+        persistConvArtifactNames(conv);
+    }
+    function buildCodeExecCardElement(b) {
+        const box = document.createElement('div');
+        box.className = 'step-card media-block code-exec-card';
+        const head = document.createElement('div');
+        head.className = 'step-header code-exec-head';
+        const title = document.createElement('span');
+        title.className = 'artifact-title';
+        const label = b.mode === 'stdout' ? '运行输出 (stdout)' : `代码执行 · ${b.language || 'code'}`;
+        title.textContent = b.codeEventIndex ? `${label} #${b.codeEventIndex}` : label;
+        head.appendChild(title);
+
+        const actions = document.createElement('span');
+        actions.className = 'card-icon-actions';
+        const pre = document.createElement('pre');
+        pre.className = 'raw-original-text code-exec-pre';
+        pre.textContent = b.content || '';
+        applyPrismHighlight(pre, pre, b.language, b.content || '');
+        markCodeWrapTarget(pre);
+        const wrapBtn = makeCodeWrapButton('code-exec-wrap-btn');
+        const collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
+            pre.hidden = !pre.hidden;
+            const col = pre.hidden;
+            box.dataset.collapsed = String(col);
+            collapseBtn.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+            collapseBtn.setAttribute('aria-expanded', String(!col));
+        }, 'code-exec-collapse-btn');
+        collapseBtn.setAttribute('aria-expanded', 'true');
+        const copyBtn = makeCardIconBtn('复制代码', COPY_BTN_ICON_SVG, () => {
+            copyText(b.content || '').then((ok) => showToast(ok ? '已复制代码' : '复制失败'));
+        }, 'code-exec-copy-btn');
+        actions.appendChild(wrapBtn);
+        actions.appendChild(collapseBtn);
+        actions.appendChild(copyBtn);
+        head.appendChild(actions);
+        box.appendChild(head);
+        box.appendChild(pre);
+        box.dataset.collapsed = 'false';
+        return box;
+    }
+
+    function makeCopyNodeButton(conv, node, sourceKey) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-small btn-copy-node';
+        btn.dataset.copyNodeId = node.id;
+        btn.title = '复制本条消息当前文本源内容';
+        btn.innerHTML = COPY_BTN_ICON_SVG;
+        const label = document.createElement('span');
+        label.textContent = '复制本条';
+        btn.appendChild(label);
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const ok = await copyNodeText(node.id, sourceKey || 'clean');
+            if (ok) {
+                label.textContent = '已复制';
+                setTimeout(() => { if (label.isConnected) label.textContent = '复制本条'; }, 1200);
+            }
+        });
+        return btn;
+    }
+
+    function looksLikeTextMime(mime, filename) {
+        const m = String(mime || '').toLowerCase();
+        if (m.startsWith('text/') || /json|csv|xml|javascript|markdown/.test(m)) return true;
+        return /\.(txt|md|markdown|csv|json|jsonl|py|js|ts|html|css|xml|yaml|yml|sql)$/i.test(String(filename || ''));
+    }
+
+    function isSafeHttpUrl(u) { return /^https?:\/\//i.test(String(u || '')); }
+
+    function retryAssetInBackground(assetId) {
+        const opener = window.opener;
+        if (!opener || opener.closed) {
+            showToast('原采集页已关闭：请点「下载/查看原文件」直接下载，或回原采集页重新打开预览');
+            return false;
+        }
+        let targetOrigin = state.openerOrigin || '';
+        if (!targetOrigin && document.referrer) {
+            try { targetOrigin = new URL(document.referrer).origin; } catch (_) {}
+        }
+        if (!targetOrigin) {
+            showToast('无法确认原采集页来源，请点原链接直接下载');
+            return false;
+        }
+        const sessionId = state.activeSessionId || '';
+        state.retryingAssetIds.add(assetId);
+        try { opener.postMessage({ type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId }, targetOrigin); } catch (_) {}
+        showToast('已请求原采集页后台重试内嵌该附件');
+        return true;
+    }
+
+    function buildAttachmentCardElement(b, rec, isImageLike) {
+        const failedStatus = rec?.status === 'failed' || b.status === 'failed' || (!b.remoteUrl && b.failed) || (!rec?.data && (b.failed || b.error));
+        const box = document.createElement('div');
+        box.className = 'media-block attachment-card' + (isImageLike ? ' is-image-missing' : '') + (failedStatus ? ' is-failed' : '');
+        if (b.assetId) box.dataset.assetId = b.assetId;
+        const head = document.createElement('div');
+        head.className = 'attachment-head';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'attachment-name';
+        nameEl.textContent = (isImageLike ? '[图片] ' : '') + (b.filename || rec?.filename || 'attachment');
+        head.appendChild(nameEl);
+        const embedded = Boolean(rec && rec.data && rec.status !== 'failed' && !b.failed);
+        const rawError = String(b.error || rec?.error || '下载失败');
+
+        if (failedStatus && !embedded) {
+            const metaEl = document.createElement('span');
+            metaEl.className = 'attachment-meta attachment-meta-failed';
+            metaEl.textContent = '未离线内嵌（原链接可直接下载）';
+            const timeoutHint = /超时|timeout/i.test(rawError) ? '；请检查 Tampermonkey 跨域权限是否已允许' : '';
+            metaEl.title = `具体错误：${rawError}${timeoutHint}`;
+            head.appendChild(metaEl);
+            box.appendChild(head);
+
+            const actions = document.createElement('div');
+            actions.className = 'attachment-actions';
+            const remote = b.remoteUrl || rec?.remote_url || '';
+            if (isSafeHttpUrl(remote)) {
+                const a = document.createElement('a');
+                a.className = 'btn btn-small btn-primary attachment-open-orig';
+                a.href = remote;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                a.textContent = '下载/查看原文件';
+                actions.appendChild(a);
+            }
+            if (b.assetId) {
+                const aid = b.assetId;
+                const retryBtn = document.createElement('button');
+                retryBtn.type = 'button';
+                const isRetrying = state.retryingAssetIds.has(aid);
+                retryBtn.className = 'btn btn-small attachment-retry-btn';
+                retryBtn.textContent = isRetrying ? '重试中…' : '重试内嵌';
+                retryBtn.disabled = isRetrying;
+                retryBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    if (retryAssetInBackground(aid)) {
+                        retryBtn.textContent = '重试中…';
+                        retryBtn.disabled = true;
+                    }
+                });
+                actions.appendChild(retryBtn);
+            }
+            box.appendChild(actions);
+            return box;
+        }
+
+        const metaEl = document.createElement('span');
+        metaEl.className = 'attachment-meta';
+        const parts = [];
+        const mime = b.mimeType || rec?.mime_type || '';
+        if (mime) parts.push(mime);
+        const size = b.size || rec?.size || 0;
+        if (size) parts.push(Adapters().formatBytes(size));
+        if (embedded) parts.push('已内嵌');
+        else if (b.error || rec?.error) parts.push(`未内嵌（${rawError}）`);
+        else parts.push(b.remoteUrl ? '未内嵌，提供原链接' : '仅保留文件名记录');
+        metaEl.textContent = parts.join(' · ');
+        head.appendChild(metaEl);
+        box.appendChild(head);
+
+        const actions = document.createElement('div');
+        actions.className = 'attachment-actions';
+        if (embedded) {
+            const dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.className = 'btn btn-small';
+            dlBtn.textContent = '下载附件';
+            dlBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                try {
+                    const mimeType = b.mimeType || rec.mime_type || 'application/octet-stream';
+                    const blob = rec.encoding === 'utf8'
+                        ? new Blob([rec.data], { type: `${mimeType};charset=utf-8` })
+                        : new Blob([base64ToUint8Array(rec.data)], { type: mimeType });
+                    downloadBlob(blob, b.filename || rec.filename || 'attachment', mimeType);
+                    showToast(`已下载附件：${b.filename || rec.filename}`);
+                } catch (err) { showToast(`附件下载失败：${err.message || err}`); }
+            });
+            actions.appendChild(dlBtn);
+        }
+        if (isSafeHttpUrl(b.remoteUrl)) {
+            const a = document.createElement('a');
+            a.className = 'btn btn-small';
+            a.href = b.remoteUrl;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.textContent = embedded ? '打开原链接' : '原链接下载/查看';
+            actions.appendChild(a);
+        }
+        box.appendChild(actions);
+
+        if (embedded && (rec.encoding === 'utf8' || looksLikeTextMime(b.mimeType || rec.mime_type, b.filename))) {
+            const det = document.createElement('details');
+            det.className = 'attachment-text-preview';
+            const sum = document.createElement('summary');
+            sum.textContent = '预览附件文本';
+            det.appendChild(sum);
+            let loaded = false;
+            det.addEventListener('toggle', () => {
+                if (!det.open || loaded) return;
+                loaded = true;
+                const pre = document.createElement('pre');
+                pre.className = 'raw-original-text';
+                pre.textContent = rec.encoding === 'utf8' ? rec.data : new TextDecoder('utf-8').decode(base64ToUint8Array(rec.data));
+                det.appendChild(pre);
+            });
+            box.appendChild(det);
+        }
+        return box;
+    }
+
+    function buildPendingMediaElement(b, labelKind) {
+        const box = document.createElement('div');
+        box.className = 'media-block asset-pending';
+        const spin = document.createElement('span');
+        spin.className = 'asset-spinner';
+        spin.setAttribute('aria-hidden', 'true');
+        box.appendChild(spin);
+        const txt = document.createElement('span');
+        txt.className = 'asset-pending-text';
+        txt.textContent = `${labelKind || (b.type === 'image' ? '图片' : '附件')}后台下载中… · ${b.filename || 'attachment'}`;
+        box.appendChild(txt);
+        return box;
+    }
+
+    function buildMediaBlockInner(conv, b) {
+        const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
+        const status = b.status || rec?.status || '';
+        if (status === 'pending') {
+            return buildPendingMediaElement(b, b.type === 'image' ? '图片' : '附件');
+        }
+        if (b.type === 'image') {
+            if (rec && rec.data && rec.status !== 'failed' && !b.failed) {
+                const box = document.createElement('div');
+                box.className = 'media-block';
+                const img = document.createElement('img');
+                img.className = 'msg-image';
+                img.src = rec.encoding === 'utf8' ? rec.data : `data:${rec.mime_type || b.mimeType || 'image/png'};base64,${rec.data}`;
+                img.alt = b.filename || 'image';
+                img.setAttribute('loading', 'lazy');
+                img.loading = 'lazy';
+                img.setAttribute('referrerpolicy', 'no-referrer');
+                img.referrerPolicy = 'no-referrer';
+                img.addEventListener('click', () => openLightbox(img.src, { caption: b.filename || '', origUrl: b.remoteUrl || img.src }));
+                const cap = document.createElement('div');
+                cap.className = 'media-caption';
+                cap.textContent = b.filename || 'image';
+                box.appendChild(img);
+                box.appendChild(cap);
+                return box;
+            } else if (b.remoteUrl && isSafeHttpUrl(b.remoteUrl) && !b.failed) {
+                const box = document.createElement('div');
+                box.className = 'media-block';
+                const img = document.createElement('img');
+                img.className = 'msg-image';
+                img.src = b.remoteUrl;
+                img.alt = b.filename || 'image';
+                img.setAttribute('loading', 'lazy');
+                img.loading = 'lazy';
+                img.setAttribute('referrerpolicy', 'no-referrer');
+                img.referrerPolicy = 'no-referrer';
+                img.addEventListener('click', () => openLightbox(img.src, { caption: b.filename || '', origUrl: b.remoteUrl || img.src }));
+                const cap = document.createElement('div');
+                cap.className = 'media-caption';
+                cap.textContent = `${b.filename || 'image'}（外链原图，未内嵌）`;
+                img.addEventListener('error', () => {
+                    box.textContent = '';
+                    box.appendChild(buildAttachmentCardElement(b, rec, true));
+                });
+                box.appendChild(img);
+                box.appendChild(cap);
+                return box;
+            }
+            return buildAttachmentCardElement(b, rec, true);
+        }
+        return buildAttachmentCardElement(b, rec, false);
+    }
+
+    function buildMediaSlotElement(conv, b) {
+        const slot = document.createElement('div');
+        slot.className = 'media-slot';
+        if (b.assetId) slot.dataset.assetSlot = b.assetId;
+        slot.appendChild(buildMediaBlockInner(conv, b));
+        return slot;
+    }
+
+    function findBlockForAsset(conv, assetId) {
+        if (!conv || !conv.nodesById) return null;
+        for (const node of conv.nodesById.values()) {
+            for (const b of node.blocks || []) {
+                if (b && b.assetId === assetId) return b;
+            }
+        }
+        return null;
+    }
+
+    function patchAssetSlotsInDom(conv, assetId) {
+        const pane = $('reading-pane');
+        if (!pane || !conv) return;
+        const b = findBlockForAsset(conv, assetId);
+        const rec = conv.assets ? conv.assets[assetId] : null;
+        const fallbackBlock = b || {
+            type: rec && Adapters().isImageMime(rec.mime_type, rec.filename) ? 'image' : 'attachment',
+            assetId, filename: rec?.filename || 'attachment', mimeType: rec?.mime_type || '', status: rec?.status || ''
+        };
+        const slots = pane.querySelectorAll(`[data-asset-slot="${cssEscape(assetId)}"]`);
+        slots.forEach((slot) => { slot.replaceChildren(buildMediaBlockInner(conv, fallbackBlock)); });
+    }
+
+    function renderInlineSafeInto(el, mdText) {
+        const doc = el.ownerDocument || document;
+        el.textContent = '';
+        const text = String(mdText || '');
+        if (!text.trim()) return;
+        if (typeof root.marked !== 'undefined' && typeof root.DOMPurify !== 'undefined') {
+            try {
+                const html = root.marked.parseInline(text.replace(/\n+/g, ' '), { gfm: true });
+                el.innerHTML = root.DOMPurify.sanitize(html, {
+                    USE_PROFILES: { html: true },
+                    FORBID_TAGS: ['style', 'form', 'input', 'iframe', 'object', 'embed'],
+                    FORBID_ATTR: ['style']
+                });
+                el.querySelectorAll('a').forEach((a) => {
+                    const href = a.getAttribute('href') || '';
+                    if (!/^https?:/i.test(href)) a.removeAttribute('href');
+                    a.setAttribute('target', '_blank');
+                    a.setAttribute('rel', 'noopener noreferrer');
+                    a.addEventListener('click', (e) => e.stopPropagation());
+                });
+                return;
+            } catch (_) {}
+        }
+        el.textContent = text;
+    }
+
+    function attachThumbFallback(img, thumbUrl, origUrl) {
+        let fellBack = false;
+        img.addEventListener('error', () => {
+            if (fellBack || !origUrl) return;
+            fellBack = true;
+            img.src = origUrl;
+        });
+        img.src = thumbUrl || origUrl;
+    }
+
+    function buildCarouselBlockElement(b) {
+        const box = document.createElement('div');
+        box.className = 'media-block gem-carousel';
+        const items = Array.isArray(b.items) ? b.items : [];
+
+        const head = document.createElement('div');
+        head.className = 'gem-carousel-head';
+        const title = document.createElement('span');
+        title.className = 'gem-carousel-title';
+        title.textContent = `横向轮播 · ${items.length} 张`;
+        const nav = document.createElement('span');
+        nav.className = 'gem-carousel-nav';
+        const prevBtn = document.createElement('button');
+        prevBtn.type = 'button';
+        prevBtn.className = 'gem-carousel-nav-btn carousel-prev';
+        prevBtn.setAttribute('aria-label', '上一组图片');
+        prevBtn.textContent = '‹';
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'gem-carousel-nav-btn carousel-next';
+        nextBtn.setAttribute('aria-label', '下一组图片');
+        nextBtn.textContent = '›';
+        nav.appendChild(prevBtn);
+        nav.appendChild(nextBtn);
+        head.appendChild(title);
+        head.appendChild(nav);
+        box.appendChild(head);
+
+        const track = document.createElement('div');
+        track.className = 'gem-carousel-track';
+        const updateNav = () => {
+            const cw = track.clientWidth, sw = track.scrollWidth;
+            if (!cw || !sw || sw <= cw + 2) {
+                prevBtn.hidden = sw > 0 && sw <= cw + 2;
+                nextBtn.hidden = prevBtn.hidden;
+                return;
+            }
+            prevBtn.hidden = track.scrollLeft <= 2;
+            nextBtn.hidden = track.scrollLeft + cw >= sw - 4;
+        };
+        const scrollByPage = (dir) => {
+            const step = Math.max(240, (track.clientWidth || 600) * 0.8);
+            if (typeof track.scrollBy === 'function') track.scrollBy({ left: dir * step, behavior: 'smooth' });
+            else track.scrollLeft += dir * step;
+        };
+        prevBtn.addEventListener('click', () => scrollByPage(-1));
+        nextBtn.addEventListener('click', () => scrollByPage(1));
+        track.addEventListener('scroll', updateNav);
+
+        for (const it of items) {
+            const card = document.createElement('div');
+            card.className = 'gem-carousel-item';
+            const imgBtn = document.createElement('button');
+            imgBtn.type = 'button';
+            imgBtn.className = 'gem-carousel-img-btn';
+            const img = document.createElement('img');
+            img.alt = it.alt || it.caption || 'image';
+            img.loading = 'lazy';
+            img.referrerPolicy = 'no-referrer';
+            attachThumbFallback(img, it.thumbUrl, it.url);
+            imgBtn.appendChild(img);
+            imgBtn.addEventListener('click', () => openLightbox(it.url, { caption: it.caption || it.alt || '', page: it.page || '', origUrl: it.url }));
+            card.appendChild(imgBtn);
+
+            const cap = document.createElement('div');
+            cap.className = 'gem-carousel-cap';
+            const capText = document.createElement('span');
+            capText.className = 'gem-carousel-cap-text';
+            capText.textContent = it.caption || it.alt || '';
+            cap.appendChild(capText);
+            if (it.page && isSafeHttpUrl(it.page)) {
+                const a = document.createElement('a');
+                a.href = it.page;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                a.textContent = it.site || '来源';
+                a.title = it.site || it.page;
+                a.addEventListener('click', (e) => e.stopPropagation());
+                cap.appendChild(a);
+            }
+            card.appendChild(cap);
+            track.appendChild(card);
+        }
+        box.appendChild(track);
+        updateNav();
+        setTimeout(updateNav, 0);
+        return box;
+    }
+
+    function buildTimelineBlockElement(b) {
+        const box = document.createElement('div');
+        box.className = 'media-block gem-timeline';
+        for (const it of (b.items || [])) {
+            const row = document.createElement('div');
+            row.className = 'gem-timeline-item';
+            const time = document.createElement('span');
+            time.className = 'gem-timeline-time';
+            time.textContent = it.time || '时间';
+            const rail = document.createElement('div');
+            rail.className = 'gem-timeline-rail';
+            const bodyWrap = document.createElement('div');
+            bodyWrap.className = 'gem-timeline-body-wrap';
+            const title = document.createElement('div');
+            title.className = 'gem-timeline-title';
+            renderInlineSafeInto(title, it.title || '');
+            bodyWrap.appendChild(title);
+            if (it.body) {
+                const body = document.createElement('div');
+                body.className = 'gem-timeline-body';
+                renderInlineSafeInto(body, it.body);
+                bodyWrap.appendChild(body);
+            }
+            row.appendChild(time);
+            row.appendChild(rail);
+            row.appendChild(bodyWrap);
+            box.appendChild(row);
+        }
+        return box;
+    }
+
+    function buildSequenceBlockElement(b) {
+        const box = document.createElement('div');
+        box.className = 'media-block gem-sequence';
+        (b.items || []).forEach((it, idx) => {
+            const row = document.createElement('div');
+            row.className = 'gem-seq-item';
+            const rail = document.createElement('div');
+            rail.className = 'gem-seq-rail';
+            const num = document.createElement('span');
+            num.className = 'gem-seq-num';
+            num.textContent = String(idx + 1);
+            rail.appendChild(num);
+            const body = document.createElement('div');
+            body.className = 'gem-seq-body';
+            const title = document.createElement('div');
+            title.className = 'gem-seq-title';
+            renderInlineSafeInto(title, it.title || '');
+            body.appendChild(title);
+            if (it.subtitle) {
+                const sub = document.createElement('div');
+                sub.className = 'gem-seq-subtitle';
+                renderInlineSafeInto(sub, it.subtitle);
+                body.appendChild(sub);
+            }
+            if (it.body) {
+                const content = document.createElement('div');
+                content.className = 'gem-seq-content';
+                renderInlineSafeInto(content, it.body);
+                body.appendChild(content);
+            }
+            row.appendChild(rail);
+            row.appendChild(body);
+            box.appendChild(row);
+        });
+        return box;
+    }
+
+    function renderSingleNonTextBlock(container, conv, b) {
+        if (b.type === 'image' || b.type === 'attachment') {
+            container.appendChild(buildMediaSlotElement(conv, b));
+        } else if (b.type === 'artifact') {
+            container.appendChild(buildArtifactCardElement(b, conv));
+        } else if (b.type === 'code_exec') {
+            container.appendChild(buildCodeExecCardElement(b));
+        } else if (b.type === 'carousel') {
+            container.appendChild(buildCarouselBlockElement(b));
+        } else if (b.type === 'timeline') {
+            container.appendChild(buildTimelineBlockElement(b));
+        } else if (b.type === 'sequence') {
+            container.appendChild(buildSequenceBlockElement(b));
+        }
+    }
+
+    function renderOrderedContentBlocks(container, conv, node, sourceMode) {
+        const blocks = Array.isArray(node.blocks) ? node.blocks : [];
+        const meta = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
+        const dilPriority = sourceMode === 'fallback' ? 'fallback' : state.settings.dilPriority;
+        let textBuf = [];
+        const seenArtIds = new Set();
+
+        const flushText = () => {
+            if (!textBuf.length) return;
+            const rawRun = textBuf.map((b) => (b.rawText !== undefined ? b.rawText : b.text)).filter((s) => typeof s === 'string' && s.trim()).join('\n\n');
+            textBuf = [];
+            if (!rawRun.trim()) return;
+            const md = Normalizer().normalizeMarkdown(rawRun, {
+                metadata: meta,
+                citationMode: state.settings.citationMode,
+                dilPriority,
+                fallbackMarkdown: node.fallbackMarkdown || ''
+            });
+            if (!md.trim()) return;
+            const mdDiv = document.createElement('div');
+            mdDiv.className = 'md-content';
+            renderMarkdownSafeInto(mdDiv, md);
+            container.appendChild(mdDiv);
+        };
+
+        for (const b of blocks) {
+            if (!b) continue;
+            if (b.type === 'text' || b.type === 'commentary') { textBuf.push(b); continue; }
+            if (['image', 'attachment', 'artifact', 'code_exec', 'carousel', 'timeline', 'sequence'].includes(b.type)) {
+                flushText();
+                if (b.type === 'artifact') {
+                    if (seenArtIds.has(b.artifactId)) continue;
+                    seenArtIds.add(b.artifactId);
+                }
+                renderSingleNonTextBlock(container, conv, b);
+            }
+        }
+        flushText();
+
+        if (!container.children.length) {
+            const md = getCleanedText(conv, node, sourceMode);
+            if (md && md.trim()) {
+                const mdDiv = document.createElement('div');
+                mdDiv.className = 'md-content';
+                renderMarkdownSafeInto(mdDiv, md);
+                container.appendChild(mdDiv);
+            } else {
+                const p = document.createElement('p');
+                p.className = 'muted-note';
+                p.textContent = '该消息无文本正文。';
+                container.appendChild(p);
+            }
+        }
+    }
+
+    function appendMediaBlocks(container, conv, blocks) {
+        for (const b of blocks || []) renderSingleNonTextBlock(container, conv, b);
+    }
+
+    function blocksSomeSubagent(blocks) {
+        return Array.isArray(blocks) && blocks.some((b) => b && b.type === 'subagent');
+    }
+
+    function buildSubagentCardElement(b, index) {
+        const det = document.createElement('details');
+        det.className = 'subagent-card';
+        det.open = true;
+        const sum = document.createElement('summary');
+        sum.className = 'subagent-summary-row';
+        const status = document.createElement('span');
+        status.className = 'subagent-status' + (b.completed ? ' done' : '');
+        status.textContent = b.completed ? '已完成' : '状态未确认';
+        sum.appendChild(status);
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = `智能体 ${index} · ${b.title || '子任务'}`;
+        sum.appendChild(titleSpan);
+        det.appendChild(sum);
+
+        const wrap = document.createElement('div');
+        wrap.className = 'subagent-body';
+        if (b.subConvId) {
+            const idRow = document.createElement('div');
+            idRow.className = 'subagent-meta-row';
+            idRow.textContent = `子会话 ID：${b.subConvId} `;
+            const rawId = String(b.subConvId).replace(/^c_/, '');
+            if (/^[0-9a-f]{10,}$/i.test(rawId)) {
+                const a = document.createElement('a');
+                a.href = `https://gemini.google.com/app/${rawId}`;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                a.textContent = '打开子会话';
+                idRow.appendChild(a);
+            }
+            wrap.appendChild(idRow);
+        }
+        if (b.taskDesc) {
+            const td = document.createElement('div');
+            td.className = 'subagent-task-desc';
+            td.textContent = `子任务要求：${b.taskDesc}`;
+            wrap.appendChild(td);
+        }
+        if (Array.isArray(b.bullets) && b.bullets.length) {
+            const ul = document.createElement('ul');
+            ul.className = 'subagent-bullets';
+            for (const line of b.bullets) {
+                const li = document.createElement('li');
+                li.textContent = line;
+                ul.appendChild(li);
+            }
+            wrap.appendChild(ul);
+        }
+        if (b.summary) {
+            const sm = document.createElement('div');
+            sm.className = 'subagent-result-summary';
+            sm.textContent = `执行摘要：${b.summary}`;
+            wrap.appendChild(sm);
+        }
+        if (Array.isArray(b.actions) && b.actions.length) {
+            const tr = document.createElement('details');
+            tr.className = 'subagent-trace';
+            const s = document.createElement('summary');
+            s.textContent = `搜索与工具轨迹（${b.actions.length} 条）`;
+            tr.appendChild(s);
+            const ul = document.createElement('ul');
+            for (const a of b.actions) {
+                const li = document.createElement('li');
+                li.textContent = a.tool && a.tool !== a.label ? `${a.tool}：${a.label}` : a.label;
+                ul.appendChild(li);
+            }
+            tr.appendChild(ul);
+            wrap.appendChild(tr);
+        }
+        det.appendChild(wrap);
+        return det;
+    }
+
+    function buildProcessStepsList(conv, procIds) {
+        const list = document.createElement('div');
+        list.className = 'process-list';
+        if (!procIds.length) {
+            const p = document.createElement('div');
+            p.className = 'muted-note';
+            p.textContent = '这条消息没有关联的内部思考或工具步骤。';
+            list.appendChild(p);
+            return list;
+        }
+
+        procIds.forEach((pid, idx) => {
+            const pn = conv.nodesById.get(pid);
+            if (!pn) return;
+            const card = document.createElement('div');
+            card.className = 'step-card step-item';
+
+            const head = document.createElement('div');
+            head.className = 'step-header';
+            const hasSubagentBlocks = blocksSomeSubagent(pn.blocks);
+            const kindName = hasSubagentBlocks ? '子智能体执行摘要'
+                : pn.kind === 'thinking' ? '思考摘要'
+                : pn.kind === 'tool_call' ? (pn.recipient ? `工具调用 · ${pn.recipient}` : '工具调用')
+                : pn.kind === 'tool_result' ? `工具返回 · ${pn.authorName || pn.recipient || 'tool'}`
+                : pn.kind === 'web_search' ? '搜索 / 浏览'
+                : pn.kind === 'artifact' ? 'Canvas / 产物'
+                : '内部步骤';
+            head.textContent = `${kindName}`;
+            const ix = document.createElement('span');
+            ix.className = 'step-index';
+            ix.textContent = `第 ${idx + 1} 步`;
+            head.insertBefore(ix, head.firstChild);
+            ix.textContent = `第 ${idx + 1} 步 · `;
+            card.appendChild(head);
+
+            const body = document.createElement('div');
+            body.className = 'step-body';
+            const blocks = pn.blocks || [];
+
+            for (const b of blocks) {
+                if (b.type === 'thinking') {
+                    const mdDiv = document.createElement('div');
+                    mdDiv.className = 'md-content';
+                    const clean = Normalizer().normalizeMarkdown(b.text || '', { citationMode: state.settings.citationMode, dilPriority: state.settings.dilPriority });
+                    renderMarkdownSafeInto(mdDiv, clean);
+                    body.appendChild(mdDiv);
+                } else if (b.type === 'subagent') {
+                    body.appendChild(buildSubagentCardElement(b, body.querySelectorAll('.subagent-card').length + 1));
+                } else if (b.type === 'tool_call') {
+                    const pre = document.createElement('pre');
+                    pre.className = 'raw-original-text';
+                    const nm = b.name ? String(b.name) : '';
+                    const inp = b.input !== undefined && b.input !== null ? String(b.input) : '';
+                    pre.textContent = nm && inp && !inp.includes(nm) ? `${nm}：${inp}` : (inp || nm);
+                    body.appendChild(pre);
+                } else if (b.type === 'tool_result') {
+                    const pre = document.createElement('pre');
+                    pre.className = 'raw-original-text';
+                    pre.textContent = b.text || '';
+                    body.appendChild(pre);
+                } else if (b.type === 'web_search') {
+                    const mdDiv = document.createElement('div');
+                    mdDiv.className = 'md-content';
+                    const links = (b.sources || []).map((s) => `- [${s.title}](${s.url})`).join('\n');
+                    renderMarkdownSafeInto(mdDiv, `${b.query ? '**查询：** ' + b.query + '\n\n' : ''}${links || b.text || '（搜索展示块）'}`);
+                    body.appendChild(mdDiv);
+                } else if (b.type === 'artifact') {
+                    const pre = document.createElement('pre');
+                    pre.className = 'raw-original-text';
+                    pre.textContent = b.content || '';
+                    body.appendChild(pre);
+                }
+            }
+            if (!body.children.length) {
+                const p = document.createElement('div');
+                p.className = 'muted-note';
+                p.textContent = '（无文本负载）';
+                body.appendChild(p);
+            }
+            card.appendChild(body);
+            list.appendChild(card);
+        });
+        return list;
+    }
+
+    function renderStreamView(pane, conv) {
+        const ui = getConvUi(conv);
+        const wrap = document.createElement('div');
+        wrap.className = 'stream-container';
+        wrap.appendChild(createReadingHandles());
+        const pathIds = Adapters().getActivePathIds(conv, ui.branchSelection);
+        const nodes = pathIds.map((id) => conv.nodesById.get(id)).filter((n) => n && !n.isHidden && !Adapters().PROCESS_KINDS.has(n.kind));
+
+        nodes.forEach((node, idx) => {
+            const marks = getMsgMarkFlags(conv, node.id);
+            const art = document.createElement('article');
+            art.className = 'stream-item' + (node.id === state.selectedNodeId ? ' selected' : '') + (marks.deleted ? ' is-deleted' : '');
+            art.dataset.nodeId = node.id;
+
+            const head = document.createElement('div');
+            head.className = 'stream-item-head';
+            const cb = makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v));
+            head.appendChild(cb);
+
+            const pill = document.createElement('span');
+            pill.className = 'role-pill detail-role ' + rolePillClass(node);
+            pill.textContent = roleLabel(node);
+            head.appendChild(pill);
+
+            const t = document.createElement('span');
+            t.className = 'detail-time';
+            t.textContent = `#${idx + 1}${formatShortTime(node.timestamp) ? ' · ' + formatShortTime(node.timestamp) : ''}`;
+            head.appendChild(t);
+
+            const bs = makeBranchSwitcher(conv, node);
+            if (bs) head.appendChild(bs);
+
+            const spacer = document.createElement('span');
+            spacer.className = 'stream-head-spacer';
+            head.appendChild(spacer);
+
+            head.appendChild(buildMarkButtons(conv, node, false));
+
+            const detailBtn = document.createElement('button');
+            detailBtn.type = 'button';
+            detailBtn.className = 'btn btn-small';
+            detailBtn.textContent = '单条详情';
+            detailBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                switchViewMode('detail', node.id);
+            });
+
+            const actions = document.createElement('span');
+            actions.className = 'stream-item-actions';
+            actions.appendChild(makeCopyNodeButton(conv, node, 'clean'));
+            actions.appendChild(detailBtn);
+            head.appendChild(actions);
+            head.addEventListener('click', () => {
+                state.selectedNodeId = node.id;
+                updateStreamSelection(false);
+                highlightLeftSelection();
+            });
+            art.appendChild(head);
+
+            const procIds = (node.processNodeIds || []).filter((id) => conv.nodesById.has(id));
+            if (procIds.length) art.appendChild(buildStreamProcessDetails(conv, procIds));
+
+            if (getMsgMarkFlags(conv, node.id).deleted) {
+                art.classList.add('is-marked-deleted');
+                const delWrap = document.createElement('details');
+                delWrap.className = 'deleted-content-details';
+                const sum = document.createElement('summary');
+                sum.textContent = '已标删除 · 默认不导出（点击展开正文）';
+                delWrap.appendChild(sum);
+                const inner = document.createElement('div');
+                renderOrderedContentBlocks(inner, conv, node, 'clean');
+                delWrap.appendChild(inner);
+                art.appendChild(delWrap);
+            } else {
+                renderOrderedContentBlocks(art, conv, node, 'clean');
+            }
+            wrap.appendChild(art);
+        });
+        pane.appendChild(wrap);
+    }
+
+    function updateStreamSelection(scrollToSelected) {
+        const pane = $('reading-pane');
+        pane.querySelectorAll('.stream-item').forEach((el) => {
+            el.classList.toggle('selected', el.dataset.nodeId === state.selectedNodeId);
+        });
+        if (scrollToSelected) {
+            const target = pane.querySelector(`.stream-item[data-node-id="${cssEscape(state.selectedNodeId)}"]`);
+            if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        }
+    }
+
+    let viewSwitchSeq = 0;
+    let cancelActiveAnchorAdjust = null;
+
+    function findTopVisibleStreamNodeId(pane) {
+        if (!pane) return null;
+        const items = pane.querySelectorAll('.stream-item[data-node-id]');
+        if (!items.length) return null;
+        const paneRect = pane.getBoundingClientRect();
+        const threshold = paneRect.top + 64;
+        let best = null, bestTop = Infinity, sawNonZero = false;
+        for (const el of items) {
+            const r = el.getBoundingClientRect();
+            if (r.top !== 0 || r.bottom !== 0 || r.height !== 0) sawNonZero = true;
+            if (r.bottom > threshold && r.top < bestTop) { bestTop = r.top; best = el.dataset.nodeId; }
+        }
+        if (!sawNonZero) return state.selectedNodeId || items[0].dataset.nodeId || null;
+        return best || state.selectedNodeId || items[0].dataset.nodeId || null;
+    }
+
+    function scrollStreamItemToTop(pane, item) {
+        if (!pane || !item) return;
+        const pRect = pane.getBoundingClientRect();
+        const iRect = item.getBoundingClientRect();
+        pane.scrollTop = Math.max(0, pane.scrollTop + (iRect.top - pRect.top) - 16);
+    }
+
+    function switchViewMode(nextMode, explicitAnchorId) {
+        const mode = nextMode === 'stream' ? 'stream' : 'detail';
+        if (mode === state.viewMode) return;
+        const conv = currentConv();
+        const pane = $('reading-pane');
+        if (!conv || !pane) return;
+
+        let anchorId = explicitAnchorId || null;
+        if (!anchorId) {
+            if (state.viewMode === 'stream' && mode === 'detail') anchorId = findTopVisibleStreamNodeId(pane) || state.selectedNodeId;
+            else anchorId = state.selectedNodeId;
+        }
+        state.viewMode = mode;
+        if (anchorId && conv.nodesById.has(anchorId)) state.selectedNodeId = anchorId;
+
+        renderLeftHeader(conv);
+        highlightLeftSelection();
+        renderReadingPane();
+
+        if (state.selectedNodeId) {
+            const row = $('msg-list').querySelector(`.msg-selectable[data-node-id="${cssEscape(state.selectedNodeId)}"]`);
+            if (row && typeof row.scrollIntoView === 'function') {
+                try { row.scrollIntoView({ block: 'nearest' }); } catch (_) { row.scrollIntoView(); }
+            }
+        }
+
+        let anchorEl = null;
+        if (mode === 'stream') {
+            anchorEl = pane.querySelector(`.stream-item[data-node-id="${cssEscape(state.selectedNodeId)}"]`) || pane.querySelector('.stream-item');
+            updateStreamSelection(false);
+            if (anchorEl) scrollStreamItemToTop(pane, anchorEl);
+        } else {
+            pane.scrollTop = 0;
+            anchorEl = pane.querySelector('.detail-container') || pane.firstElementChild;
+        }
+
+        if (pane.firstElementChild) {
+            const enterEl = pane.firstElementChild;
+            enterEl.classList.add('view-enter');
+            setTimeout(() => { if (enterEl.classList.contains('view-enter')) enterEl.classList.remove('view-enter'); }, 260);
+        }
+        if (mode === 'stream' && anchorEl) {
+            anchorEl.classList.add('anchor-pulse');
+            setTimeout(() => { if (anchorEl.classList) anchorEl.classList.remove('anchor-pulse'); }, 950);
+        }
+
+        // Short rAF settling corrections for late image/layout sizing; aborted immediately on any user input.
+        if (cancelActiveAnchorAdjust) cancelActiveAnchorAdjust();
+        const seq = ++viewSwitchSeq;
+        const intentEvents = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+        let rafIds = [];
+        let stopped = false;
+        const removeIntentListeners = () => {
+            for (const t of intentEvents) window.removeEventListener(t, onUserIntent, true);
+        };
+        const stopAdjust = () => {
+            if (stopped) return;
+            stopped = true;
+            removeIntentListeners();
+            for (const id of rafIds) {
+                if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+            }
+            rafIds = [];
+            if (cancelActiveAnchorAdjust === stopAdjust) cancelActiveAnchorAdjust = null;
+        };
+        function onUserIntent() { stopAdjust(); }
+        cancelActiveAnchorAdjust = stopAdjust;
+        for (const t of intentEvents) window.addEventListener(t, onUserIntent, { capture: true, once: true });
+
+        const streamAnchorId = anchorEl && mode === 'stream' ? anchorEl.dataset.nodeId : null;
+        const adjust = () => {
+            if (stopped || seq !== viewSwitchSeq) return;
+            const curPane = $('reading-pane');
+            if (!curPane) { stopAdjust(); return; }
+            if (mode === 'stream') {
+                const curEl = (streamAnchorId && curPane.querySelector(`.stream-item[data-node-id="${cssEscape(streamAnchorId)}"]`)) || anchorEl;
+                if (curEl && curEl.isConnected !== false) scrollStreamItemToTop(curPane, curEl);
+            } else curPane.scrollTop = 0;
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            const id1 = requestAnimationFrame(() => {
+                adjust();
+                const id2 = requestAnimationFrame(() => { adjust(); stopAdjust(); });
+                rafIds.push(id2);
+            });
+            rafIds.push(id1);
+        } else {
+            stopAdjust();
+        }
+    }
+
+    // ----- Safe Markdown + Math pipeline -----
+
+    function protectMathSegments(mdText, salt, store) {
+        const s = String(mdText || '');
+        let out = '', i = 0;
+
+        while (i < s.length) {
+            if (s[i] === '\\') {
+                out += s.slice(i, i + 2);
+                i += 2;
+                continue;
+            }
+            // CommonMark fenced code: anchored at line start (up to 3 leading spaces); backtick fences disallow backtick info.
+            if (i === 0 || s[i - 1] === '\n') {
+                let lineEnd = s.indexOf('\n', i);
+                if (lineEnd === -1) lineEnd = s.length;
+                const lineText = s.slice(i, lineEnd);
+                const openFence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lineText);
+                if (openFence && !(openFence[1][0] === '`' && openFence[2].includes('`'))) {
+                    const markerChar = openFence[1][0];
+                    const minLen = openFence[1].length;
+                    let pos = lineEnd < s.length ? lineEnd + 1 : s.length;
+                    let closeEnd = s.length;
+                    while (pos < s.length) {
+                        let nl = s.indexOf('\n', pos);
+                        if (nl === -1) nl = s.length;
+                        const cl = /^ {0,3}(`+|~+)[ \t]*$/.exec(s.slice(pos, nl));
+                        if (cl && cl[1][0] === markerChar && cl[1].length >= minLen) {
+                            closeEnd = nl < s.length ? nl + 1 : nl;
+                            break;
+                        }
+                        if (nl >= s.length) break;
+                        pos = nl + 1;
+                    }
+                    out += s.slice(i, closeEnd);
+                    i = closeEnd;
+                    continue;
+                }
+            }
+            // CommonMark inline code span: exact-length backtick run pairing.
+            if (s[i] === '`') {
+                let runEnd = i;
+                while (runEnd < s.length && s[runEnd] === '`') runEnd++;
+                const runLen = runEnd - i;
+                let j = runEnd, closeEnd = -1;
+                while (j < s.length) {
+                    if (s[j] !== '`') { j++; continue; }
+                    let k = j;
+                    while (k < s.length && s[k] === '`') k++;
+                    if (k - j === runLen) { closeEnd = k; break; }
+                    j = k;
+                }
+                if (closeEnd >= 0) {
+                    out += s.slice(i, closeEnd);
+                    i = closeEnd;
+                    continue;
+                }
+                out += s.slice(i, runEnd);
+                i = runEnd;
+                continue;
+            }
+            if (s[i] === '$' && s[i + 1] === '$') {
+                let j = i + 2, foundEnd = -1;
+                while (j < s.length) {
+                    if (s[j] === '\\') { j += 2; continue; }
+                    if (s[j] === '$' && s[j + 1] === '$') { foundEnd = j; break; }
+                    j++;
+                }
+                if (foundEnd > i + 2) {
+                    const raw = s.slice(i, foundEnd + 2);
+                    const idx = store.length;
+                    store.push({ display: true, tex: raw.slice(2, -2).trim(), raw });
+                    out += `\n\nCAMATH${salt}${idx}X\n\n`;
+                    i = foundEnd + 2;
+                    continue;
+                }
+            }
+            if (s[i] === '$') {
+                const next = s[i + 1];
+                if (next && !/[\s$0-9]/.test(next)) {
+                    let j = i + 1, foundEnd = -1;
+                    while (j < s.length) {
+                        if (s[j] === '\\') { j += 2; continue; }
+                        if (s[j] === '\n' && s[j + 1] === '\n') break;
+                        if (s[j] === '$') {
+                            const prev = s[j - 1];
+                            if (prev && !/\s/.test(prev)) { foundEnd = j; break; }
+                        }
+                        j++;
+                    }
+                    if (foundEnd > i + 1) {
+                        const raw = s.slice(i, foundEnd + 1);
+                        const idx = store.length;
+                        store.push({ display: false, tex: raw.slice(1, -1).trim(), raw });
+                        out += `CAMATH${salt}${idx}X`;
+                        i = foundEnd + 1;
+                        continue;
+                    }
+                }
+            }
+            out += s[i];
+            i++;
+        }
+        return out;
+    }
+
+    function restoreMathNodes(container, store, salt) {
+        const doc = container.ownerDocument || document;
+        const re = new RegExp(`CAMATH${salt}(\\d+)X`, 'g');
+        const walker = doc.createTreeWalker(container, 4, null);
+        const textNodes = [];
+        let cur;
+        while ((cur = walker.nextNode())) textNodes.push(cur);
+
+        for (const textNode of textNodes) {
+            const value = textNode.nodeValue || '';
+            if (!value.includes(`CAMATH${salt}`)) continue;
+            re.lastIndex = 0;
+            const frag = doc.createDocumentFragment();
+            let last = 0, m, replacedAny = false;
+            while ((m = re.exec(value))) {
+                const idx = Number(m[1]);
+                if (!Number.isInteger(idx) || idx < 0 || idx >= store.length) continue;
+                replacedAny = true;
+                if (m.index > last) frag.appendChild(doc.createTextNode(value.slice(last, m.index)));
+                const entry = store[idx];
+                const span = doc.createElement('span');
+                span.className = entry.display ? 'math-display' : 'math-inline';
+                span.dataset.tex = entry.raw;
+                const katexApi = root.katex;
+                let rendered = false;
+                if (katexApi && typeof katexApi.renderToString === 'function') {
+                    try {
+                        span.innerHTML = katexApi.renderToString(entry.tex, {
+                            displayMode: entry.display,
+                            trust: false,
+                            throwOnError: false,
+                            strict: 'ignore'
+                        });
+                        if (span.querySelector('.katex')) rendered = true;
+                    } catch (_) { rendered = false; }
+                }
+                if (rendered) {
+                    span.classList.add('katex-mounted');
+                } else {
+                    span.classList.add('math-source-fallback');
+                    span.textContent = entry.raw;
+                }
+                frag.appendChild(span);
+                last = m.index + m[0].length;
+            }
+            if (!replacedAny) continue;
+            if (last < value.length) frag.appendChild(doc.createTextNode(value.slice(last)));
+            textNode.parentNode.replaceChild(frag, textNode);
+        }
+    }
+
+    function looksLikeFullHtmlComponent(codeText) {
+        const s = String(codeText || '');
+        const lines = s.replace(/\n+$/, '').split('\n').length;
+        return /<!\s*doctype\s+html/i.test(s) || /<html[\s>]/i.test(s) || (/<(style|script|svg|canvas)\b/i.test(s) && lines > 15);
+    }
+
+    function deriveHtmlDownloadName(codeText) {
+        const t = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(String(codeText || ''));
+        const base = t ? safeDownloadFileName(t[1].trim(), '') : '';
+        return base ? `${base}.html` : 'code-snippet.html';
+    }
+
+    function buildCodeBlockBarInto(wrap, pre, codeText, langLabel, opts) {
+        const doc = wrap.ownerDocument || document;
+        const { withHtmlPreview = false, defaultPreview = false, lineCount = 1, lang = 'code' } = opts || {};
+        wrap.classList.add('has-code-bar');
+        wrap.dataset.collapsed = 'false';
+
+        const bodyWrap = doc.createElement('div');
+        bodyWrap.className = 'code-body';
+        let pair = null;
+        markCodeWrapTarget(pre);
+        const wrapBtn = makeCodeWrapButton('code-bar-wrap-btn');
+        if (withHtmlPreview) {
+            pair = createHtmlPreviewPair(codeText, defaultPreview ? 'preview' : 'source');
+            bodyWrap.appendChild(pair.previewHost);
+            bodyWrap.appendChild(pair.sourceHost);
+            if (pre.parentNode) pre.parentNode.removeChild(pre);
+            wrap.dataset.previewMode = pair.getMode();
+        } else {
+            bodyWrap.appendChild(pre);
+        }
+
+        const bar = doc.createElement('div');
+        bar.className = 'code-block-bar';
+        const labelEl = doc.createElement('span');
+        labelEl.className = 'code-bar-label';
+        labelEl.textContent = `${langLabel || lang} · ${lineCount} 行`;
+        bar.appendChild(labelEl);
+
+        const actions = doc.createElement('span');
+        actions.className = 'card-icon-actions';
+
+        if (withHtmlPreview && pair) {
+            const syncPv = () => {
+                const m = pair.getMode();
+                wrap.dataset.previewMode = m;
+                pvBtn.innerHTML = m === 'preview' ? CODE_VIEW_SVG : PREVIEW_SVG;
+                pvBtn.title = m === 'preview' ? '预览 / 源码（不渲染）切换（当前预览）' : '预览 / 源码（不渲染）切换（当前源码）';
+                pvBtn.setAttribute('aria-label', pvBtn.title);
+                pvBtn.setAttribute('aria-pressed', String(m === 'preview'));
+            };
+            const pvBtn = makeCardIconBtn('', CODE_VIEW_SVG, () => {
+                pair.setMode(pair.getMode() === 'preview' ? 'source' : 'preview');
+                syncPv();
+            }, 'code-preview-toggle');
+            actions.appendChild(pvBtn);
+            var collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
+                const col = bodyWrap.hidden = !bodyWrap.hidden;
+                wrap.dataset.collapsed = String(col);
+                collapseBtn.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+                collapseBtn.setAttribute('aria-expanded', String(!col));
+            }, 'code-collapse-btn');
+            collapseBtn.setAttribute('aria-expanded', 'true');
+            const dlBtn = makeCardIconBtn('下载 HTML', DOWNLOAD_ICON_SVG, () => {
+                const fn = deriveHtmlDownloadName(codeText);
+                downloadBlob(codeText, fn, 'text/html');
+                showToast(`已下载代码：${fn}`);
+            }, 'code-download-btn');
+            const copyBtn = makeCardIconBtn('复制代码', COPY_BTN_ICON_SVG, () => {
+                copyText(codeText).then((ok) => showToast(ok ? '代码已复制' : '复制失败'));
+            }, 'code-copy-btn');
+            actions.appendChild(wrapBtn);
+            actions.appendChild(collapseBtn);
+            actions.appendChild(dlBtn);
+            actions.appendChild(copyBtn);
+            syncPv();
+        } else {
+            var collapseBtn2 = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
+                const col = bodyWrap.hidden = !bodyWrap.hidden;
+                wrap.dataset.collapsed = String(col);
+                collapseBtn2.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+                collapseBtn2.setAttribute('aria-expanded', String(!col));
+            }, 'code-collapse-btn');
+            collapseBtn2.setAttribute('aria-expanded', 'true');
+            const copyBtn2 = makeCardIconBtn('复制代码', COPY_BTN_ICON_SVG, () => {
+                copyText(pre.textContent || codeText).then((ok) => showToast(ok ? '代码已复制' : '复制失败'));
+            }, 'code-copy-btn');
+            actions.appendChild(wrapBtn);
+            actions.appendChild(collapseBtn2);
+            actions.appendChild(copyBtn2);
+        }
+
+        bar.appendChild(actions);
+        wrap.appendChild(bar);
+        wrap.appendChild(bodyWrap);
+    }
+
+    function hardenRenderedDom(container) {
+        const doc = container.ownerDocument || document;
+        const conv = currentConv();
+        const webByUrl = new Map();
+        if (conv && conv.rawSource && Adapters() && typeof Adapters().extractGeminiWebImages === 'function') {
+            if (!conv._webImagesByUrl) {
+                const m = new Map();
+                for (const item of Adapters().extractGeminiWebImages(conv.rawSource).values()) {
+                    if (item && item.url) m.set(item.url, item);
+                }
+                conv._webImagesByUrl = m;
+            }
+            conv._webImagesByUrl.forEach((v, k) => webByUrl.set(k, v));
+        }
+        container.querySelectorAll('a').forEach((a) => {
+            const href = a.getAttribute('href');
+            let ok = false;
+            if (href) {
+                try { ok = /^https?:|^mailto:/i.test(new URL(href, location.href).href); } catch (_) { ok = false; }
+            }
+            if (!ok) a.removeAttribute('href');
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener noreferrer');
+        });
+        container.querySelectorAll('img').forEach((img) => {
+            const src = img.getAttribute('src') || '';
+            const ok = /^https?:\/\//i.test(src) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src);
+            if (!ok) { img.replaceWith(doc.createTextNode(img.getAttribute('alt') || '[外部图片已移除]')); return; }
+            img.setAttribute('loading', 'lazy');
+            img.loading = 'lazy';
+            img.setAttribute('referrerpolicy', 'no-referrer');
+            img.referrerPolicy = 'no-referrer';
+            if (/^https?:\/\//i.test(src)) {
+                const web = webByUrl.get(src);
+                const origUrl = (web && web.url) || src;
+                const thumbUrl = (web && web.thumbUrl) || src;
+                img.classList.add('web-image-thumb');
+                img.dataset.origUrl = origUrl;
+                if (thumbUrl !== src) {
+                    let fellBack = false;
+                    img.addEventListener('error', () => {
+                        if (fellBack) return;
+                        fellBack = true;
+                        img.src = origUrl;
+                    });
+                    img.src = thumbUrl;
+                }
+                img.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openLightbox(origUrl, { caption: img.getAttribute('alt') || '', page: (web && web.page) || '', origUrl });
+                });
+            }
+        });
+        container.querySelectorAll('table').forEach((table) => {
+            if (table.parentElement && table.parentElement.classList.contains('table-scroll')) return;
+            const wrap = doc.createElement('div');
+            wrap.className = 'table-scroll';
+            table.parentNode.insertBefore(wrap, table);
+            wrap.appendChild(table);
+        });
+        container.querySelectorAll('pre').forEach((pre) => {
+            if (pre.closest && pre.closest('.code-wrap')) return;
+            const codeEl = pre.querySelector('code');
+            const langMatch = codeEl && codeEl.className ? /language-([a-zA-Z0-9_+-]+)/.exec(codeEl.className) : null;
+            const lang = langMatch ? langMatch[1].toLowerCase() : '';
+            const codeText = pre.textContent || '';
+            applyPrismHighlight(pre, codeEl, lang, codeText);
+            const lineCount = codeText.replace(/\n+$/, '').split('\n').length;
+            const isHtmlCode = lang === 'html' || lang === 'htm' || /^\s*<!\s*doctype\s+html/i.test(codeText) || /^\s*<html[\s>]/i.test(codeText);
+            const wrap = doc.createElement('div');
+            wrap.className = 'code-wrap';
+            pre.parentNode.insertBefore(wrap, pre);
+
+            if (isHtmlCode) {
+                buildCodeBlockBarInto(wrap, pre, codeText, 'HTML', { withHtmlPreview: true, defaultPreview: looksLikeFullHtmlComponent(codeText), lineCount, lang: 'html' });
+                return;
+            }
+            if (lineCount > 12) {
+                buildCodeBlockBarInto(wrap, pre, codeText, lang || 'code', { withHtmlPreview: false, lineCount, lang });
+                return;
+            }
+
+            wrap.appendChild(pre);
+            const btn = doc.createElement('button');
+            btn.type = 'button';
+            btn.className = 'copy-code-btn';
+            btn.textContent = '复制';
+            btn.addEventListener('click', () => { copyText(pre.textContent || '').then(() => showToast('代码已复制')); });
+            wrap.appendChild(btn);
+        });
+    }
+
+    function renderMarkdownSafeInto(container, mdText) {
+        container.textContent = '';
+        const mathStore = [];
+        const salt = Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(2, 9).toUpperCase().padEnd(6, 'Q');
+        const protectedMd = protectMathSegments(mdText, salt, mathStore);
+
+        if (typeof root.marked !== 'undefined' && typeof root.DOMPurify !== 'undefined') {
+            try {
+                const rawHtml = root.marked.parse(protectedMd, { gfm: true, breaks: false });
+                const cleanHtml = root.DOMPurify.sanitize(rawHtml, {
+                    USE_PROFILES: { html: true },
+                    FORBID_TAGS: ['style', 'form', 'input', 'iframe', 'object', 'embed'],
+                    FORBID_ATTR: ['style'],
+                    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|data:image\/(?:png|jpe?g|gif|webp);base64,)/i
+                });
+                container.innerHTML = cleanHtml;
+                restoreMathNodes(container, mathStore, salt);
+                hardenRenderedDom(container);
+                return;
+            } catch (_) {}
+        }
+        const pre = (container.ownerDocument || document).createElement('pre');
+        pre.textContent = String(mdText || '');
+        container.appendChild(pre);
+    }
+
+    // ----- Modals, toast, clipboard, downloads -----
+
+    let toastTimer = null;
+    function showToast(text) {
+        const t = $('toast');
+        if (!t) return;
+        t.textContent = text;
+        t.hidden = false;
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+    }
+
+    async function copyText(text) {
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch (_) {}
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand && document.execCommand('copy');
+            ta.remove();
+            return Boolean(ok);
+        } catch (_) { return false; }
+    }
+
+    function sanitizeFilename(name) {
+        return String(name || 'conversation').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 80) || 'conversation';
+    }
+
+    function downloadBlob(textOrBlob, filename, mime) {
+        const blob = (typeof Blob !== 'undefined' && textOrBlob instanceof Blob)
+            ? textOrBlob
+            : new Blob([textOrBlob], { type: mime || 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function base64ToUint8Array(b64) {
+        const bin = atob(String(b64 || ''));
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+    }
+
+    async function buildZipBlobFromPlan(plan, baseName) {
+        const JSZipCtor = root.JSZip || (typeof globalThis !== 'undefined' ? globalThis.JSZip : null);
+        if (!JSZipCtor) throw new Error('ZIP 组件未加载，请刷新页面重试');
+        const zip = new JSZipCtor();
+        zip.file(`${baseName}.md`, plan.markdown);
+        for (const f of plan.attachmentFiles || []) {
+            if (f.encoding === 'utf8') zip.file(f.path, f.data);
+            else zip.file(f.path, f.data, { base64: true });
+        }
+        const zipBytes = await zip.generateAsync({ type: 'uint8array' });
+        return new Blob([zipBytes], { type: 'application/zip' });
+    }
+
+    async function downloadExportZip() {
+        const conv = currentConv();
+        if (!conv) { showToast('请先打开归档'); return false; }
+        if (!root.JSZip && !(typeof globalThis !== 'undefined' && globalThis.JSZip)) { showToast('ZIP 组件未加载，请刷新页面重试'); return false; }
+        const plan = Builder().buildExportPlan(conv, builderOptions(conv));
+        const baseName = sanitizeFilename(conv.title || 'conversation');
+        const chosen = await confirmDownloadNameDialog(`${baseName}.zip`, '确认 ZIP 下载文件名');
+        if (!chosen) return false;
+        const innerBase = chosen.replace(/\.zip$/i, '') || baseName;
+        const blob = await buildZipBlobFromPlan(plan, innerBase);
+        downloadBlob(blob, chosen, 'application/zip');
+        showToast(`已导出 ZIP（内嵌附件 ${plan.attachmentFiles.length} 个${plan.attachmentMissingCount ? `，${plan.attachmentMissingCount} 个仅保留文件名标记` : ''}）`);
+        return true;
+    }
+
+    function openRawModal(data, title) {
+        let text = '';
+        try { text = JSON.stringify(data, null, 2); } catch (_) { text = String(data); }
+        $('raw-modal-title').textContent = title || '原始数据';
+        $('raw-modal-body').textContent = text;
+        $('raw-modal').hidden = false;
+    }
+
+    function openLightbox(src, opts = {}) {
+        const img = $('lightbox-img');
+        if (!img || !src) return;
+        img.src = src;
+        const cap = $('lightbox-caption');
+        if (cap) {
+            cap.textContent = opts.caption || '';
+            cap.hidden = !opts.caption;
+        }
+        const origLink = $('lightbox-orig-link');
+        if (origLink) {
+            const orig = opts.origUrl || src;
+            if (isSafeHttpUrl(orig) || /^data:image\//i.test(orig)) {
+                origLink.href = orig;
+                origLink.hidden = false;
+            } else origLink.hidden = true;
+        }
+        const pageLink = $('lightbox-page-link');
+        if (pageLink) {
+            if (isSafeHttpUrl(opts.page || '')) {
+                pageLink.href = opts.page;
+                pageLink.hidden = false;
+            } else pageLink.hidden = true;
+        }
+        $('lightbox').hidden = false;
+    }
+
+    function closeLightbox() {
+        const lb = $('lightbox');
+        if (lb) lb.hidden = true;
+    }
+
+    function buildCurrentExport() {
+        const conv = currentConv();
+        if (!conv) return { markdown: '', stats: { floors: 0, charCount: 0, skippedFloors: 0 } };
+        return Builder().buildMarkdown(conv, builderOptions(conv));
+    }
+
+    function syncExportSettingsControls() {
+        document.querySelectorAll('input[name="opt-commentary"]').forEach((r) => { r.checked = r.value === state.settings.commentaryMode; });
+        document.querySelectorAll('input[name="opt-citation"]').forEach((r) => { r.checked = r.value === state.settings.citationMode; });
+        document.querySelectorAll('input[name="opt-dil"]').forEach((r) => { r.checked = r.value === state.settings.dilPriority; });
+        $('opt-include-thinking').checked = Boolean(state.settings.includeThinking);
+        $('opt-include-tools').checked = Boolean(state.settings.includeTools);
+        $('opt-include-text-attachments').checked = Boolean(state.settings.includeTextAttachments);
+        $('opt-include-artifact').checked = Boolean(state.settings.includeArtifactContent);
+        if ($('artifact-naming-rule')) $('artifact-naming-rule').value = state.settings.artifactNamingRule || 'original';
+        if ($('opt-confirm-download-name')) $('opt-confirm-download-name').checked = Boolean(state.settings.confirmDownloadName);
+        syncMdPresetButtons();
+    }
+
+    function syncMdPresetButtons() {
+        const active = Builder().resolveMarkdownPreset(state.settings);
+        document.querySelectorAll('#md-preset-group [data-md-preset]').forEach((btn) => {
+            const on = btn.dataset.mdPreset === active;
+            btn.classList.toggle('active', on);
+            btn.setAttribute('aria-pressed', String(on));
+        });
+    }
+
+    function applyMarkdownPreset(presetKey, persist = true) {
+        const preset = Builder().MARKDOWN_PRESETS[presetKey];
+        if (!preset) return false;
+        state.settings.includeThinking = Boolean(preset.includeThinking);
+        state.settings.includeTools = Boolean(preset.includeTools);
+        if (persist) persistSettings();
+        syncExportSettingsControls();
+        renderExportPreview();
+        return true;
+    }
+
+    function persistSettings() { lsSet(LS_KEYS.settings, JSON.stringify(state.settings)); }
+
+    function renderExportPreview() {
+        if (typeof document === 'undefined' || !document.getElementById('export-preview-source')) return;
+        const details = $('export-source-details');
+        const summary = $('export-source-summary');
+        if (!details || !summary || !details.isConnected) return;
+        const isOpen = Boolean(details.open);
+        if (isOpen) {
+            const { markdown, stats } = buildCurrentExport();
+            summary.textContent = `展开将导出的纯文本源码核对（当前 ${stats.floors} 条 · ${stats.charCount.toLocaleString()} 字）`;
+            $('export-preview-source').value = markdown;
+        } else {
+            const conv = currentConv();
+            if (conv) {
+                const { stats } = buildCurrentExport();
+                summary.textContent = `展开将导出的纯文本源码核对（当前 ${stats.floors} 条 · ${stats.charCount.toLocaleString()} 字）`;
+            }
+            $('export-preview-source').value = '';
+        }
+    }
+
+    function refreshOpenExportPreview() {
+        if (!$('export-modal').hidden) renderExportPreview();
+    }
+
+    function openExportModal() {
+        if (!currentConv()) { showToast('请先打开一份 .json 归档'); return; }
+        syncExportSettingsControls();
+        renderExportPreview();
+        $('export-modal').hidden = false;
+    }
+
+    function closeExportModal() { $('export-modal').hidden = true; }
+
+    async function copyMarkdown() {
+        const { markdown, stats } = buildCurrentExport();
+        if (!markdown.trim()) { showToast('当前没有可导出的内容'); return false; }
+        await copyText(markdown);
+        showToast(`已复制 Markdown（${stats.floors} 楼，${stats.charCount.toLocaleString()} 字符）`);
+        return true;
+    }
+
+    async function downloadMarkdown() {
+        const conv = currentConv();
+        if (!conv) { showToast('请先打开归档'); return false; }
+        const { markdown } = buildCurrentExport();
+        const chosen = await confirmDownloadNameDialog(`${sanitizeFilename(conv.title)}.md`, '确认 Markdown 下载文件名');
+        if (!chosen) return false;
+        downloadBlob(markdown, chosen, 'text/markdown;charset=utf-8');
+        return true;
+    }
+
+    function buildSaveArchiveJson() {
+        const conv = currentConv();
+        if (!conv) return null;
+        const titleInput = $('conv-title-input');
+        if (titleInput && titleInput.value.trim()) conv.title = titleInput.value.trim();
+        const finalTitle = String(conv.title || '对话').trim() || '对话';
+        conv.title = finalTitle;
+
+        let raw;
+        const src = conv.rawSource || conv;
+        try { raw = JSON.parse(JSON.stringify(src)); } catch (_) { raw = Object.assign({}, src); }
+
+        const isArchiveV1 = raw && typeof raw === 'object' && (raw.archive_format === 'conversation-archive' || conv.sourceFormat === 'conversation-archive-v1');
+        if (isArchiveV1) {
+            raw.metadata = Object.assign({}, raw.metadata || {}, { title: finalTitle });
+        } else if (raw && typeof raw === 'object') {
+            raw.title = finalTitle;
+        }
+
+        const marks = ensureConvMarks(conv);
+        const messages = {};
+        for (const [id, m] of Object.entries(marks.messages)) {
+            if (m && (m.starred || m.completed || m.deleted)) {
+                messages[id] = { starred: Boolean(m.starred), completed: Boolean(m.completed), deleted: Boolean(m.deleted) };
+            }
+        }
+        raw.marks = {
+            updated_at: marks.updated_at || new Date().toISOString(),
+            conversation: {
+                starred: Boolean(marks.conversation.starred),
+                completed: Boolean(marks.conversation.completed),
+                deleted: Boolean(marks.conversation.deleted)
+            },
+            messages
+        };
+        return JSON.stringify(raw);
+    }
+
+    function countPendingAssets(conv) {
+        if (!conv || !conv.assets) return 0;
+        let n = 0;
+        for (const rec of Object.values(conv.assets)) if (rec && rec.status === 'pending') n++;
+        return n;
+    }
+
+    async function downloadCurrentJson() {
+        const conv = currentConv();
+        if (!conv) { showToast('请先打开归档'); return false; }
+        const pendingCount = countPendingAssets(conv);
+        const text = buildSaveArchiveJson();
+        const chosen = await confirmDownloadNameDialog(`${sanitizeFilename(conv.title)}.json`, '确认归档 JSON 文件名');
+        if (!chosen) return false;
+        downloadBlob(text, chosen, 'application/json;charset=utf-8');
+        if (pendingCount > 0) {
+            showToast(`已另存 JSON：仍有 ${pendingCount} 项附件在后台下载中，当前保存已保留 remote_url 原链接回退（下完后再另存可含完整内嵌）`);
+        } else {
+            showToast('已另存 JSON（含当前标题与标记）');
+        }
+        return true;
+    }
+
+    // ----- Lightweight pre-download filename confirmation popover -----
+    let nameConfirmResolve = null;
+
+    function settleNameConfirm(value) {
+        const modal = $('name-confirm-modal');
+        if (modal) modal.hidden = true;
+        const fn = nameConfirmResolve;
+        nameConfirmResolve = null;
+        if (fn) fn(value);
+    }
+
+    function confirmDownloadNameDialog(defaultName, titleText) {
+        if (!state.settings.confirmDownloadName) return Promise.resolve(defaultName);
+        return new Promise((resolve) => {
+            if (nameConfirmResolve) settleNameConfirm(null);
+            nameConfirmResolve = resolve;
+            const modal = $('name-confirm-modal');
+            const input = $('name-confirm-input');
+            const remember = $('name-confirm-remember');
+            if ($('name-confirm-title') && titleText) $('name-confirm-title').textContent = titleText;
+            modal.hidden = false;
+            input.value = defaultName;
+            if (remember) remember.checked = false;
+            const focusInput = () => {
+                if (modal.hidden || !nameConfirmResolve) return;
+                try {
+                    input.focus();
+                    const dot = defaultName.lastIndexOf('.');
+                    if (dot > 0) input.setSelectionRange(0, dot); else input.select();
+                } catch (_) {}
+            };
+            setTimeout(focusInput, 0);
+        });
+    }
+
+    function confirmNameFromDialog() {
+        const input = $('name-confirm-input');
+        const remember = $('name-confirm-remember');
+        const fallback = input.value.trim() || input.value;
+        if (!fallback || !fallback.trim()) return;
+        const val = fallback.trim();
+        if (remember && remember.checked) {
+            state.settings.confirmDownloadName = false;
+            persistSettings();
+            syncExportSettingsControls();
+        }
+        settleNameConfirm(val);
+    }
+
+    async function runDownloadMenuItem(exportKind, format) {
+        if (exportKind === 'current') {
+            if (format === 'md') return downloadMarkdown();
+            if (format === 'zip') {
+                try { return await downloadExportZip(); } catch (err) { showToast(`导出 ZIP 失败：${err.message || err}`); return false; }
+            }
+            if (format === 'json') return downloadCurrentJson();
+        } else if (['undeleted', 'starred', 'completed'].includes(exportKind)) {
+            if (format === 'md' || format === 'zip') return runMarkExport(exportKind, format);
+        }
+        return false;
+    }
+
+    // ----- Lossless direct export by message marks (never touches manualOverrides) -----
+
+    function getMarkedTargetIds(conv, markType) {
+        if (!conv || !['undeleted', 'starred', 'completed'].includes(markType)) return [];
+        const ui = getConvUi(conv);
+        const base = Builder().getCandidateMessageNodes(conv, { scope: ui.scope, branchSelection: ui.branchSelection });
+        return base.filter((n) => {
+            const f = getMsgMarkFlags(conv, n.id);
+            if (markType === 'undeleted') {
+                if (f.deleted) return false;
+                if (state.settings.commentaryMode === 'omit' && (n.kind === 'commentary' || n.isCommentary)) return false;
+                return true;
+            }
+            return Boolean(f[markType]) && !f.deleted;
+        }).map((n) => n.id);
+    }
+
+    function refreshMarkExportCounts() {
+        const conv = currentConv();
+        const counts = {
+            undeleted: getMarkedTargetIds(conv, 'undeleted').length,
+            starred: getMarkedTargetIds(conv, 'starred').length,
+            completed: getMarkedTargetIds(conv, 'completed').length
+        };
+        document.querySelectorAll('[data-mark-count]').forEach((el) => {
+            el.textContent = `(${counts[el.dataset.markCount] || 0})`;
+        });
+        if ($('copy-menu-scope-label')) {
+            const scopeText = conv && getConvUi(conv).scope === 'all' ? '全部分支' : '当前分支';
+            $('copy-menu-scope-label').textContent = `${conv ? `当前范围：${scopeText}` : '未打开会话'} · 不改勾选`;
+        }
+    }
+
+    function closeCopyMarkMenu() {
+        const menu = $('copy-md-menu'), btn = $('btn-copy-md-menu');
+        if (menu) menu.hidden = true;
+        if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+
+    function closeDownloadMenu() {
+        const menu = $('download-menu'), btn = $('btn-download-menu');
+        if (menu) menu.hidden = true;
+        if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+
+    function buildMarkedExportPlan(conv, markType) {
+        const ids = getMarkedTargetIds(conv, markType);
+        if (!ids.length) return { ids, plan: null };
+        const ui = getConvUi(conv);
+        const opts = Object.assign({}, builderOptions(conv), {
+            scope: ui.scope,
+            selectedNodeIds: new Set(ids),
+            exactSelectedNodes: true,
+            manualOverrides: null
+        });
+        const plan = Builder().buildExportPlan(conv, opts);
+        return { ids, plan };
+    }
+
+    async function runMarkExport(markType, mode) {
+        const conv = currentConv();
+        if (!conv) { showToast('请先打开归档'); return false; }
+        const labelMap = { undeleted: '全部未删', starred: '星标', completed: '已完成' };
+        const tagMap = { undeleted: '未删', starred: '星标', completed: '已完成' };
+        const label = labelMap[markType] || '标记';
+        const { ids, plan } = buildMarkedExportPlan(conv, markType);
+        if (!ids.length) { showToast(`当前范围内暂无${label}消息`); return false; }
+        if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
+
+        if (mode === 'copy') {
+            const ok = await copyText(plan.markdown);
+            showToast(ok ? `已直导出 ${plan.stats.floors} 条${label}消息 Markdown（未改勾选）` : '复制失败，请检查剪贴板权限');
+            return ok;
+        }
+        const base = `${sanitizeFilename(conv.title)}_${tagMap[markType] || label}`;
+        if (mode === 'md') {
+            const chosen = await confirmDownloadNameDialog(`${base}.md`, `确认 ${label} 消息下载文件名`);
+            if (!chosen) return false;
+            downloadBlob(plan.markdown, chosen, 'text/markdown;charset=utf-8');
+            showToast(`已下载 ${plan.stats.floors} 条${label}消息 .md（未改勾选）`);
+            return true;
+        }
+        if (mode === 'zip') {
+            try {
+                const chosen = await confirmDownloadNameDialog(`${base}.zip`, `确认 ${label} 消息 ZIP 文件名`);
+                if (!chosen) return false;
+                const innerBase = chosen.replace(/\.zip$/i, '') || base;
+                const blob = await buildZipBlobFromPlan(plan, innerBase);
+                downloadBlob(blob, chosen, 'application/zip');
+                showToast(`已下载 ${plan.stats.floors} 条${label}消息 .zip（含内嵌附件，未改勾选）`);
+                return true;
+            } catch (err) { showToast(`导出 ZIP 失败：${err.message || err}`); return false; }
+        }
+        return false;
+    }
+
+    // ----- Two-stage asset sync status & incremental updates -----
+
+    let assetPreviewTimer = null;
+    let assetDoneHideTimer = null;
+    let lastAssetProgress = null;
+
+    function updateAssetSyncStatus(doneMsg) {
+        const el = $('asset-sync-status');
+        if (!el) return;
+        if (doneMsg) {
+            const failed = doneMsg.stats && doneMsg.stats.failed ? doneMsg.stats.failed : 0;
+            const ok = doneMsg.stats && doneMsg.stats.ok !== undefined ? doneMsg.stats.ok : 0;
+            el.textContent = failed ? `附件同步完成：已内嵌 ${ok} · 未内嵌 ${failed}` : '附件已同步完成';
+            el.hidden = false;
+            lastAssetProgress = null;
+            if (assetDoneHideTimer) clearTimeout(assetDoneHideTimer);
+            assetDoneHideTimer = setTimeout(() => { assetDoneHideTimer = null; el.hidden = true; }, 6000);
+            return;
+        }
+        const conv = currentConv();
+        const pending = countPendingAssets(conv);
+        const inFlight = Boolean(lastAssetProgress && lastAssetProgress.total > 0 && lastAssetProgress.done < lastAssetProgress.total);
+        if (pending > 0 || inFlight) {
+            if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
+            const total = lastAssetProgress && lastAssetProgress.total ? lastAssetProgress.total : null;
+            el.textContent = total ? `附件后台下载 ${lastAssetProgress.done || 0}/${total}` : `附件后台下载中（余 ${pending}）`;
+            el.hidden = false;
+            return;
+        }
+        // All assets have left pending: summarize briefly (refresh on late retry updates), never stick stale ratios.
+        lastAssetProgress = null;
+        const records = conv && conv.assets ? Object.values(conv.assets) : [];
+        const nonPending = records.filter((r) => r && r.status !== 'pending');
+        if (state.activeSessionId && nonPending.length) {
+            const failed = nonPending.filter((r) => r.status === 'failed').length;
+            const ok = nonPending.length - failed;
+            el.textContent = failed ? `附件处理完成：已内嵌 ${ok} · 未内嵌 ${failed}` : `附件已全部内嵌（${nonPending.length} 项）`;
+            el.hidden = false;
+            if (assetDoneHideTimer) clearTimeout(assetDoneHideTimer);
+            assetDoneHideTimer = setTimeout(() => { assetDoneHideTimer = null; el.hidden = true; }, 6000);
+        } else {
+            el.hidden = true;
+        }
+    }
+
+    function applyAssetUpdates(msg) {
+        if (!state.activeSessionId || msg.sessionId !== state.activeSessionId) return false;
+        const list = Array.isArray(msg.updates) ? msg.updates : (msg.assetId && msg.record ? [{ assetId: msg.assetId, record: msg.record }] : []);
+        if (!list.length) return false;
+        if (msg.progress) lastAssetProgress = msg.progress;
+        for (const item of list) {
+            const assetId = item && item.assetId;
+            const record = item && item.record;
+            if (!assetId || !record || typeof record !== 'object') continue;
+            state.retryingAssetIds.delete(assetId);
+            const active = currentConv();
+            const targets = active ? [active] : state.conversations.filter((c) => c.assets && Object.prototype.hasOwnProperty.call(c.assets, assetId));
+            for (const conv of targets) {
+                conv.assets[assetId] = record;
+                if (conv.rawSource && conv.rawSource.assets) conv.rawSource.assets[assetId] = record;
+                for (const node of conv.nodesById.values()) {
+                    for (const b of node.blocks || []) {
+                        if (b && b.assetId === assetId) {
+                            b.status = record.status || 'embedded';
+                            b.error = record.error || '';
+                            b.failed = record.status === 'failed';
+                            if (record.size) b.size = record.size;
+                        }
+                    }
+                }
+                patchAssetSlotsInDom(conv, assetId);
+            }
+        }
+        if (assetDoneHideTimer) clearTimeout(assetDoneHideTimer);
+        updateAssetSyncStatus();
+        if (assetPreviewTimer) clearTimeout(assetPreviewTimer);
+        assetPreviewTimer = setTimeout(() => { assetPreviewTimer = null; refreshOpenExportPreview(); }, 300);
+        if (typeof scheduleLibrarySync === 'function' && currentConv()) scheduleLibrarySync(currentConv(), 1200);
+        return true;
+    }
+
+    // ----- Theme & layout -----
+
+    let themeAutoFollowSystem = true;
+
+    function applyTheme(theme, persist = true) {
+        const t = theme === 'light' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', t);
+        $('btn-theme').innerHTML = t === 'dark' ? SUN_SVG : MOON_SVG;
+        if (persist) lsSet(LS_KEYS.theme, t);
+    }
+
+    function applyLeftWidth(width) {
+        state.leftWidth = clampLeftWidth(width);
+        $('left-col').style.width = state.leftWidth + 'px';
+    }
+
+    // ----- Reading width (symmetric centered resize + full-width toggle) -----
+
+    function getMaxReadingWidth() {
+        const col = document.querySelector('.right-col');
+        const avail = col ? col.clientWidth : 0;
+        if (!avail) return 1600;
+        return Math.max(MIN_READING_WIDTH, Math.round(avail) - 40);
+    }
+
+    function computeSymmetricReadingWidth(side, startWidth, deltaX, maxAllowed) {
+        const hi = Math.max(MIN_READING_WIDTH, Number(maxAllowed) || 1600);
+        const raw = side === 'left' ? startWidth - deltaX * 2 : startWidth + deltaX * 2;
+        return Math.round(Math.min(hi, Math.max(MIN_READING_WIDTH, raw)));
+    }
+
+    function persistReadingLayout() {
+        lsSet(LS_KEYS.readingWidth, String(state.readingWidth));
+        lsSet(LS_KEYS.readingFullWidth, state.readingFullWidth ? '1' : '0');
+    }
+
+    function applyReadingWidth(persist = false) {
+        const col = document.querySelector('.right-col');
+        if (!col) return;
+        if (state.readingFullWidth) col.style.setProperty('--reading-max-width', '100%');
+        else col.style.setProperty('--reading-max-width', Math.max(MIN_READING_WIDTH, state.readingWidth) + 'px');
+        const btn = $('btn-reading-width');
+        if (btn) {
+            btn.classList.toggle('active', Boolean(state.readingFullWidth));
+            btn.setAttribute('aria-pressed', String(Boolean(state.readingFullWidth)));
+        }
+        if (persist) persistReadingLayout();
+    }
+
+    function createReadingHandles() {
+        const frag = document.createDocumentFragment();
+        for (const side of ['left', 'right']) {
+            const h = document.createElement('div');
+            h.className = 'reading-width-handle';
+            h.dataset.handleSide = side;
+            h.title = '拖动调整阅读区宽度（左右对称缩放），双击恢复默认 960px';
+            frag.appendChild(h);
+        }
+        return frag;
+    }
+
+    // ----- Data loading -----
+
+    function ensureConvSelected(conv) {
+        const ui = getConvUi(conv);
+        const active = Adapters().getActivePathIds(conv, ui.branchSelection);
+        const nonProc = active.map((id) => conv.nodesById.get(id)).filter((n) => n && !n.isHidden && !Adapters().PROCESS_KINDS.has(n.kind));
+        state.selectedNodeId = nonProc.length ? nonProc[nonProc.length - 1].id : null;
+    }
+
+    function loadArchiveData(input, filename, sessionId = null, libraryConvId = null) {
+        try {
+            const { conversations } = Adapters().parseArchive(input);
+            if (!conversations.length) throw new Error('归档中没有可显示的会话');
+            state.conversations = conversations;
+            state.activeConvIndex = 0;
+            state.convUi = new Map();
+            state.searchQuery = '';
+            state.activeSessionId = sessionId || null;
+            state.activeLibraryConvId = libraryConvId || null;
+            state.titleEditing = false;
+            state.retryingAssetIds = new Set();
+            lastAssetProgress = null;
+            if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
+            $('msg-search').value = '';
+            ensureConvSelected(conversations[0]);
+            showWorkbenchView();
+            renderAll();
+            updateAssetSyncStatus();
+            return true;
+        } catch (err) {
+            showToast(`导入失败：${err.message || err}`);
+            return false;
+        }
+    }
+
+    async function handleFiles(fileList) {
+        const files = Array.from(fileList || []);
+        if (!files.length) return;
+        const allConvs = [];
+        const errors = [];
+        for (const f of files) {
+            try {
+                const txt = await f.text();
+                const { conversations } = Adapters().parseArchive(txt);
+                for (const c of conversations) allConvs.push(c);
+            } catch (e) { errors.push(`${f.name}: ${e.message}`); }
+        }
+        if (!allConvs.length) { showToast('导入失败：' + (errors[0] || '无有效会话')); return; }
+        state.conversations = allConvs;
+        state.activeConvIndex = 0;
+        state.convUi = new Map();
+        state.activeSessionId = null;
+        state.retryingAssetIds = new Set();
+        lastAssetProgress = null;
+        updateAssetSyncStatus();
+        state.searchQuery = '';
+        $('msg-search').value = '';
+        ensureConvSelected(allConvs[0]);
+        showWorkbenchView();
+        renderAll();
+        showToast(`已导入 ${allConvs.length} 个会话`);
+        upsertConversationsBackground(allConvs);
+    }
+
+    function showWorkbenchView() {
+        const lib = $('library-view');
+        const wb = $('workbench-shell');
+        if (lib) lib.hidden = true;
+        if (wb) wb.hidden = false;
+        updateLibraryBackCount();
+    }
+
+    // ================= Library view (IndexedDB dual-table) =================
+    let libStoreInstance = null;
+    let libInitPromise = null;
+    let libStorePersistent = false;
+    let libMetasCache = [];
+    let libStarredOnly = false;
+    let libClearArmed = false;
+    let libClearTimer = null;
+    const libSyncTimers = new Map();
+    const libBgTasks = new Set();
+
+    function makeMemoryFallbackStore() {
+        const LS = LibStoreApi();
+        const metas = new Map();
+        const payloads = new Map();
+        return {
+            async listMeta() { return Array.from(metas.values()).map((m) => JSON.parse(JSON.stringify(m))); },
+            async getPayload(id) { return payloads.has(id) ? JSON.parse(JSON.stringify(payloads.get(id))) : null; },
+            async upsertConversation(conv, o = {}) {
+                const id = LS.metaConvId(conv);
+                const prev = metas.get(id) || null;
+                const meta = LS.buildConvMeta(conv, prev, { isNewImport: o.isNewImport !== false });
+                metas.set(id, meta);
+                payloads.set(id, o.payload || LS.serializeConvPayload(conv));
+                return meta;
+            },
+            async updateConvMarks(id, type, forceValue) {
+                const meta = metas.get(id);
+                if (!meta) throw new Error('记录不存在');
+                meta.convMarks[type] = forceValue !== undefined ? Boolean(forceValue) : !meta.convMarks[type];
+                metas.set(id, meta);
+                const p = payloads.get(id);
+                if (p) {
+                    if (!p.marks) p.marks = { conversation: {}, messages: {} };
+                    if (!p.marks.conversation) p.marks.conversation = {};
+                    p.marks.conversation[type] = meta.convMarks[type];
+                    payloads.set(id, p);
+                }
+                return meta;
+            },
+            async deleteConv(id) { metas.delete(id); payloads.delete(id); return true; },
+            async clearAll() { metas.clear(); payloads.clear(); return true; }
+        };
+    }
+
+    function initLibraryStore() {
+        if (libInitPromise) return libInitPromise;
+        const LS = LibStoreApi();
+        libInitPromise = (async () => {
+            if (!LS) throw new Error('library-store.js 未加载');
+            try {
+                const candidate = LS.createLibraryStore();
+                await candidate.open();
+                libStoreInstance = candidate;
+                libStorePersistent = true;
+                if ($('lib-storage-status')) $('lib-storage-status').textContent = 'IndexedDB 已连接 · 本地自动持久化';
+            } catch (_) {
+                libStoreInstance = makeMemoryFallbackStore();
+                libStorePersistent = false;
+                if ($('lib-storage-status')) $('lib-storage-status').textContent = 'IndexedDB 不可用 · 当前使用内存临时总库';
+            }
+            try { libMetasCache = await libStoreInstance.listMeta(); } catch (_) { libMetasCache = []; }
+            updateLibraryBackCount();
+            if ($('library-view') && !$('library-view').hidden) renderLibraryView();
+            return libStoreInstance;
+        })();
+        return libInitPromise;
+    }
+
+    async function getLibStore() {
+        if (libStoreInstance) return libStoreInstance;
+        return initLibraryStore();
+    }
+
+    function updateLibraryBackCount() {
+        const el = $('lib-back-count');
+        if (el) el.textContent = String(libMetasCache.length);
+    }
+
+    async function loadLibraryMetas() {
+        const store = await getLibStore();
+        try { libMetasCache = await store.listMeta(); } catch (_) {}
+        updateLibraryBackCount();
+        return libMetasCache;
+    }
+
+    function readLibraryFiltersFromDom() {
+        const val = (id, d) => ($(id) ? $(id).value : d);
+        return {
+            keyword: val('lib-filter-keyword', ''),
+            platform: val('lib-filter-platform', 'all'),
+            timeRange: val('lib-filter-time', 'all'),
+            status: val('lib-filter-status', 'all'),
+            sortBy: val('lib-filter-sort', 'updatedAt'),
+            starredOnly: libStarredOnly
+        };
+    }
+
+    function formatLibDate(ms) {
+        if (!ms) return '未知时间';
+        const d = new Date(ms);
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    function renderLibraryView() {
+        if (!$('library-view')) return;
+        const LS = LibStoreApi();
+        const scrollEl = $('lib-scroll');
+        const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+        const filtered = LS ? LS.filterAndSortMetas(libMetasCache, readLibraryFiltersFromDom()) : libMetasCache;
+
+        $('lib-stats-text').textContent = `显示 ${filtered.length} / ${libMetasCache.length} 篇对话`;
+        const starredBtn = $('lib-btn-starred');
+        if (starredBtn) {
+            starredBtn.classList.toggle('active', libStarredOnly);
+            starredBtn.setAttribute('aria-pressed', String(libStarredOnly));
+        }
+        updateLibraryBackCount();
+
+        const grid = $('lib-grid');
+        grid.textContent = '';
+        const empty = $('lib-empty');
+        empty.hidden = filtered.length > 0;
+        if (!filtered.length) {
+            if (!libMetasCache.length) {
+                $('lib-empty-title').textContent = '总库还是空的';
+                $('lib-empty-desc').textContent = '导入 .json / .zip 或选择文件夹即可建立本地总库；把油猴工作台地址设为当前站点地址时，推送的会话也会自动入库。';
+            } else {
+                $('lib-empty-title').textContent = '没有符合当前筛选条件的对话';
+                $('lib-empty-desc').textContent = '可调整关键词、平台、时间或状态筛选；已标“会话删除”的对话需切换到「🗑 已归档删除」查看。';
+            }
+        }
+
+        for (const m of filtered) {
+            const cm = m.convMarks || { starred: false, completed: false, deleted: false };
+            const card = document.createElement('article');
+            card.className = 'lib-card' + (cm.deleted ? ' is-deleted' : '');
+            card.dataset.convId = m.convId;
+            card.dataset.platform = m.platform;
+
+            const head = document.createElement('div');
+            head.className = 'lib-card-head';
+            const pill = document.createElement('span');
+            pill.className = 'lib-platform-pill' + (m.platform === 'chatgpt' ? ' chatgpt' : '');
+            pill.textContent = m.platform === 'gemini' ? 'Gemini' : m.platform === 'chatgpt' ? 'ChatGPT' : m.platform || '其他';
+            const model = document.createElement('span');
+            model.className = 'lib-model';
+            model.textContent = m.model || '';
+            model.title = m.model || '';
+            const markGroup = document.createElement('span');
+            markGroup.className = 'lib-card-marks';
+            for (const t of ['starred', 'completed', 'deleted']) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'lib-mark-btn' + (t === 'deleted' ? ' lib-mark-del' : '') + (cm[t] ? ' active' : '');
+                b.dataset.libMark = t;
+                b.textContent = t === 'starred' ? '★' : t === 'completed' ? '✓' : '🗑';
+                b.title = t === 'starred' ? '会话星标（点击切换）' : t === 'completed' ? '会话已完成（点击切换）' : '会话归档删除（点击切换，默认列表隐藏）';
+                b.setAttribute('aria-pressed', String(Boolean(cm[t])));
+                b.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    toggleLibraryCardMark(m.convId, t);
+                });
+                markGroup.appendChild(b);
+            }
+            head.appendChild(pill);
+            head.appendChild(model);
+            head.appendChild(markGroup);
+            card.appendChild(head);
+
+            const title = document.createElement('div');
+            title.className = 'lib-card-title';
+            title.textContent = m.title || '未命名会话';
+            title.title = m.title || '';
+            card.appendChild(title);
+
+            const metaRow = document.createElement('div');
+            metaRow.className = 'lib-card-meta';
+            const spanTime = document.createElement('span');
+            spanTime.textContent = formatLibDate(m.updatedAt);
+            const spanCnt = document.createElement('span');
+            spanCnt.textContent = `${m.turnCount || 0} 条消息 · ${m.assetCount || 0} 附件`;
+            metaRow.appendChild(spanTime);
+            metaRow.appendChild(spanCnt);
+            card.appendChild(metaRow);
+
+            const foot = document.createElement('div');
+            foot.className = 'lib-card-foot';
+            const sc = document.createElement('span');
+            sc.className = 'lib-star-count';
+            sc.textContent = `★ ${m.starredMsgCount || 0} 条重点消息` + (m.completedMsgCount ? ` · ✓ ${m.completedMsgCount}` : '');
+            const openHint = document.createElement('span');
+            openHint.textContent = '打开阅读 →';
+            foot.appendChild(sc);
+            foot.appendChild(openHint);
+            card.appendChild(foot);
+
+            card.addEventListener('click', () => { openConversationFromLibrary(m.convId); });
+            grid.appendChild(card);
+        }
+        if (scrollEl) scrollEl.scrollTop = prevScroll;
+    }
+
+    async function showLibraryView() {
+        await loadLibraryMetas();
+        const lib = $('library-view');
+        const wb = $('workbench-shell');
+        if (wb) wb.hidden = true;
+        if (lib) lib.hidden = false;
+        renderLibraryView();
+    }
+
+    async function toggleLibraryCardMark(convId, type) {
+        const cached = libMetasCache.find((m) => m.convId === convId);
+        if (cached) {
+            const next = !Boolean(cached.convMarks && cached.convMarks[type]);
+            cached.convMarks = Object.assign({ starred: false, completed: false, deleted: false }, cached.convMarks || {}, { [type]: next });
+            if (!$('library-view').hidden) renderLibraryView();
+        }
+        const store = await getLibStore();
+        try {
+            await store.updateConvMarks(convId, type);
+            await loadLibraryMetas();
+            renderLibraryView();
+        } catch (err) { showToast(`更新会话标记失败：${err.message || err}`); }
+    }
+
+    async function openConversationFromLibrary(convId) {
+        const store = await getLibStore();
+        try {
+            const payload = await store.getPayload(convId);
+            if (!payload) { showToast('该会话正文记录不存在或已被删除'); await loadLibraryMetas(); renderLibraryView(); return false; }
+            const meta = libMetasCache.find((m) => m.convId === convId);
+            return loadArchiveData(payload, `${meta ? meta.title : convId}.json`, null, convId);
+        } catch (err) {
+            showToast(`从总库打开失败：${err.message || err}`);
+            return false;
+        }
+    }
+
+    function upsertConversationsBackground(convs) {
+        if (!convs || !convs.length) return Promise.resolve();
+        const p = (async () => {
+            try {
+                const store = await getLibStore();
+                for (const c of convs) {
+                    try { await store.upsertConversation(c, { isNewImport: true }); } catch (_) {}
+                }
+                await loadLibraryMetas();
+                if ($('library-view') && !$('library-view').hidden) renderLibraryView();
+            } catch (_) {}
+        })();
+        libBgTasks.add(p);
+        p.finally(() => libBgTasks.delete(p));
+        return p;
+    }
+
+    async function importLibraryJsonData(data, opts = {}) {
+        const LS = LibStoreApi();
+        const { conversations, errors } = LS.parseImportData(data, Adapters());
+        const store = await getLibStore();
+        let imported = 0;
+        for (const c of conversations) {
+            try {
+                await store.upsertConversation(c, { isNewImport: opts.isNewImport !== false });
+                imported += 1;
+            } catch (err) { errors.push(err.message || String(err)); }
+        }
+        await loadLibraryMetas();
+        if (!$('library-view').hidden) renderLibraryView();
+        return { imported, errors };
+    }
+
+    function readBlobAs(file, mode) {
+        if (mode === 'arrayBuffer' && typeof file.arrayBuffer === 'function') return file.arrayBuffer();
+        if (mode === 'text' && typeof file.text === 'function') return file.text();
+        return new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(r.result);
+            r.onerror = () => reject(r.error || new Error('读取文件失败'));
+            if (mode === 'arrayBuffer') r.readAsArrayBuffer(file); else r.readAsText(file, 'utf-8');
+        });
+    }
+
+    async function importLibraryFiles(fileList) {
+        const files = Array.from(fileList || []);
+        if (!files.length) return { imported: 0, errors: [] };
+        const store = await getLibStore();
+        const JSZipCtor = root.JSZip;
+        let imported = 0;
+        const errors = [];
+        for (let i = 0; i < files.length; i++) {
+            const f = files[i];
+            const name = String(f.name || '');
+            if ($('lib-storage-status')) $('lib-storage-status').textContent = `正在导入 ${i + 1}/${files.length}：${name}`;
+            try {
+                if (/\.zip$/i.test(name) || /zip/i.test(f.type || '')) {
+                    if (!JSZipCtor) throw new Error('ZIP 组件未加载');
+                    const buf = await readBlobAs(f, 'arrayBuffer');
+                    const zip = await JSZipCtor.loadAsync(buf);
+                    const jsonPaths = Object.keys(zip.files).filter((p) => !zip.files[p].dir && /\.json$/i.test(p) && !/(^|\/)__MACOSX\//.test(p));
+                    let zipConvCount = 0;
+                    for (const jp of jsonPaths) {
+                        try {
+                            const text = await zip.files[jp].async('string');
+                            const parsed = LibStoreApi().parseImportData(text, Adapters());
+                            for (const conv of parsed.conversations) {
+                                const payload = LibStoreApi().serializeConvPayload(conv);
+                                if (LibStoreApi().attachZipFilesToPayload) await LibStoreApi().attachZipFilesToPayload(zip, payload);
+                                await store.upsertConversation(conv, { isNewImport: true, payload });
+                                imported += 1;
+                                zipConvCount += 1;
+                            }
+                        } catch (_) {}
+                    }
+                    if (!jsonPaths.length || zipConvCount === 0) errors.push(`${name}：未找到可导入的对话 JSON`);
+                } else if (/\.json$/i.test(name) || !name || /json/.test(f.type || '')) {
+                    const text = await readBlobAs(f, 'text');
+                    const res = await importLibraryJsonData(text, { isNewImport: true });
+                    imported += res.imported;
+                    if (!res.imported && res.errors.length) errors.push(`${name}：${res.errors[0]}`);
+                } else {
+                    continue;
+                }
+            } catch (err) {
+                errors.push(`${name}：${err.message || err}`);
+            }
+        }
+        await loadLibraryMetas();
+        if (!$('library-view').hidden) renderLibraryView();
+        if ($('lib-storage-status')) {
+            $('lib-storage-status').textContent = libStorePersistent ? 'IndexedDB 已连接 · 本地自动持久化' : '当前使用内存临时总库';
+        }
+        showToast(`已导入 ${imported} 篇对话到总库${errors.length ? `（${errors.length} 项跳过）` : ''}`);
+        return { imported, errors };
+    }
+
+    function scheduleLibrarySync(conv, delayMs = 700) {
+        if (!conv || !LibStoreApi()) return;
+        if (libSyncTimers.has(conv)) clearTimeout(libSyncTimers.get(conv));
+        const timer = setTimeout(() => {
+            libSyncTimers.delete(conv);
+            syncConvNow(conv).catch(() => {});
+        }, delayMs);
+        libSyncTimers.set(conv, timer);
+    }
+
+    async function syncConvNow(conv) {
+        if (!conv) return;
+        try {
+            const store = await getLibStore();
+            await store.upsertConversation(conv, { isNewImport: false });
+            await loadLibraryMetas();
+            if (!$('library-view').hidden) renderLibraryView();
+        } catch (_) {}
+    }
+
+    async function flushLibrarySync() {
+        const pendingConvs = Array.from(libSyncTimers.keys());
+        for (const t of libSyncTimers.values()) clearTimeout(t);
+        libSyncTimers.clear();
+        for (const c of pendingConvs) await syncConvNow(c);
+        if (libBgTasks.size) await Promise.all(Array.from(libBgTasks));
+        return true;
+    }
+
+    function wireLibraryEvents() {
+        $('btn-back-library').addEventListener('click', () => { showLibraryView(); });
+
+        $('lib-btn-starred').addEventListener('click', () => {
+            libStarredOnly = !libStarredOnly;
+            renderLibraryView();
+        });
+        $('lib-filter-keyword').addEventListener('input', () => renderLibraryView());
+        for (const id of ['lib-filter-platform', 'lib-filter-time', 'lib-filter-status', 'lib-filter-sort']) {
+            $(id).addEventListener('change', () => renderLibraryView());
+        }
+        $('lib-btn-reset-filters').addEventListener('click', () => {
+            $('lib-filter-keyword').value = '';
+            $('lib-filter-platform').value = 'all';
+            $('lib-filter-time').value = 'all';
+            $('lib-filter-status').value = 'all';
+            $('lib-filter-sort').value = 'updatedAt';
+            libStarredOnly = false;
+            renderLibraryView();
+        });
+
+        $('lib-btn-import-json').addEventListener('click', () => $('lib-input-json').click());
+        $('lib-empty-import').addEventListener('click', () => $('lib-input-json').click());
+        $('lib-btn-import-zip').addEventListener('click', () => $('lib-input-zip').click());
+        $('lib-btn-import-dir').addEventListener('click', () => $('lib-input-dir').click());
+
+        $('lib-input-json').addEventListener('change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
+        $('lib-input-zip').addEventListener('change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
+        $('lib-input-dir').addEventListener('change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
+
+        $('lib-btn-export-index').addEventListener('click', async () => {
+            await loadLibraryMetas();
+            downloadBlob(JSON.stringify(libMetasCache, null, 2), `chat-archive-library-index-${new Date().toISOString().slice(0, 10)}.json`, 'application/json;charset=utf-8');
+            showToast(`已导出总库索引（${libMetasCache.length} 条元数据记录）`);
+        });
+
+        $('lib-btn-clear').addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const btn = $('lib-btn-clear');
+            if (!libClearArmed) {
+                libClearArmed = true;
+                btn.textContent = '确认清空总库？';
+                btn.classList.add('btn-danger-armed');
+                if (libClearTimer) clearTimeout(libClearTimer);
+                libClearTimer = setTimeout(() => {
+                    libClearArmed = false;
+                    btn.textContent = '清空总库';
+                    btn.classList.remove('btn-danger-armed');
+                }, 4000);
+                return;
+            }
+            if (libClearTimer) clearTimeout(libClearTimer);
+            libClearArmed = false;
+            btn.textContent = '清空总库';
+            btn.classList.remove('btn-danger-armed');
+            const store = await getLibStore();
+            await store.clearAll();
+            await loadLibraryMetas();
+            renderLibraryView();
+            showToast('已清空总库（IndexedDB 两张表均已清空）');
+        });
+
+        const libView = $('library-view');
+        libView.addEventListener('dragover', (e) => { e.preventDefault(); });
+        libView.addEventListener('drop', (e) => {
+            e.preventDefault();
+            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) importLibraryFiles(e.dataTransfer.files);
+        });
+    }
+
+    function renderAll(opts = {}) {
+        const conv = currentConv();
+        renderLeftHeader(conv);
+        renderLeftList({ keepListScroll: Boolean(opts.keepListScroll) });
+        renderReadingPane();
+        refreshOpenExportPreview();
+    }
+
+    // ----- Public branch navigation -----
+
+    function switchBranch(parentNodeId, childNodeId) {
+        const conv = currentConv();
+        if (!conv) return;
+        const ui = getConvUi(conv);
+        ui.branchSelection[parentNodeId || Adapters().VIRTUAL_ROOT] = childNodeId;
+        const newPath = Adapters().getActivePathIds(conv, ui.branchSelection);
+        const chosen = conv.nodesById.get(childNodeId);
+        if (chosen && !Adapters().PROCESS_KINDS.has(chosen.kind)) state.selectedNodeId = childNodeId;
+        else {
+            const start = newPath.indexOf(childNodeId);
+            const nonProc = newPath.slice(Math.max(0, start)).map((id) => conv.nodesById.get(id)).find((n) => n && !Adapters().PROCESS_KINDS.has(n.kind));
+            if (nonProc) state.selectedNodeId = nonProc.id;
+        }
+        renderAll({ keepListScroll: true });
+    }
+
+    function jumpToNode(nodeId) {
+        const conv = currentConv();
+        if (!conv || !conv.nodesById.has(nodeId)) return;
+        const ui = getConvUi(conv);
+        const chain = [];
+        let cur = conv.nodesById.get(nodeId);
+        const guard = new Set();
+        while (cur && !guard.has(cur.id)) {
+            guard.add(cur.id);
+            chain.push(cur);
+            cur = cur.parentId ? conv.nodesById.get(cur.parentId) : null;
+        }
+        chain.reverse();
+        for (const n of chain) {
+            const pKey = n.parentId || Adapters().VIRTUAL_ROOT;
+            ui.branchSelection[pKey] = n.id;
+        }
+        const target = conv.nodesById.get(nodeId);
+        if (target && Adapters().PROCESS_KINDS.has(target.kind)) {
+            const owner = chain.slice(chain.indexOf(target) + 1).find((n) => !Adapters().PROCESS_KINDS.has(n.kind));
+            state.selectedNodeId = owner ? owner.id : nodeId;
+        } else state.selectedNodeId = nodeId;
+        renderAll({ keepListScroll: true });
+    }
+
+    // ----- Event wiring -----
+
+    function wireEvents() {
+        const savedTheme = lsGet(LS_KEYS.theme);
+        themeAutoFollowSystem = !savedTheme;
+        let systemPrefersLight = false;
+        try { systemPrefersLight = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches); } catch (_) {}
+        applyTheme(savedTheme || (systemPrefersLight ? 'light' : 'dark'), Boolean(savedTheme));
+        try {
+            const mqDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+            if (mqDark && typeof mqDark.addEventListener === 'function') {
+                mqDark.addEventListener('change', (e) => {
+                    if (themeAutoFollowSystem) applyTheme(e.matches ? 'dark' : 'light', false);
+                });
+            }
+        } catch (_) {}
+        state.density = lsGet(LS_KEYS.density) === 'comfortable' ? 'comfortable' : 'compact';
+        state.infoCollapsed = lsGet(LS_KEYS.infoCollapsed) === '1' || lsGet(LS_KEYS.infoCollapsed) === 'true';
+        const savedRW = Number(lsGet(LS_KEYS.readingWidth));
+        if (Number.isFinite(savedRW) && savedRW >= MIN_READING_WIDTH) state.readingWidth = savedRW;
+        state.readingFullWidth = lsGet(LS_KEYS.readingFullWidth) === '1' || lsGet(LS_KEYS.readingFullWidth) === 'true';
+        applyLeftWidth(Number(lsGet(LS_KEYS.leftWidth)) || 380);
+        applyReadingWidth(false);
+        window.addEventListener('resize', () => applyReadingWidth(false));
+
+        try {
+            const saved = JSON.parse(lsGet(LS_KEYS.settings) || 'null');
+            if (saved && typeof saved === 'object') {
+                for (const k of Object.keys(state.settings)) {
+                    if (saved[k] !== undefined) state.settings[k] = saved[k];
+                }
+            }
+        } catch (_) {}
+
+        $('btn-open-files').addEventListener('click', () => $('file-input').click());
+        $('file-input').addEventListener('change', (e) => {
+            handleFiles(e.target.files);
+            e.target.value = '';
+        });
+
+        $('conv-selector').addEventListener('change', (e) => {
+            const idx = Number(e.target.value);
+            if (!Number.isInteger(idx) || !state.conversations[idx]) return;
+            state.activeConvIndex = idx;
+            const conv = state.conversations[idx];
+            const base = getBaseLeftItems(conv);
+            state.selectedNodeId = base.length ? base[base.length - 1].id : null;
+            renderAll();
+        });
+
+        $('btn-theme').addEventListener('click', () => {
+            const cur = document.documentElement.getAttribute('data-theme');
+            themeAutoFollowSystem = false;
+            applyTheme(cur === 'dark' ? 'light' : 'dark', true);
+        });
+
+        $('btn-copy-md').addEventListener('click', copyMarkdown);
+        $('btn-copy-md-menu').addEventListener('click', (e) => {
+            e.stopPropagation();
+            const menu = $('copy-md-menu');
+            const nextHidden = !menu.hidden;
+            menu.hidden = nextHidden;
+            $('btn-copy-md-menu').setAttribute('aria-expanded', String(!nextHidden));
+            if (!nextHidden) { closeDownloadMenu(); refreshMarkExportCounts(); }
+        });
+        if ($('btn-download-menu')) {
+            $('btn-download-menu').addEventListener('click', (e) => {
+                e.stopPropagation();
+                const menu = $('download-menu');
+                const nextHidden = !menu.hidden;
+                menu.hidden = nextHidden;
+                $('btn-download-menu').setAttribute('aria-expanded', String(!nextHidden));
+                if (!nextHidden) { closeCopyMarkMenu(); refreshMarkExportCounts(); }
+            });
+        }
+        document.addEventListener('click', (e) => {
+            const split = $('copy-md-split');
+            if (split && !split.contains(e.target)) closeCopyMarkMenu();
+            const dSplit = $('download-split');
+            if (dSplit && !dSplit.contains(e.target)) closeDownloadMenu();
+        });
+        document.querySelectorAll('#copy-md-menu .copy-menu-item').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const mt = btn.dataset.markExport, mode = btn.dataset.mode || 'copy';
+                closeCopyMarkMenu();
+                runMarkExport(mt, mode);
+            });
+        });
+        document.querySelectorAll('#download-menu [data-dl-export]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const exportKind = btn.dataset.dlExport, format = btn.dataset.dlFormat || 'md';
+                closeDownloadMenu();
+                runDownloadMenuItem(exportKind, format);
+            });
+        });
+        $('btn-open-export').addEventListener('click', openExportModal);
+        wireLibraryEvents();
+        $('btn-close-export').addEventListener('click', closeExportModal);
+        $('export-modal').addEventListener('click', (e) => { if (e.target === $('export-modal')) closeExportModal(); });
+
+        $('btn-close-raw').addEventListener('click', () => { $('raw-modal').hidden = true; });
+        $('raw-modal').addEventListener('click', (e) => { if (e.target === $('raw-modal')) $('raw-modal').hidden = true; });
+        $('lightbox').addEventListener('click', (e) => {
+            if (e.target === $('lightbox') || (e.target.classList && e.target.classList.contains('lightbox-stage'))) closeLightbox();
+        });
+        if ($('lightbox-close')) $('lightbox-close').addEventListener('click', () => closeLightbox());
+
+        if ($('name-confirm-ok')) $('name-confirm-ok').addEventListener('click', confirmNameFromDialog);
+        if ($('name-confirm-cancel')) $('name-confirm-cancel').addEventListener('click', () => settleNameConfirm(null));
+        if ($('name-confirm-modal')) $('name-confirm-modal').addEventListener('click', (e) => {
+            if (e.target === $('name-confirm-modal')) settleNameConfirm(null);
+        });
+        if ($('name-confirm-input')) $('name-confirm-input').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); confirmNameFromDialog(); }
+        });
+        if ($('export-source-details')) $('export-source-details').addEventListener('toggle', () => renderExportPreview());
+        if ($('artifact-naming-rule')) $('artifact-naming-rule').addEventListener('change', (e) => {
+            state.settings.artifactNamingRule = e.target.value || 'original';
+            persistSettings();
+            renderReadingPane();
+        });
+        if ($('opt-confirm-download-name')) $('opt-confirm-download-name').addEventListener('change', (e) => {
+            state.settings.confirmDownloadName = e.target.checked;
+            persistSettings();
+            syncExportSettingsControls();
+        });
+
+        $('md-preset-group').addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-md-preset]');
+            if (btn) applyMarkdownPreset(btn.dataset.mdPreset, true);
+        });
+
+        // Export settings controls
+        document.querySelectorAll('input[name="opt-commentary"]').forEach((r) => {
+            r.addEventListener('change', () => {
+                if (!r.checked) return;
+                state.settings.commentaryMode = r.value;
+                persistSettings();
+                renderLeftList({ keepListScroll: true });
+                renderReadingPane();
+                renderExportPreview();
+            });
+        });
+        document.querySelectorAll('input[name="opt-citation"]').forEach((r) => {
+            r.addEventListener('change', () => {
+                if (!r.checked) return;
+                state.settings.citationMode = r.value;
+                persistSettings();
+                renderLeftList({ keepListScroll: true });
+                renderReadingPane();
+                renderExportPreview();
+            });
+        });
+        document.querySelectorAll('input[name="opt-dil"]').forEach((r) => {
+            r.addEventListener('change', () => {
+                if (!r.checked) return;
+                state.settings.dilPriority = r.value;
+                persistSettings();
+                renderLeftList({ keepListScroll: true });
+                renderReadingPane();
+                renderExportPreview();
+            });
+        });
+        const toggleMap = [
+            ['opt-include-thinking', 'includeThinking'],
+            ['opt-include-tools', 'includeTools'],
+            ['opt-include-text-attachments', 'includeTextAttachments'],
+            ['opt-include-artifact', 'includeArtifactContent']
+        ];
+        for (const [id, key] of toggleMap) {
+            $(id).addEventListener('change', (e) => {
+                state.settings[key] = e.target.checked;
+                persistSettings();
+                syncMdPresetButtons();
+                renderExportPreview();
+            });
+        }
+
+        $('btn-select-all-visible').addEventListener('click', () => {
+            const conv = currentConv();
+            if (!conv) return;
+            for (const n of getFilteredLeftItems(conv).filtered) setNodeChecked(conv, n, true);
+            renderLeftList({ keepListScroll: true });
+            renderReadingPane();
+            renderExportPreview();
+        });
+        $('btn-select-none-visible').addEventListener('click', () => {
+            const conv = currentConv();
+            if (!conv) return;
+            for (const n of getFilteredLeftItems(conv).filtered) setNodeChecked(conv, n, false);
+            renderLeftList({ keepListScroll: true });
+            renderReadingPane();
+            renderExportPreview();
+        });
+        $('btn-reset-overrides').addEventListener('click', () => {
+            const conv = currentConv();
+            if (!conv) return;
+            getConvUi(conv).manualOverrides = seedManualOverrides(conv, {});
+            renderLeftList({ keepListScroll: true });
+            renderReadingPane();
+            renderExportPreview();
+        });
+
+        $('msg-search').addEventListener('input', (e) => {
+            state.searchQuery = e.target.value || '';
+            renderLeftList({ keepListScroll: true });
+        });
+
+        $('btn-jump-first').addEventListener('click', () => {
+            const conv = currentConv();
+            if (!conv) return;
+            const { filtered } = getFilteredLeftItems(conv);
+            if (filtered.length) selectNode(filtered[0].id);
+        });
+        $('btn-jump-last').addEventListener('click', () => {
+            const conv = currentConv();
+            if (!conv) return;
+            const { filtered } = getFilteredLeftItems(conv);
+            if (filtered.length) selectNode(filtered[filtered.length - 1].id);
+        });
+
+        $('branch-scope-toggle').addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-scope]');
+            if (!btn) return;
+            const conv = currentConv();
+            if (!conv) return;
+            getConvUi(conv).scope = btn.dataset.scope === 'all' ? 'all' : 'current';
+            renderLeftHeader(conv);
+            renderLeftList({ keepListScroll: true });
+            updateCheckedSummary();
+            renderExportPreview();
+        });
+
+        $('density-toggle').addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-density]');
+            if (!btn) return;
+            state.density = btn.dataset.density === 'comfortable' ? 'comfortable' : 'compact';
+            lsSet(LS_KEYS.density, state.density);
+            renderLeftHeader(currentConv());
+            renderLeftList({ keepListScroll: true });
+        });
+
+        $('mark-filter-toggle').addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-mark-filter]');
+            if (!btn) return;
+            const conv = currentConv();
+            if (!conv) return;
+            const val = btn.dataset.markFilter;
+            getConvUi(conv).markFilter = ['all', 'starred', 'completed', 'undeleted'].includes(val) ? val : 'all';
+            renderLeftHeader(conv);
+            renderLeftList({ keepListScroll: true });
+        });
+
+        $('btn-toggle-info').addEventListener('click', (e) => { e.stopPropagation(); applyInfoCollapsed(!state.infoCollapsed, true); });
+
+        document.querySelectorAll('[data-conv-mark]').forEach((btn) => {
+            btn.title = `${btn.dataset.convMark === 'starred' ? '会话星标' : btn.dataset.convMark === 'completed' ? '会话完成标记' : '会话删除标记'} · 标记整篇会话（用于总库筛选）`;
+            btn.addEventListener('click', (e) => { e.stopPropagation(); toggleConversationMark(currentConv(), btn.dataset.convMark); });
+        });
+
+        $('view-mode-toggle').addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-view-mode]');
+            if (!btn) return;
+            switchViewMode(btn.dataset.viewMode === 'stream' ? 'stream' : 'detail');
+        });
+
+        $('btn-reading-width').addEventListener('click', () => {
+            state.readingFullWidth = !state.readingFullWidth;
+            applyReadingWidth(true);
+        });
+
+        // Reading width symmetric handles (delegated because detail/stream containers re-render)
+        const readingPaneEl = $('reading-pane');
+        readingPaneEl.addEventListener('pointerdown', (e) => {
+            const handle = e.target.closest('.reading-width-handle');
+            if (!handle || e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const container = handle.parentElement;
+            const startX = e.clientX;
+            const side = handle.dataset.handleSide;
+            const startWidth = (container && container.getBoundingClientRect().width) || state.readingWidth;
+            if (state.readingFullWidth) {
+                state.readingWidth = Math.max(MIN_READING_WIDTH, Math.min(getMaxReadingWidth(), Math.round(startWidth)));
+                state.readingFullWidth = false;
+            }
+            handle.classList.add('dragging');
+            if (document.body) document.body.style.userSelect = 'none';
+            try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+
+            const onMove = (ev) => {
+                state.readingWidth = computeSymmetricReadingWidth(side, startWidth, ev.clientX - startX, getMaxReadingWidth());
+                applyReadingWidth(false);
+            };
+            const onUp = () => {
+                handle.classList.remove('dragging');
+                if (document.body) document.body.style.userSelect = '';
+                window.removeEventListener('pointermove', onMove, true);
+                window.removeEventListener('pointerup', onUp, true);
+                applyReadingWidth(true);
+            };
+            window.addEventListener('pointermove', onMove, true);
+            window.addEventListener('pointerup', onUp, true);
+        });
+        readingPaneEl.addEventListener('dblclick', (e) => {
+            const handle = e.target.closest('.reading-width-handle');
+            if (!handle) return;
+            e.preventDefault();
+            e.stopPropagation();
+            state.readingWidth = DEFAULT_READING_WIDTH;
+            state.readingFullWidth = false;
+            applyReadingWidth(true);
+        });
+
+        const titleInput = $('conv-title-input');
+        const titleText = $('conv-title-text');
+        const startTitleEdit = () => {
+            const conv = currentConv();
+            if (!conv || state.titleEditing) return;
+            state.titleEditing = true;
+            titleInput.value = conv.title || '';
+            titleText.hidden = true;
+            titleInput.hidden = false;
+            try { titleInput.focus(); titleInput.select(); } catch (_) {}
+        };
+        const finishTitleEdit = (commit) => {
+            if (!state.titleEditing) return;
+            state.titleEditing = false;
+            const conv = currentConv();
+            const next = titleInput.value.trim();
+            if (conv && commit && next) conv.title = next;
+            titleInput.hidden = true;
+            titleText.hidden = false;
+            if (conv) {
+                renderLeftHeader(conv);
+                if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
+            } else titleText.textContent = next || titleText.textContent;
+        };
+        $('btn-rename-title').addEventListener('click', (e) => { e.stopPropagation(); startTitleEdit(); });
+        titleText.addEventListener('dblclick', (e) => { e.preventDefault(); e.stopPropagation(); startTitleEdit(); });
+        titleInput.addEventListener('click', (e) => e.stopPropagation());
+        titleInput.addEventListener('input', (e) => {
+            const conv = currentConv();
+            if (!conv) return;
+            if (e.target.value.trim()) {
+                conv.title = e.target.value.trim();
+                titleText.textContent = conv.title;
+                renderConvSelectorOptions();
+            }
+        });
+        titleInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finishTitleEdit(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finishTitleEdit(false); }
+        });
+        titleInput.addEventListener('change', () => finishTitleEdit(true));
+        titleInput.addEventListener('blur', () => finishTitleEdit(true));
+        const titleRow = document.querySelector('#info-card .info-title-row');
+        if (titleRow) {
+            titleRow.title = '点击收起 / 展开信息卡';
+            titleRow.addEventListener('click', (e) => {
+                if (e.target.closest('input, button')) return;
+                applyInfoCollapsed(!state.infoCollapsed, true);
+            });
+        }
+
+        // Column width drag
+        const resizer = $('col-resizer');
+        resizer.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            const startX = e.clientX;
+            const startW = $('left-col').getBoundingClientRect().width || state.leftWidth;
+            resizer.classList.add('dragging');
+            try { resizer.setPointerCapture(e.pointerId); } catch (_) {}
+            const onMove = (ev) => applyLeftWidth(startW + (ev.clientX - startX));
+            const onUp = (ev) => {
+                resizer.classList.remove('dragging');
+                try { resizer.releasePointerCapture(ev.pointerId); } catch (_) {}
+                window.removeEventListener('pointermove', onMove, true);
+                window.removeEventListener('pointerup', onUp, true);
+                lsSet(LS_KEYS.leftWidth, String(state.leftWidth));
+            };
+            window.addEventListener('pointermove', onMove, true);
+            window.addEventListener('pointerup', onUp, true);
+        });
+
+        // Keyboard navigation & mark shortcuts
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                if ($('name-confirm-modal') && !$('name-confirm-modal').hidden) { settleNameConfirm(null); return; }
+                if ($('copy-md-menu') && !$('copy-md-menu').hidden) { closeCopyMarkMenu(); return; }
+                if ($('download-menu') && !$('download-menu').hidden) { closeDownloadMenu(); return; }
+                if (!$('lightbox').hidden) { closeLightbox(); return; }
+                if (!$('raw-modal').hidden) { $('raw-modal').hidden = true; return; }
+                if (!$('export-modal').hidden) { closeExportModal(); return; }
+            }
+            const isArrow = e.key === 'ArrowUp' || e.key === 'ArrowDown';
+            const isMarkKey = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && ['s', 'c', 'd'].includes(String(e.key).toLowerCase());
+            if (!isArrow && !isMarkKey) return;
+            const target = e.target;
+            if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+            if (!$('export-modal').hidden || !$('raw-modal').hidden || !$('lightbox').hidden || !$('drop-overlay').hidden || ($('name-confirm-modal') && !$('name-confirm-modal').hidden)) return;
+            const conv = currentConv();
+            if (!conv) return;
+
+            if (isMarkKey) {
+                if (!state.selectedNodeId || !conv.nodesById.has(state.selectedNodeId)) return;
+                const map = { s: 'starred', c: 'completed', d: 'deleted' };
+                e.preventDefault();
+                toggleMessageMark(conv, state.selectedNodeId, map[String(e.key).toLowerCase()]);
+                return;
+            }
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+            e.preventDefault();
+            const { filtered } = getFilteredLeftItems(conv);
+            if (!filtered.length) return;
+            let idx = filtered.findIndex((n) => n.id === state.selectedNodeId);
+            if (idx < 0) idx = 0;
+            else idx = Math.min(filtered.length - 1, Math.max(0, idx + (e.key === 'ArrowDown' ? 1 : -1)));
+            selectNode(filtered[idx].id);
+        });
+
+        // Drag & drop files
+        let dragDepth = 0;
+        window.addEventListener('dragenter', (e) => {
+            if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+            e.preventDefault();
+            dragDepth++;
+            $('drop-overlay').hidden = false;
+        });
+        window.addEventListener('dragover', (e) => { if (e.dataTransfer) e.preventDefault(); });
+        window.addEventListener('dragleave', (e) => {
+            e.preventDefault();
+            dragDepth = Math.max(0, dragDepth - 1);
+            if (!dragDepth) $('drop-overlay').hidden = true;
+        });
+        window.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dragDepth = 0;
+            $('drop-overlay').hidden = true;
+            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+        });
+
+        // postMessage handshake & userscript push
+        window.addEventListener('message', (event) => {
+            const msg = event.data;
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'LOOMINARY_HANDSHAKE') {
+                if (event.origin) state.openerOrigin = event.origin;
+                if (event.source && typeof event.source.postMessage === 'function' && event.origin) {
+                    event.source.postMessage({ type: 'LOOMINARY_READY', nonce: msg.nonce }, event.origin);
+                }
+            } else if (msg.type === 'LOOMINARY_LOAD_DATA') {
+                const payload = msg.data || {};
+                if (event.origin) state.openerOrigin = event.origin;
+                if (payload.theme) { themeAutoFollowSystem = false; applyTheme(payload.theme, true); }
+                const content = payload.content !== undefined ? payload.content : msg.content;
+                const sessionId = msg.sessionId || payload.sessionId || null;
+                if (content !== undefined && content !== null) {
+                    const ok = loadArchiveData(content, payload.filename || '', sessionId);
+                    if (ok) upsertConversationsBackground(currentConv() ? [currentConv()] : []);
+                    if (ok && sessionId && event.source && typeof event.source.postMessage === 'function' && event.origin) {
+                        try { event.source.postMessage({ type: 'LOOMINARY_DATA_APPLIED', sessionId }, event.origin); } catch (_) {}
+                    }
+                }
+            } else if (msg.type === 'LOOMINARY_ASSET_UPDATE') {
+                applyAssetUpdates(msg);
+            } else if (msg.type === 'LOOMINARY_ASSETS_DONE') {
+                if (state.activeSessionId && msg.sessionId === state.activeSessionId) {
+                    lastAssetProgress = null;
+                    updateAssetSyncStatus(msg);
+                    refreshOpenExportPreview();
+                    if (currentConv()) scheduleLibrarySync(currentConv(), 300);
+                }
+            }
+        });
+    }
+
+    const App = {
+        init() {
+            if (state.inited) return App;
+            state.inited = true;
+            wireEvents();
+            renderAll();
+            showWorkbenchView();
+            if ($('library-view') && !state.conversations.length) {
+                $('library-view').hidden = false;
+                $('workbench-shell').hidden = true;
+            }
+            initLibraryStore();
+            return App;
+        },
+        loadArchiveData,
+        switchBranch,
+        jumpToNode,
+        copyMarkdown,
+        copyNodeText,
+        downloadMarkdown,
+        downloadCurrentJson,
+        downloadExportZip,
+        applyMarkdownPreset,
+        buildSaveArchiveJson,
+        toggleMessageMark(typeOrNodeId, typeOrMaybeType, forceValue) {
+            const conv = currentConv();
+            if (!conv) return;
+            if (MARK_TYPES.includes(typeOrNodeId)) toggleMessageMark(conv, state.selectedNodeId, typeOrNodeId, typeOrMaybeType);
+            else toggleMessageMark(conv, typeOrNodeId, typeOrMaybeType, forceValue);
+        },
+        toggleConversationMark(type, forceValue) { toggleConversationMark(currentConv(), type, forceValue); },
+        computeSymmetricReadingWidth,
+        applyReadingWidth,
+        openExportModal,
+        closeExportModal,
+        switchViewMode,
+        runMarkExport,
+        runDownloadMenuItem,
+        openLightbox,
+        closeLightbox,
+        retryAssetInBackground,
+        openLibraryView: showLibraryView,
+        showWorkbenchView,
+        showLibraryView,
+        importLibraryJsonData,
+        importLibraryFiles,
+        openConversationFromLibrary,
+        refreshLibrary: async () => { await loadLibraryMetas(); renderLibraryView(); },
+        flushLibrarySync,
+        renderLibraryView,
+        getLibraryMetas() { return libMetasCache.slice(); },
+        toggleLibraryCardMark,
+        setExportOptions(partial) {
+            if (!partial || typeof partial !== 'object') return;
+            for (const k of Object.keys(state.settings)) {
+                if (partial[k] !== undefined) state.settings[k] = partial[k];
+            }
+            persistSettings();
+            renderAll({ keepListScroll: true });
+        },
+        _getState() {
+            return {
+                state,
+                currentConv,
+                getConvUi,
+                getFilteredLeftItems
+            };
+        }
+    };
+
+    root.ChatArchive.App = App;
+
+    if (typeof document !== 'undefined') {
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => App.init(), { once: true });
+        else App.init();
+    }
+})();

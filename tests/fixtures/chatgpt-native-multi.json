@@ -1,0 +1,167 @@
+[
+  {
+    "conversation_id": "native_1",
+    "title": "官方导出会话 1（含 loominary_images）",
+    "current_node": "a1",
+    "mapping": {
+      "root": {
+        "id": "root",
+        "message": null,
+        "parent": null,
+        "children": [
+          "u1"
+        ]
+      },
+      "u1": {
+        "id": "u1",
+        "parent": "root",
+        "children": [
+          "a1"
+        ],
+        "message": {
+          "id": "msg_u1",
+          "author": {
+            "role": "user",
+            "name": null
+          },
+          "create_time": 1735001000,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "第一轮提问"
+            ]
+          }
+        },
+        "loominary_images": {
+          "user": [
+            {
+              "type": "image",
+              "format": "image/png",
+              "size": 68,
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            }
+          ],
+          "assistant_generated": [
+            {
+              "type": "image",
+              "format": "image/png",
+              "size": 68,
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            }
+          ]
+        }
+      },
+      "a1": {
+        "id": "a1",
+        "parent": "u1",
+        "children": [],
+        "message": {
+          "id": "msg_a1",
+          "author": {
+            "role": "assistant",
+            "name": null
+          },
+          "create_time": 1735001010,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "第一轮回复（应承接挂在前序 user 节点上的生成图）"
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "conversation_id": "native_2",
+    "title": "官方导出会话 2",
+    "current_node": "a1",
+    "mapping": {
+      "root": {
+        "id": "root",
+        "message": null,
+        "parent": null,
+        "children": [
+          "u1"
+        ]
+      },
+      "u1": {
+        "id": "u1",
+        "parent": "root",
+        "children": [
+          "a1"
+        ],
+        "message": {
+          "id": "msg_u1",
+          "author": {
+            "role": "user",
+            "name": null
+          },
+          "create_time": 1735001000,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "第一轮提问"
+            ]
+          }
+        },
+        "loominary_images": {
+          "user": [
+            {
+              "type": "image",
+              "format": "image/png",
+              "size": 68,
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            }
+          ],
+          "assistant_generated": [
+            {
+              "type": "image",
+              "format": "image/png",
+              "size": 68,
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            }
+          ]
+        }
+      },
+      "a1": {
+        "id": "a1",
+        "parent": "u1",
+        "children": [],
+        "message": {
+          "id": "msg_a1",
+          "author": {
+            "role": "assistant",
+            "name": null
+          },
+          "create_time": 1735001010,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "第一轮回复（应承接挂在前序 user 节点上的生成图）"
+            ]
+          }
+        }
+      },
+      "u2_extra": {
+        "id": "u2_extra",
+        "parent": "a1",
+        "children": [],
+        "message": {
+          "id": "msg_u2x",
+          "author": {
+            "role": "user",
+            "name": null
+          },
+          "create_time": 1735001020,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "第二轮"
+            ]
+          }
+        }
+      }
+    }
+  }
+]

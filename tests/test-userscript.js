@@ -1,0 +1,395 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const us = require('../userscript/chat-archive.user.js');
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+async function test(name, fn) {
+    try {
+        await fn();
+        passed++;
+        console.log(`  ✓ ${name}`);
+    } catch (err) {
+        failed++;
+        failures.push({ name, err });
+        console.error(`  ✗ ${name}\n    ${err.stack || err}`);
+    }
+}
+
+async function run() {
+    console.log('\n[Userscript pure-function tests]');
+
+    await test('parseGeminiLocation 支持 /app、/u/{n}、/gem 路由与非会话拒绝', () => {
+        assert.deepStrictEqual(us.parseGeminiLocation('/app/0123456789abcdef'), {
+            accountPrefix: '', conversationId: 'c_0123456789abcdef', rawId: '0123456789abcdef'
+        });
+        assert.deepStrictEqual(us.parseGeminiLocation('/u/1/app/0123456789abcdef/'), {
+            accountPrefix: '/u/1', conversationId: 'c_0123456789abcdef', rawId: '0123456789abcdef'
+        });
+        const gem = us.parseGeminiLocation('/u/2/gem/my-gem-slug/abcdef0123456789');
+        assert.strictEqual(gem.accountPrefix, '/u/2');
+        assert.strictEqual(gem.conversationId, 'c_abcdef0123456789');
+        assert.strictEqual(us.parseGeminiLocation('/app'), null);
+        assert.strictEqual(us.parseGeminiLocation('/'), null);
+    });
+
+    await test('buildHnvqhbBody 构造正确 f.req 与 at 且支持 flagVariant 0/1', () => {
+        const body = us.buildHnvqhbBody('c_0123456789abcdef', null, 'AT_TOKEN', 1);
+        const params = new URLSearchParams(body);
+        assert.strictEqual(params.get('at'), 'AT_TOKEN');
+        const fReq = JSON.parse(params.get('f.req'));
+        assert.strictEqual(fReq[0][0][0], 'hNvQHb');
+        const args = JSON.parse(fReq[0][0][1]);
+        assert.deepStrictEqual(args, ['c_0123456789abcdef', 100, null, 1, [1], [4], null, 1]);
+        const args0 = JSON.parse(JSON.parse(new URLSearchParams(us.buildHnvqhbBody('c_x', 'CUR', 'AT', 0)).get('f.req'))[0][0][1]);
+        assert.strictEqual(args0[2], 'CUR');
+        assert.deepStrictEqual(args0[4], [0]);
+    });
+
+    await test('parseBatchexecuteEnvelope 多行中文括号平衡解包与 wrb.fr 定位', () => {
+        const txt = fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-batchexecute-sample.txt'), 'utf8');
+        const inner = us.parseBatchexecuteEnvelope(txt, 'hNvQHb');
+        assert.ok(Array.isArray(inner), 'should return inner payload array');
+        assert.strictEqual(inner[0].length, 3);
+        assert.strictEqual(inner[1], 'CURSOR_PAGE_2_TOKEN');
+        // Single-line normal envelope also works
+        const simpleLine = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', '[["turn"]]', null, 'generic']])}\n`;
+        assert.deepStrictEqual(us.parseBatchexecuteEnvelope(simpleLine), [['turn']]);
+        assert.strictEqual(us.parseBatchexecuteEnvelope('garbage text [ unclosed {', 'hNvQHb'), null);
+    });
+
+    await test('多页 Gemini 轮次跨页去重并按时间正序反转（P[0] 平铺优先 + 嵌套 DFS 兜底）', () => {
+        const archive = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const turns = us.collectGeminiTurnsFromPages(archive.raw_snapshot.payload);
+        const ids = turns.map((t) => t[0][1]);
+        assert.deepStrictEqual(ids, ['r_old1', 'r_mid2', 'r_new3']);
+
+        // Nested wrapper fallback: P[0] contains wrapper around turn rather than flat turn list
+        const nestedP = [[[turns[2]]], null];
+        const nestedTurns = us.collectGeminiTurnsFromPages([nestedP]);
+        assert.strictEqual(nestedTurns.length, 1);
+        assert.strictEqual(nestedTurns[0][0][1], 'r_new3');
+    });
+
+    await test('Thinking 多段提取去重、跳过 cand[1] 与 cand[30]、>=30 门槛', () => {
+        const longBody = '**正文粗体一** xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx **正文粗体二**';
+        const cand = [
+            'rc_think_test',
+            [longBody],
+            [['**短**\n\n**第二段**\n\n长度不足不算']],
+            [['**思考段一**\n\n这是足够长的思考正文内容，超过三十个字符长度。\n\n**子步骤**\n\n继续推演细节。'],
+             ['**思考段一**\n\n这是足够长的思考正文内容，超过三十个字符长度。\n\n**子步骤**\n\n继续推演细节。']]
+        ];
+        cand[30] = [[['**文档假思考**\n\n这是 cand[30] 里的文档说明文字，长度也超过三十字符，不能被当思考。\n\n**文档**\n\n尾段']]];
+        const segs = us.extractGeminiThinking(cand);
+        assert.strictEqual(segs.length, 1);
+        assert.ok(segs[0].startsWith('**思考段一**'));
+    });
+
+    await test('AI 生成图 leaf 判定与并列变体优先 PNG、=s0 原图 URL 规范化', () => {
+        const jpgLeaf = [null, 1, 'pic_jpg.jpg', 'https://lh3.googleusercontent.com/x/pic1=w400-h400', 0,0,0,0,0,0,0, 'image/jpeg'];
+        const pngLeaf = [null, 1, 'pic_png.png', 'https://lh3.googleusercontent.com/x/pic2=w800-h600', 0,0,0,0,0,0,0, 'image/png'];
+        const cand = ['rc_img', ['正文'], [pngLeaf, jpgLeaf]];
+        const imgs = us.extractGeminiGeneratedImages(cand);
+        assert.strictEqual(imgs.length, 1);
+        assert.strictEqual(imgs[0].mime, 'image/png');
+        assert.ok(imgs[0].url.endsWith('=s0'));
+        assert.strictEqual(us.normalizeLh3OriginalUrl('https://lh3.googleusercontent.com/a/b=s256'), 'https://lh3.googleusercontent.com/a/b=s0');
+    });
+
+    await test('用户附件解析：图片取 A[3]，文件取 A[7][1] 下载链接而非缩略图 A[7][0]', () => {
+        const T = [ ['c_x', 'r_x'], [null, null], [
+            ['用户文本'], null, null, null, null
+        ], [['rc_1', ['回复']]], [1735000000, 0]];
+        T[2][0][4] = [[null, null, null, [
+            [0, 1, 'u.png', 'https://lh3.googleusercontent.com/img/123=w300', 0,0,0,0,0,0,0, 'image/png'],
+            [0, 3, 'report.pdf', 0,0,0,0, ['https://example.com/thumb.jpg', 'https://gemini.google.com/dl/report.pdf'], 0,0,0, 'application/pdf']
+        ]]];
+        T[2][4] = 'opaque_1';
+        const refs = us.getGeminiUserAttachmentRefs(T, 'https://gemini.google.com', []);
+        assert.strictEqual(refs.length, 2);
+        assert.strictEqual(refs[0].url, 'https://lh3.googleusercontent.com/img/123=s0');
+        assert.strictEqual(refs[1].url, 'https://gemini.google.com/dl/report.pdf');
+        assert.strictEqual(refs[1].mime, 'application/pdf');
+    });
+
+    await test('AssetStore 文本/二进制分流、MIME 魔数修正、指纹去重与完整比对防碰撞', () => {
+        const warnings = [];
+        const store = new us.AssetStore({ warnings });
+        const pngBytes = us.base64ToBytes('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+        const id1 = store.addFromBytes(pngBytes, { filename: 'a.png', mimeType: 'application/octet-stream', messageRef: 'm1' });
+        const id2 = store.addFromBytes(pngBytes, { filename: 'a_copy.png', mimeType: '', messageRef: ['m2', 'm1'] });
+        assert.strictEqual(id1, id2, 'identical binary should dedupe to same asset_id');
+        assert.deepStrictEqual(store.assets[id1].message_refs, ['m1', 'm2']);
+        assert.strictEqual(store.assets[id1].mime_type, 'image/png');
+        assert.strictEqual(store.assets[id1].encoding, 'base64');
+        assert.ok(!store.assets[id1].data.startsWith('data:'));
+
+        const mdText = '# 标题\n中文正文';
+        const id3 = store.addFromBytes(new TextEncoder().encode(mdText), { filename: 'note.md', mimeType: '', messageRef: 'm3' });
+        assert.strictEqual(store.assets[id3].encoding, 'utf8');
+        assert.strictEqual(store.assets[id3].data, mdText);
+        assert.strictEqual(store.assets[id3].size, new TextEncoder().encode(mdText).byteLength);
+
+        // Craft two payloads with identical fingerprint (same size, first 64 & last 64 chars of base64 identical) but different middle
+        const arrA = new Uint8Array(200).fill(1);
+        const arrB = new Uint8Array(200).fill(1);
+        arrA[100] = 10; arrB[100] = 20; // base64 first 48 bytes (64 chars) & last bytes untouched; choose index 100 affects base64 chars ~132..136 -> inside middle? Let's use index 80 (b64 char ~106)
+        arrA[100] = 10; arrB[100] = 20;
+        // Compute actual collision zone: modify byte at index 120 -> base64 char 160 (outside first 64 and last 64 of len 268)
+        arrA[100] = 1; arrB[100] = 1; arrA[120] = 10; arrB[120] = 20;
+        const b64A = us.bytesToBase64(arrA);
+        const b64B = us.bytesToBase64(arrB);
+        assert.strictEqual(us.getAssetFingerprint('application/octet-stream', 200, b64A), us.getAssetFingerprint('application/octet-stream', 200, b64B));
+        const idA = store.addFromBytes(arrA, { filename: 'a.bin', mimeType: 'application/octet-stream' });
+        const idB = store.addFromBytes(arrB, { filename: 'a.bin', mimeType: 'application/octet-stream' });
+        assert.notStrictEqual(idA, idB, 'different full data must not be deduped even when fingerprint matches');
+    });
+
+    await test('失败附件降级为 status:failed 记录并追加 warning', () => {
+        const warnings = [];
+        const store = new us.AssetStore({ warnings });
+        const id = store.addFailed({ filename: 'expired.pdf', mimeType: 'application/pdf', messageRef: 'm9', error: 'HTTP 403' });
+        assert.strictEqual(store.assets[id].status, 'failed');
+        assert.strictEqual(store.assets[id].data, '');
+        assert.strictEqual(store.assets[id].size, 0);
+        assert.deepStrictEqual(store.assets[id].message_refs, ['m9']);
+        assert.strictEqual(warnings.length, 1);
+        assert.ok(warnings[0].includes('HTTP 403'));
+    });
+
+    await test('mapWithConcurrency 默认并发<=3、顺序保持且单任务异常不中断整体', async () => {
+        let active = 0, maxActive = 0;
+        const items = Array.from({ length: 12 }, (_, i) => i);
+        const res = await us.mapWithConcurrency(items, 3, async (n) => {
+            active++;
+            maxActive = Math.max(maxActive, active);
+            await new Promise((r) => setTimeout(r, 10 + (12 - n) * 2));
+            active--;
+            if (n === 5) throw new Error('boom');
+            return n * 2;
+        });
+        assert.ok(maxActive <= 3, `maxActive=${maxActive}`);
+        assert.strictEqual(res.length, 12);
+        assert.strictEqual(res[5], undefined);
+        assert.strictEqual(res[11], 22);
+    });
+
+    await test('computeGeminiTitle：排除通用 Gemini 标题、URL rawId 链接优先、30 字首问兜底', () => {
+        const longPrompt = '今天我们来讨论一下传统民歌台语歌词里面的历史隐喻与翻译技巧问题，后面还有很长内容';
+        assert.strictEqual(
+            us.computeGeminiTitle({ linkTitles: ['Gemini'], nonNavTitles: ['Google Gemini'], docTitle: 'Google Gemini', firstUserText: longPrompt }),
+            Array.from(longPrompt).slice(0, 30).join('')
+        );
+        assert.strictEqual(us.computeGeminiTitle({ linkTitles: ['真实会话链接标题'], docTitle: '01 错误置顶标题' }), '真实会话链接标题');
+        assert.strictEqual(us.computeGeminiTitle({ nonNavTitles: ['非侧边栏会话标题'] }), '非侧边栏会话标题');
+        assert.strictEqual(us.computeGeminiTitle({ docTitle: '文档里的标题 - Google Gemini' }), '文档里的标题');
+        assert.strictEqual(us.computeGeminiTitle({}), 'Gemini Chat');
+    });
+
+    await test('clampBallPosition：自由 X/Y 坐标视口夹取，无左右贴边锁定', () => {
+        assert.deepStrictEqual(us.clampBallPosition(600, 300, 1280, 800), { x: 600, y: 300 });
+        const nearRight = us.clampBallPosition(9999, 250, 1280, 800);
+        assert.strictEqual(nearRight.y, 250, 'Y preserved independently of X');
+        assert.strictEqual(nearRight.x, 1280 - 34 - 8);
+        assert.deepStrictEqual(us.clampBallPosition(-50, -20, 1280, 800), { x: 8, y: 8 });
+    });
+
+    await test('分页超时与重试：单次超时可重试成功，重试仍败可捕获走降级，用户取消绝不重试', async () => {
+        assert.strictEqual(us.ASSET_TIMEOUT_MS, 25000, 'asset timeout relaxed to 25s for GM download');
+        assert.strictEqual(us.GEMINI_PAGE_TIMEOUT_MS, 20000, 'Gemini page timeout 20s');
+
+        // 1) First attempt hangs forever (must be cut by timeout race), second succeeds
+        let attempts = 0;
+        let firstAttemptAborted = false;
+        const okResult = await us.runWithTimeoutRetry((attemptSignal) => {
+            attempts++;
+            if (attempts === 1) {
+                return new Promise((_, reject) => {
+                    attemptSignal.addEventListener('abort', () => { firstAttemptAborted = true; reject(us.makeAbortError()); });
+                });
+            }
+            return Promise.resolve('page-data');
+        }, { timeoutMs: 30, retryDelayMs: 10, maxRetries: 1 });
+        assert.strictEqual(okResult, 'page-data');
+        assert.strictEqual(attempts, 2);
+        assert.strictEqual(firstAttemptAborted, true, 'timed-out attempt signal aborted');
+
+        // 2) Both attempts fail -> caller catch can degrade to previous pages with warnings
+        let failAttempts = 0;
+        let degradedPages = ['page1'];
+        const warnings = [];
+        try {
+            await us.runWithTimeoutRetry(async () => {
+                failAttempts++;
+                throw new Error('HTTP 503');
+            }, { timeoutMs: 100, retryDelayMs: 5, maxRetries: 1 });
+        } catch (err) {
+            warnings.push(`第 2 页失败，保留前 ${degradedPages.length} 页: ${err.message}`);
+            degradedPages.push('fallback-kept-marker-not-page2');
+            degradedPages.pop();
+        }
+        assert.strictEqual(failAttempts, 2, '1 retry attempted');
+        assert.strictEqual(degradedPages.length, 1);
+        assert.strictEqual(warnings.length, 1);
+
+        // 3) User cancellation aborts immediately without retrying
+        const outer = new AbortController();
+        let cancelAttempts = 0;
+        const p = us.runWithTimeoutRetry((attemptSignal) => {
+            cancelAttempts++;
+            return new Promise((_, reject) => {
+                attemptSignal.addEventListener('abort', () => reject(us.makeAbortError()));
+                setTimeout(() => outer.abort(), 15);
+            });
+        }, { signal: outer.signal, timeoutMs: 5000, retryDelayMs: 1000, maxRetries: 1 });
+        await assert.rejects(p, (err) => us.isAbortError(err) === true);
+        assert.strictEqual(cancelAttempts, 1, 'cancelled run must not retry');
+
+        // 4) Pre-aborted signal rejects immediately
+        const pre = new AbortController();
+        pre.abort();
+        await assert.rejects(us.runWithTimeoutRetry(() => Promise.resolve(1), { signal: pre.signal, timeoutMs: 50 }), (err) => us.isAbortError(err));
+        await assert.rejects(us.sleepAbortable(2000, pre.signal), (err) => us.isAbortError(err));
+    });
+
+    await test('resolveHostTheme：color-scheme 优先、暗色类名次之、背景亮度兜底并跳过透明背景', () => {
+        assert.strictEqual(us.resolveHostTheme({ colorSchemes: ['normal', 'dark'] }), 'dark');
+        assert.strictEqual(us.resolveHostTheme({ colorSchemes: ['dark light'], classNames: '' }), 'dark');
+        assert.strictEqual(us.resolveHostTheme({ colorSchemes: ['normal', 'normal'], classNames: 'app dark-theme' }), 'dark');
+        assert.strictEqual(us.resolveHostTheme({ colorSchemes: ['light'], classNames: 'dark' }), 'light');
+        assert.strictEqual(us.resolveHostTheme({ colorSchemes: ['normal'], bgColors: ['rgba(0, 0, 0, 0)', 'rgb(34, 35, 39)'] }), 'dark');
+        assert.strictEqual(us.resolveHostTheme({ colorSchemes: ['normal'], bgColors: ['#222327'] }), 'dark');
+        assert.strictEqual(us.resolveHostTheme({ colorSchemes: ['normal'], bgColors: ['#faf9f7'] }), 'light');
+        assert.strictEqual(us.resolveHostTheme({}), 'light');
+    });
+
+    await test('getGeminiCodeGeneratedFileRefs：穿透 cand[12]["59"] 对象键提取真实样本 3 个文件（含 typeCode=5 JSON）', () => {
+        const samplePath = path.resolve(__dirname, '..', '..', 'gemini_Canvas 格式测试_2026-12-28.json');
+        const raw = JSON.parse(fs.readFileSync(samplePath, 'utf8'));
+        let cand = null;
+        (function walk(n) {
+            if (cand) return;
+            if (Array.isArray(n)) {
+                if (n[0] === 'rc_823cd3b6c8e7649d') { cand = n; return; }
+                n.forEach(walk);
+            } else if (n && typeof n === 'object') Object.values(n).forEach(walk);
+        })(raw);
+        assert.ok(cand, 'real candidate found in sample');
+        const refs = us.getGeminiCodeGeneratedFileRefs(cand);
+        assert.strictEqual(refs.length, 3, 'exactly 3 code-generated files (deduped by tag)');
+        const byName = new Map(refs.map((r) => [r.filename, r]));
+        assert.strictEqual(byName.get('format_test_config.json').mime, 'application/json');
+        assert.strictEqual(byName.get('format_test_dataset.csv').mime, 'text/csv');
+        assert.strictEqual(byName.get('format_test_script.py').mime, 'text/x-python-script');
+        for (const r of refs) {
+            assert.ok(r.url.startsWith('https://contribution.usercontent.google.com/download?'), 'uses meta[7][1] download URL');
+            assert.ok(!r.url.includes('/viewer/thumb') && !r.url.includes('/viewer/upload'), 'never thumb/upload URLs');
+        }
+    });
+
+    await test('planGeminiAssetJobs：归属会话自有资源（排除第三方网图）、按 URL 去重合并 refs、pending 记录字段与 includeAssets=false', () => {
+        const samplePath = path.resolve(__dirname, '..', '..', 'gemini_Canvas 格式测试_2026-12-28.json');
+        const raw = JSON.parse(fs.readFileSync(samplePath, 'utf8'));
+        let cand = null;
+        (function walk(n) {
+            if (cand) return;
+            if (Array.isArray(n)) {
+                if (n[0] === 'rc_823cd3b6c8e7649d') { cand = n; return; }
+                n.forEach(walk);
+            } else if (n && typeof n === 'object') Object.values(n).forEach(walk);
+        })(raw);
+        const t1 = [['c_x', 'r_t1'], null, ['用户消息', []], [[cand]]];
+        const t2 = [['c_x', 'r_t2'], null, ['用户消息2', []], [[cand]]];
+        const { jobs, pendingAssets } = us.planGeminiAssetJobs([t1, t2], true, 'https://gemini.google.com', []);
+        const fileJobs = jobs.filter((j) => j.filename && j.filename.startsWith('format_test_'));
+        assert.strictEqual(fileJobs.length, 3, 'same 3 files referenced twice dedup to 3 jobs by URL');
+        for (const j of fileJobs) assert.strictEqual(j.messageRefs.length, 2, 'duplicate URL merges messageRefs from both turns');
+        assert.deepStrictEqual(jobs.map((j) => j.assetId), jobs.map((_, i) => `asset_${String(i + 1).padStart(4, '0')}`), 'sequential asset_0001 ids');
+        for (const [aid, rec] of Object.entries(pendingAssets)) {
+            assert.strictEqual(rec.status, 'pending');
+            assert.strictEqual(rec.data, '');
+            assert.ok(rec.remote_url.startsWith('https://contribution.usercontent.google.com/download'), 'pending record carries remote_url');
+            assert.strictEqual(rec.encoding, 'utf8', 'csv/json/py mime classified utf8 pending encoding');
+            assert.ok(Array.isArray(rec.message_refs) && rec.message_refs.length >= 1);
+            assert.ok(jobs.some((j) => j.assetId === aid));
+        }
+
+        // Inject external <Image> web image URL into metadata — must NOT enter download jobs.
+        const extUrl = 'https://external-web-image.example.test/photo.jpg';
+        const candClone = JSON.parse(JSON.stringify(cand));
+        candClone[12].push([['https://example.com/article', extUrl, '外部图']]);
+        const t3 = [['c_x', 'r_t3'], null, ['仅外部图片测试', []], [[candClone]]];
+        // Remove code-generated file-tags from t3 so only external image candidate remains
+        const stripTags = (n) => {
+            if (Array.isArray(n)) { for (let i = n.length - 1; i >= 0; i--) { if (Array.isArray(n[i]) && typeof n[i][0] === 'string' && n[i][0].startsWith('[file-tag:')) n.splice(i, 1); else stripTags(n[i]); } }
+            else if (n && typeof n === 'object') Object.values(n).forEach(stripTags);
+        };
+        stripTags(candClone[12]);
+        const extPlan = us.planGeminiAssetJobs([t3], true, 'https://gemini.google.com', []);
+        assert.ok(extPlan.jobs.every((j) => j.url !== extUrl), 'third-party <Image> web URL excluded from background downloads');
+
+        const off = us.planGeminiAssetJobs([t1], false, 'https://gemini.google.com', []);
+        assert.deepStrictEqual(off.jobs, []);
+        assert.deepStrictEqual(off.pendingAssets, {});
+    });
+
+    await test('记录构造函数与 AssetStore 输出形状一致', () => {
+        const bytes = new TextEncoder().encode('hello,csv');
+        const store = new us.AssetStore({ warnings: [] });
+        const storeOk = store.assets[store.addFromBytes(bytes, { filename: 'a.csv', mimeType: 'text/csv', url: 'https://example.test/a', messageRef: 'm1' })];
+        const builtOk = us.buildEmbeddedAssetRecord(bytes, { filename: 'a.csv', mimeType: 'text/csv', url: 'https://example.test/a', messageRef: 'm1' });
+        assert.deepStrictEqual(builtOk, storeOk);
+        const storeFail = store.assets[store.addFailed({ filename: 'b.pdf', mimeType: 'application/pdf', url: 'https://example.test/b', messageRef: 'm2', error: new Error('boom') })];
+        const builtFail = us.buildFailedAssetRecord({ filename: 'b.pdf', mimeType: 'application/pdf', url: 'https://example.test/b', messageRef: 'm2', error: new Error('boom') });
+        assert.deepStrictEqual(builtFail, storeFail);
+    });
+
+    await test('油猴头部显式声明 10 个常用附件与图片域名 @connect 且位于 @connect * 之前', () => {
+        const src = fs.readFileSync(path.resolve(__dirname, '..', 'userscript/chat-archive.user.js'), 'utf8');
+        const hdr = src.split('// ==/UserScript==')[0];
+        const domains = [
+            'contribution.usercontent.google.com', 'usercontent.google.com', 'googleusercontent.com',
+            'lh3.googleusercontent.com', 'gstatic.com', 'storage.googleapis.com', 'google.com',
+            'oaiusercontent.com', 'oaistatic.com', 'chatgpt.com'
+        ];
+        const starIdx = hdr.indexOf('// @connect      *');
+        assert.ok(starIdx > 0, '@connect * present');
+        for (const d of domains) {
+            const line = `// @connect      ${d}`;
+            const idx = hdr.indexOf(line);
+            assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
+        }
+        assert.ok(src.includes('window.addEventListener(\'message\''), 'retry message listener registered');
+        assert.ok(src.includes("'LOOMINARY_RETRY_ASSET'"), 'LOOMINARY_RETRY_ASSET handled');
+    });
+
+    await test('GitHub Pages 兼容：GM_setValue 持久化声明、URL targetOrigin 非硬编码与 Pages 工作流文件就位', () => {
+        const rootDir = path.resolve(__dirname, '..');
+        const src = fs.readFileSync(path.join(rootDir, 'userscript/chat-archive.user.js'), 'utf8');
+        const hdr = src.split('// ==/UserScript==')[0];
+        assert.ok(hdr.includes('// @grant        GM_getValue') && hdr.includes('// @grant        GM_setValue'), 'GM_getValue & GM_setValue grants declared');
+        assert.ok(src.includes('gmSetPref(LS_KEYS.viewerUrl, v)') && src.includes('gmGetPref(LS_KEYS.viewerUrl'), 'viewerUrl persisted via GM_setValue/gmSetPref');
+        assert.ok(src.includes('github.io/chat-archive/'), 'panel label mentions GitHub Pages URL example');
+        assert.ok(src.includes('targetOrigin: u.origin'), 'targetOrigin derived dynamically from configured URL origin');
+        assert.strictEqual(new URL('https://alice.github.io/chat-archive/').origin, 'https://alice.github.io', 'GitHub Pages subpath URL origin is origin-only for postMessage');
+
+        const gi = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
+        assert.ok(gi.includes('node_modules/') && gi.includes('*.log') && gi.includes('*.sample.json') && gi.includes('local_exports/'), '.gitignore covers temp, logs and personal exports');
+        assert.ok(!gi.split('\n').some((l) => l.trim() === 'viewer/' || l.trim() === 'tests/' || l.trim() === 'tests/fixtures/'), '.gitignore does not ignore source or fixtures');
+
+        const yml = fs.readFileSync(path.join(rootDir, '.github/workflows/pages.yml'), 'utf8');
+        assert.ok(yml.includes('branches: [main]') && yml.includes("path: './viewer'") && yml.includes('actions/upload-pages-artifact@v3') && yml.includes('actions/deploy-pages@v4'), 'pages.yml deploys viewer/ on main push');
+        assert.ok(fs.existsSync(path.join(rootDir, 'viewer/.nojekyll')), 'viewer/.nojekyll present');
+    });
+
+    console.log(`\nUserscript tests: ${passed} passed, ${failed} failed`);
+    if (failed) process.exitCode = 1;
+}
+
+run();

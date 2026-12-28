@@ -1,0 +1,582 @@
+/*
+ * markdown-builder.js
+ * Pure Markdown export builder. Uses ContentNormalizer for DIL/entity/citation/math cleaning.
+ * Runs in browser (window.ChatArchive.MarkdownBuilder) and Node (module.exports).
+ */
+(function () {
+    'use strict';
+
+    const root = typeof window !== 'undefined' ? window : globalThis;
+    root.ChatArchive = root.ChatArchive || {};
+
+    const ContentNormalizer = root.ChatArchive.ContentNormalizer || (typeof require === 'function' ? require('./content-normalizer.js') : null);
+    const Adapters = root.ChatArchive.Adapters || (typeof require === 'function' ? require('./adapters.js') : null);
+    const PROCESS_KINDS = Adapters ? Adapters.PROCESS_KINDS : new Set(['thinking', 'tool_call', 'tool_result', 'web_search', 'empty_event', 'artifact']);
+    const VIRTUAL_ROOT = '__ROOT__';
+
+    const DEFAULT_OPTIONS = {
+        scope: 'current',             // 'current' active branch | 'all' all branches
+        commentaryMode: 'omit',       // 'omit' | 'merge' | 'separate'
+        citationMode: 'strip',        // 'strip' | 'links'
+        dilPriority: 'dil',           // 'dil' | 'fallback'
+        includeThinking: false,
+        includeTools: false,
+        includeTextAttachments: true,
+        includeArtifactContent: true,
+        manualOverrides: null,        // { [nodeId]: boolean }
+        selectedNodeIds: null,        // optional explicit array/Set of node ids
+        exactSelectedNodes: false,    // bypass manualOverrides/isNodeChecked for explicit selectedNodeIds
+        branchSelection: null
+    };
+
+    const MARKDOWN_PRESETS = {
+        concise: { key: 'concise', label: '精简档', includeThinking: false, includeTools: false },
+        reasoning: { key: 'reasoning', label: '推理复盘档', includeThinking: true, includeTools: false },
+        debug: { key: 'debug', label: '全量排障档', includeThinking: true, includeTools: true }
+    };
+
+    function resolveMarkdownPreset(options) {
+        const opts = options || {};
+        if (opts.includeTools) return 'debug';
+        if (opts.includeThinking) return 'reasoning';
+        return 'concise';
+    }
+
+    function normalizeOptions(options) {
+        const merged = Object.assign({}, DEFAULT_OPTIONS, options || {});
+        if (!['omit', 'merge', 'separate'].includes(merged.commentaryMode)) merged.commentaryMode = 'omit';
+        merged.citationMode = merged.citationMode === 'links' ? 'links' : 'strip';
+        merged.dilPriority = merged.dilPriority === 'fallback' ? 'fallback' : 'dil';
+        return merged;
+    }
+
+    // Single source of truth for left-row checkbox state (shared by UI & builder).
+    function isNodeChecked(node, options) {
+        const opts = normalizeOptions(options);
+        const overrides = opts.manualOverrides;
+        if (overrides && Object.prototype.hasOwnProperty.call(overrides, node.id) && typeof overrides[node.id] === 'boolean') {
+            return overrides[node.id];
+        }
+        if (node.kind === 'commentary' && opts.commentaryMode === 'omit') return false;
+        return true;
+    }
+
+    function isExportableMessageNode(node) {
+        return Boolean(node && !node.isHidden && !PROCESS_KINDS.has(node.kind));
+    }
+
+    function getActivePathIds(conv, branchSelection) {
+        if (Adapters) return Adapters.getActivePathIds(conv, branchSelection || {});
+        const path = [];
+        let parentKey = VIRTUAL_ROOT;
+        const guard = new Set();
+        while (!guard.has(parentKey)) {
+            guard.add(parentKey);
+            const children = parentKey === VIRTUAL_ROOT
+                ? (conv.rootIds || []).map((id) => conv.nodesById.get(id)).filter(Boolean)
+                : (conv.nodesById.get(parentKey)?.childIds || []).map((id) => conv.nodesById.get(id)).filter((n) => n && !n.isHidden);
+            if (!children.length) break;
+            const chosen = children.find((c) => c.id === (branchSelection || {})[parentKey]) || children[0];
+            path.push(chosen.id);
+            parentKey = chosen.id;
+        }
+        return path;
+    }
+
+    function dfsVisibleOrder(conv) {
+        const order = [];
+        const visited = new Set();
+        function visit(id) {
+            if (visited.has(id) || !conv.nodesById.has(id)) return;
+            visited.add(id);
+            const n = conv.nodesById.get(id);
+            if (n.isHidden) {
+                for (const cid of n.childIds || []) visit(cid);
+                return;
+            }
+            order.push(id);
+            for (const cid of n.childIds || []) visit(cid);
+        }
+        for (const rid of conv.rootIds || []) visit(rid);
+        for (const id of conv.nodesById.keys()) visit(id);
+        return order;
+    }
+
+    function getCandidateMessageNodes(conv, options) {
+        const opts = normalizeOptions(options);
+        let orderedIds;
+        if (opts.scope === 'all') orderedIds = dfsVisibleOrder(conv);
+        else orderedIds = getActivePathIds(conv, opts.branchSelection || {});
+        let nodes = orderedIds.map((id) => conv.nodesById.get(id)).filter(isExportableMessageNode);
+
+        if (opts.selectedNodeIds) {
+            const set = opts.selectedNodeIds instanceof Set ? opts.selectedNodeIds : new Set(opts.selectedNodeIds);
+            if (opts.scope === 'all' || opts.selectedNodeIds instanceof Set) {
+                // Include explicitly selected nodes even if off current branch when scope is 'all'.
+                if (opts.scope === 'all') {
+                    const inList = new Set(nodes.map((n) => n.id));
+                    for (const id of set) {
+                        if (!inList.has(id)) {
+                            const n = conv.nodesById.get(id);
+                            if (isExportableMessageNode(n)) nodes.push(n);
+                        }
+                    }
+                }
+            }
+            nodes = nodes.filter((n) => set.has(n.id));
+        }
+        return nodes;
+    }
+
+    function decodeBase64Utf8(b64) {
+        if (typeof b64 !== 'string' || !b64) return '';
+        try {
+            if (typeof Buffer !== 'undefined') return Buffer.from(b64, 'base64').toString('utf8');
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return new TextDecoder('utf-8').decode(bytes);
+        } catch (_) { return ''; }
+    }
+
+    function looksLikeTextAsset(rec) {
+        if (!rec) return false;
+        const mime = String(rec.mime_type || '').toLowerCase();
+        if (mime.startsWith('text/') || mime.includes('json') || mime.includes('xml') || mime.includes('javascript') || mime.includes('csv')) return true;
+        return /\.(txt|md|markdown|csv|json|jsonl|py|js|ts|tsx|jsx|html|css|xml|yaml|yml|toml|sql|sh|c|cpp|h|java|rs|go)$/i.test(String(rec.filename || ''));
+    }
+
+    function dynamicFence(content, minLen = 3) {
+        let maxRun = 0;
+        const matches = String(content || '').match(/`+/g) || [];
+        for (const run of matches) if (run.length > maxRun) maxRun = run.length;
+        const len = Math.max(minLen, maxRun + 1);
+        return '`'.repeat(len);
+    }
+
+    function pad2(n) { return String(n).padStart(2, '0'); }
+
+    function attachmentDateStr(node) {
+        const d = node && node.timestamp ? new Date(node.timestamp) : new Date();
+        const valid = d && Number.isFinite(d.getTime()) ? d : new Date();
+        return `${valid.getFullYear()}-${pad2(valid.getMonth() + 1)}-${pad2(valid.getDate())}`;
+    }
+
+    function splitAttachmentFilename(filename) {
+        const clean = String(filename || 'attachment').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim() || 'attachment';
+        const m = clean.match(/^(.*?)(\.[A-Za-z0-9]{1,12})$/);
+        if (m && m[1]) return { base: m[1], ext: m[2] };
+        return { base: clean, ext: '' };
+    }
+
+    function escapeBracketText(s) { return String(s || '').replace(/[\[\]]/g, (c) => (c === '[' ? '【' : '】')); }
+
+    function encodeMarkdownLinkPath(p) {
+        return encodeURI(String(p)).replace(/\(/g, '%28').replace(/\)/g, '%29');
+    }
+
+    function createAttachmentPlan(conv, selectedNodes) {
+        const pathByBlock = new Map();
+        const fileByPath = new Map();
+        const usedPaths = new Set();
+        let metadataOnlyCount = 0;
+        const mediaBlocks = [];
+        for (const node of selectedNodes || []) {
+            for (const b of node.blocks || []) {
+                if (b.type !== 'image' && b.type !== 'attachment') continue;
+                mediaBlocks.push({ node, b });
+                const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
+                const hasBinary = Boolean(rec && typeof rec.data === 'string' && rec.data && rec.status !== 'failed' && !b.failed);
+                if (!hasBinary) { metadataOnlyCount++; continue; }
+                const original = b.filename || rec.filename || 'attachment';
+                const { base, ext } = splitAttachmentFilename(original);
+                const dateStr = attachmentDateStr(node);
+                let name = `${base}_${dateStr}${ext}`;
+                let seq = 2;
+                while (usedPaths.has(`attachments/${name}`)) {
+                    name = `${base}_${dateStr}_${seq}${ext}`;
+                    seq++;
+                }
+                const relPath = `attachments/${name}`;
+                usedPaths.add(relPath);
+                pathByBlock.set(b, relPath);
+                fileByPath.set(relPath, {
+                    path: relPath,
+                    filename: original,
+                    mimeType: rec.mime_type || b.mimeType || 'application/octet-stream',
+                    encoding: rec.encoding === 'utf8' ? 'utf8' : 'base64',
+                    data: rec.data
+                });
+            }
+        }
+        return { pathByBlock, fileByPath, mediaCount: mediaBlocks.length, metadataOnlyCount };
+    }
+
+    function decodeAssetTextContent(rec) {
+        if (!rec || typeof rec.data !== 'string') return '';
+        if (rec.encoding === 'utf8') return rec.data;
+        return decodeBase64Utf8(rec.data);
+    }
+
+    function renderAssetBlocks(conv, blocks, opts, pathByBlock, onPathEmitted) {
+        const out = [];
+        for (const b of blocks || []) {
+            const relPath = pathByBlock ? pathByBlock.get(b) : null;
+            if (b.type === 'image') {
+                if (relPath) {
+                    onPathEmitted && onPathEmitted(relPath);
+                    out.push(`![${escapeBracketText(b.filename || 'image')}](${encodeMarkdownLinkPath(relPath)})`);
+                } else {
+                    out.push(`> [图片附件：${b.filename || 'image'}]`);
+                }
+            } else if (b.type === 'attachment') {
+                const rec = conv.assets && b.assetId ? conv.assets[b.assetId] : null;
+                if (relPath) {
+                    onPathEmitted && onPathEmitted(relPath);
+                    out.push(`[附件：${escapeBracketText(b.filename || 'attachment')}](${encodeMarkdownLinkPath(relPath)})`);
+                    if (opts.includeTextAttachments && rec && looksLikeTextAsset(rec)) {
+                        const text = decodeAssetTextContent(rec);
+                        if (text.trim()) {
+                            const fence = dynamicFence(text, 4);
+                            const extMatch = String(b.filename || '').match(/\.([A-Za-z0-9]+)$/);
+                            const langTag = extMatch ? (extMatch[1].toLowerCase() === 'md' ? 'markdown' : extMatch[1].toLowerCase()) : 'text';
+                            out.push(`<attachments>\n<file name="${String(b.filename || 'file.txt').replace(/"/g, '')}">\n${fence}${langTag}\n${text}\n${fence}\n</file>\n</attachments>`);
+                        }
+                    }
+                } else {
+                    const mime = b.mimeType || rec?.mime_type || 'application/octet-stream';
+                    const sizePart = b.size ? `，${Adapters ? Adapters.formatBytes(b.size) : b.size}` : '';
+                    const bUrl = typeof b.remoteUrl === 'string' && /^https?:\/\//i.test(b.remoteUrl) ? b.remoteUrl : '';
+                    const rUrl = rec && typeof rec.remote_url === 'string' && /^https?:\/\//i.test(rec.remote_url) ? rec.remote_url : '';
+                    const remote = bUrl || rUrl;
+                    if (remote) {
+                        out.push(`> [附件：${b.filename || 'attachment'}（${mime}${sizePart}，仅文件名记录）] · [下载原文件](${encodeMarkdownLinkPath(remote)})`);
+                    } else {
+                        out.push(`> [附件：${b.filename || 'attachment'}（${mime}${sizePart}，仅文件名记录）]`);
+                    }
+                }
+            } else if (b.type === 'artifact') {
+                if (opts.includeArtifactContent && b.content && b.content.trim()) {
+                    const lang = b.language || 'markdown';
+                    const fence = dynamicFence(b.content, 3);
+                    out.push(`**${b.kindLabel || 'Canvas'}：《${b.title || 'Untitled'}》**\n\n${fence}${lang}\n${b.content}\n${fence}`);
+                } else {
+                    out.push(`> [${b.kindLabel || 'Canvas'}：《${b.title || 'Untitled'}》（未导出正文）]`);
+                }
+            }
+        }
+        return out.filter(Boolean);
+    }
+
+    function renderProcessSteps(conv, node, opts) {
+        const ids = Array.isArray(node.processNodeIds) ? node.processNodeIds : [];
+        if (!ids.length || (!opts.includeThinking && !opts.includeTools && !opts.includeArtifactContent)) return { markdown: '', count: 0 };
+        const chunks = [];
+        let includedSteps = 0;
+        for (const pid of ids) {
+            const pn = conv.nodesById.get(pid);
+            if (!pn || pn.isHidden) continue;
+            const blocks = Array.isArray(pn.blocks) ? pn.blocks : [];
+            let renderedAny = false;
+
+            const subBlocks = blocks.filter((b) => b.type === 'subagent');
+            if (subBlocks.length && (opts.includeThinking || opts.includeTools)) {
+                const lines = subBlocks.map((b, idx) => {
+                    const status = b.completed ? '已完成' : '未完成/未知';
+                    const row = [`- **子智能体 ${idx + 1}：${b.title || '子任务'}**（子会话 \`${b.subConvId || '未知'}\`，状态：${status}）`];
+                    if (b.taskDesc) row.push(`  - 任务：${b.taskDesc}`);
+                    for (const bullet of b.bullets || []) row.push(`  - ${bullet}`);
+                    if (b.summary) row.push(`  - 结果摘要：${b.summary}`);
+                    if (opts.includeTools && (b.actions || []).length) {
+                        row.push('  - 搜索与工具轨迹：');
+                        for (const a of b.actions) row.push(`    - ${a.tool ? `${a.tool}：` : ''}${a.label}`);
+                    }
+                    return row.join('\n');
+                });
+                chunks.push(lines.join('\n\n'));
+                renderedAny = true;
+            }
+
+            if (pn.kind === 'thinking' && opts.includeThinking) {
+                const texts = blocks.filter((b) => b.type === 'thinking' && b.text && b.text.trim())
+                    .map((b) => ContentNormalizer.normalizeMarkdown(b.text, { citationMode: opts.citationMode, dilPriority: opts.dilPriority }));
+                if (texts.length) { chunks.push(`**思考摘要**\n\n${texts.join('\n\n')}`); renderedAny = true; }
+            } else if (pn.kind === 'tool_call' && opts.includeTools) {
+                for (const b of blocks) {
+                    if (b.type !== 'tool_call') continue;
+                    const content = b.input || '';
+                    const fence = dynamicFence(content, 3);
+                    chunks.push(`**工具调用 · ${b.name || pn.recipient || 'tool'}**\n\n${fence}${b.language || 'text'}\n${content}\n${fence}`);
+                    renderedAny = true;
+                }
+            } else if ((pn.kind === 'tool_result' || pn.kind === 'web_search') && opts.includeTools) {
+                for (const b of blocks) {
+                    if (b.type === 'tool_result' && b.text) {
+                        const text = b.text.length > 50000 ? b.text.slice(0, 50000) + '\n…（工具返回过长已截断，完整内容见原始归档）' : b.text;
+                        const fence = dynamicFence(text, 3);
+                        chunks.push(`**工具返回 · ${b.name || 'tool'}**\n\n${fence}text\n${text}\n${fence}`);
+                        renderedAny = true;
+                    } else if (b.type === 'web_search') {
+                        const srcLinks = (b.sources || []).map((s) => `- [${String(s.title).replace(/[[\]]/g, '')}](${ContentNormalizer.cleanUrl(s.url)})`);
+                        const head = `**搜索 / 浏览${b.query ? ' · ' + b.query : ''}**`;
+                        if (srcLinks.length) { chunks.push(`${head}\n\n${srcLinks.join('\n')}`); renderedAny = true; }
+                    }
+                }
+            }
+
+            if (renderedAny) includedSteps++;
+        }
+        if (!chunks.length) return { markdown: '', count: 0 };
+        return {
+            markdown: `<details>\n<summary>思考与子任务过程（${includedSteps} 步）</summary>\n\n${chunks.join('\n\n')}\n\n</details>`,
+            count: includedSteps
+        };
+    }
+
+    function renderStructuredGemBlock(b) {
+        const items = Array.isArray(b.items) ? b.items : [];
+        if (b.type === 'carousel') {
+            const out = [];
+            for (const it of items) {
+                if (!it || !it.url) continue;
+                const alt = escapeBracketText(it.alt || it.caption || 'image');
+                const pic = `![${alt}](${encodeMarkdownLinkPath(it.url)})`;
+                out.push(it.page && /^https?:\/\//i.test(it.page) ? `[${pic}](${encodeMarkdownLinkPath(it.page)})` : pic);
+                if (it.caption) out.push(`_${String(it.caption).replace(/\n+/g, ' ')}_`);
+            }
+            return out.join('\n\n');
+        }
+        if (b.type === 'timeline') {
+            return items.map((it) => {
+                const head = `- **${it.title || '事件'}**${it.time ? `（${it.time}）` : ''}`;
+                const lines = String(it.body || '').trim().split('\n');
+                if (!String(it.body || '').trim()) return head;
+                return [head, ...lines.map((l) => (l.trim() ? `  ${l}` : ''))].join('\n');
+            }).join('\n');
+        }
+        if (b.type === 'sequence') {
+            return items.map((it, idx) => {
+                const marker = `${idx + 1}. `;
+                const head = `${marker}**${it.title || '步骤'}**${it.subtitle ? ` — ${it.subtitle}` : ''}`;
+                const body = String(it.body || '').trim();
+                if (!body) return head;
+                const pad = ' '.repeat(marker.length);
+                return [head, ...body.split('\n').map((l) => (l.trim() ? `${pad}${l}` : ''))].join('\n');
+            }).join('\n');
+        }
+        return '';
+    }
+
+    function computeArtifactDownloadName(opts) {
+        const o = opts || {};
+        const safe = (s, fallback) => {
+            const clean = String(s || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim();
+            return clean || fallback;
+        };
+        const orig = String(o.origFilename || '').trim();
+        const title = String(o.title || '').trim();
+        const origSplit = splitAttachmentFilename(orig || '');
+        const ext = origSplit.ext || (o.ext ? (String(o.ext).startsWith('.') ? o.ext : `.${o.ext}`) : '.html');
+        const baseTitle = safe(title, origSplit.base || 'artifact');
+        if (o.manualName && String(o.manualName).trim()) {
+            const mClean = safe(o.manualName, `artifact${ext}`);
+            return /\.[A-Za-z0-9]{1,12}$/.test(mClean) ? mClean : mClean + ext;
+        }
+        const rule = o.rule || 'original';
+        let baseName;
+        if (rule === 'title') baseName = `${baseTitle}${ext}`;
+        else if (rule === 'conv_title') baseName = `${safe(o.convTitle, '会话')}_${baseTitle}${ext}`;
+        else baseName = orig ? safe(orig, `artifact${ext}`) : `${baseTitle}${ext}`;
+        const used = o.usedNames;
+        if (rule !== 'original' && used && typeof used.has === 'function') {
+            const sp = splitAttachmentFilename(baseName);
+            let candidate = baseName, n = 2;
+            while (used.has(candidate)) candidate = `${sp.base}_${n++}${sp.ext}`;
+            return candidate;
+        }
+        return baseName;
+    }
+
+    function renderNodeBody(conv, node, opts, pathByBlock, onPathEmitted) {
+        const blocks = Array.isArray(node.blocks) ? node.blocks : [];
+        const metadata = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
+        const parts = [];
+        const seenArtIds = new Set();
+        let textBuf = [];
+        let hasArtifactContent = false;
+
+        const flushText = () => {
+            if (!textBuf.length) return;
+            const rawRun = textBuf.map((b) => (b.rawText !== undefined ? b.rawText : b.text)).filter((s) => typeof s === 'string' && s.trim()).join('\n\n');
+            textBuf = [];
+            const normalized = ContentNormalizer.normalizeMarkdown(rawRun || '', {
+                metadata,
+                citationMode: opts.citationMode,
+                dilPriority: opts.dilPriority,
+                fallbackMarkdown: node.fallbackMarkdown || ''
+            });
+            if (normalized.trim()) parts.push(normalized);
+        };
+
+        const emitAssetBlock = (b) => {
+            const md = renderAssetBlocks(conv, [b], opts, pathByBlock, onPathEmitted);
+            if (md.length) {
+                parts.push(md.join('\n\n'));
+                if (b.type === 'artifact') hasArtifactContent = true;
+            }
+        };
+
+        for (const b of blocks) {
+            if (!b) continue;
+            if (b.type === 'text' || b.type === 'commentary') { textBuf.push(b); continue; }
+            if (b.type === 'image' || b.type === 'attachment' || b.type === 'artifact') {
+                flushText();
+                if (b.type === 'artifact') {
+                    if (seenArtIds.has(b.artifactId)) continue;
+                    seenArtIds.add(b.artifactId);
+                }
+                emitAssetBlock(b);
+            } else if (b.type === 'carousel' || b.type === 'timeline' || b.type === 'sequence') {
+                flushText();
+                const md = renderStructuredGemBlock(b);
+                if (md.trim()) parts.push(md);
+            } else if (b.type === 'code_exec' && b.content && b.content.trim()) {
+                flushText();
+                const fence = dynamicFence(b.content, 3);
+                const label = b.mode === 'stdout' ? '**运行输出**' : `**代码执行${b.language ? `（${b.language}）` : ''}**`;
+                parts.push(`${label}\n\n${fence}${b.language || 'text'}\n${b.content}\n${fence}`);
+            }
+        }
+        flushText();
+        if (!parts.length && node.rawText && String(node.rawText).trim()) {
+            const fallbackText = ContentNormalizer.normalizeMarkdown(node.rawText, {
+                metadata, citationMode: opts.citationMode, dilPriority: opts.dilPriority, fallbackMarkdown: node.fallbackMarkdown || ''
+            });
+            if (fallbackText.trim()) parts.push(fallbackText);
+        }
+
+        const tailArtifacts = [];
+        for (const pid of node.processNodeIds || []) {
+            const pn = conv.nodesById.get(pid);
+            if (!pn) continue;
+            for (const b of pn.blocks || []) {
+                if (b.type !== 'artifact' || seenArtIds.has(b.artifactId)) continue;
+                seenArtIds.add(b.artifactId);
+                tailArtifacts.push(b);
+            }
+        }
+        if (tailArtifacts.length) {
+            const tailMd = renderAssetBlocks(conv, tailArtifacts, opts, pathByBlock, onPathEmitted);
+            if (tailMd.length) { parts.push(tailMd.join('\n\n')); hasArtifactContent = true; }
+        }
+
+        const proc = renderProcessSteps(conv, node, opts);
+        const finalParts = proc.markdown ? [proc.markdown, ...parts] : parts;
+        return { body: finalParts.join('\n\n').trim(), hasArtifactContent };
+    }
+
+    function stripTrailingSeparators(body) {
+        let value = String(body || '').trimEnd();
+        while (value) {
+            const next = value.replace(/(?:\r\n|\n|\r)[ \t]*(?:---+|\*{3,}|_{3,})[ \t]*$/, '').trimEnd();
+            if (next === value) break;
+            value = next;
+        }
+        return value;
+    }
+
+    function roleLabelForNode(node) {
+        if (node.kind === 'commentary' || node.isCommentary) return '过渡';
+        if (node.role === 'user' || node.kind === 'user_message') return 'User';
+        return 'AI';
+    }
+
+    function buildMarkdown(conversation, options) {
+        const opts = normalizeOptions(options);
+        const candidates = getCandidateMessageNodes(conversation, opts);
+        const selected = (opts.exactSelectedNodes && opts.selectedNodeIds) ? candidates : candidates.filter((n) => isNodeChecked(n, opts));
+        const skippedFloors = candidates.length - selected.length;
+        const attPlan = createAttachmentPlan(conversation, selected);
+
+        const items = [];
+        for (const node of selected) {
+            const itemPaths = new Set();
+            const rendered = renderNodeBody(conversation, node, opts, attPlan.pathByBlock, (p) => itemPaths.add(p));
+            const body = stripTrailingSeparators(rendered.body);
+            if (!ContentNormalizer.isMeaningfulMarkdown(body)) continue;
+            items.push({ node, role: roleLabelForNode(node), body, isCommentary: Boolean(node.kind === 'commentary' || node.isCommentary), usedPaths: itemPaths });
+        }
+        const keptPaths = new Set();
+        for (const item of items) for (const p of item.usedPaths) keptPaths.add(p);
+        const attachmentFiles = [];
+        for (const p of keptPaths) {
+            const f = attPlan.fileByPath.get(p);
+            if (f) attachmentFiles.push(f);
+        }
+        const attachmentMissingCount = items.reduce((sum, item) => sum +
+            (item.node.blocks || []).filter((b) => (b.type === 'image' || b.type === 'attachment') && !attPlan.pathByBlock.has(b)).length, 0);
+
+        const floors = [];
+        if (opts.commentaryMode === 'merge') {
+            for (let i = 0; i < items.length;) {
+                if (!items[i].isCommentary && items[i].role === 'User') {
+                    floors.push({ role: 'User', body: items[i].body });
+                    i++;
+                    continue;
+                }
+                const group = [];
+                while (i < items.length && items[i].role !== 'User') { group.push(items[i]); i++; }
+                if (group.length === 1) {
+                    floors.push({ role: group[0].role, body: group[0].body });
+                } else {
+                    const progress = group.slice(0, -1).map((g) => stripTrailingSeparators(g.body)).filter(Boolean);
+                    const formal = group[group.length - 1].body;
+                    const body = progress.length
+                        ? `【Thinking】\n\n${progress.join('\n\n').trim()}\n\n【正式回复】\n\n${formal}`
+                        : formal;
+                    floors.push({ role: 'AI', body });
+                }
+            }
+        } else {
+            for (const item of items) floors.push({ role: item.role, body: item.body });
+        }
+
+        const title = String(conversation.title || '对话导出').replace(/\s+/g, ' ').trim();
+        const header = title && opts.includeTitle !== false ? `# ${title}\n\n` : '';
+        const renderedFloors = floors.map((f, idx) => `# ${idx + 1}. ${f.role}\n\n${f.body.trim()}`);
+        const markdown = (header + renderedFloors.join('\n\n')).trimEnd() + '\n';
+
+        return {
+            markdown,
+            stats: {
+                charCount: markdown.length,
+                floors: floors.length,
+                messageCount: floors.length,
+                candidateCount: candidates.length,
+                skippedFloors,
+                emptyFloorsRemoved: selected.length - items.length,
+                commentaryMode: opts.commentaryMode,
+                attachmentFilesCount: attachmentFiles.length,
+                attachmentMissingCount
+            },
+            attachmentFiles,
+            attachmentMissingCount
+        };
+    }
+
+    root.ChatArchive.MarkdownBuilder = {
+        DEFAULT_OPTIONS,
+        MARKDOWN_PRESETS,
+        resolveMarkdownPreset,
+        normalizeOptions,
+        isNodeChecked,
+        computeArtifactDownloadName,
+        getCandidateMessageNodes,
+        buildMarkdown(conversation, options) { return buildMarkdown(conversation, options); },
+        buildExportPlan(conversation, options) { return buildMarkdown(conversation, options); },
+        selectExportNodes(conversation, options) { return getCandidateMessageNodes(conversation, options).filter((n) => isNodeChecked(n, options)); },
+        summarizeSelection(conversation, options) { return buildMarkdown(conversation, options).stats; }
+    };
+
+    if (typeof module !== 'undefined' && module.exports) module.exports = root.ChatArchive.MarkdownBuilder;
+})();

@@ -1,0 +1,81 @@
+{
+  "title": "旧版 Gemini 多版本测试",
+  "platform": "gemini",
+  "exportedAt": "2026-12-20T10:00:00.000Z",
+  "conversation": [
+    {
+      "turnIndex": 0,
+      "human": {
+        "versions": [
+          {
+            "version": 0,
+            "type": "normal",
+            "text": "最初的提问 V0"
+          },
+          {
+            "version": 1,
+            "type": "edit",
+            "text": "修改后的提问 V1（含图片）",
+            "images": [
+              {
+                "type": "image",
+                "format": "image/png",
+                "size": 68,
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+              }
+            ]
+          }
+        ]
+      },
+      "assistant": {
+        "versions": [
+          {
+            "version": 0,
+            "type": "normal",
+            "userVersion": 0,
+            "text": "针对 V0 的回答"
+          },
+          {
+            "version": 1,
+            "type": "retry",
+            "userVersion": 0,
+            "text": "针对 V0 的重试回答（默认承接）",
+            "thinking": "**旧版思考**\n\n旧版思考正文保留"
+          },
+          {
+            "version": 2,
+            "type": "retry",
+            "userVersion": 1,
+            "text": "针对 V1 的回答"
+          }
+        ]
+      }
+    },
+    {
+      "turnIndex": 1,
+      "human": {
+        "versions": [
+          {
+            "version": 0,
+            "type": "normal",
+            "text": "第二轮提问"
+          }
+        ]
+      },
+      "assistant": {
+        "versions": [
+          {
+            "version": 0,
+            "type": "normal",
+            "userVersion": 0,
+            "text": "第二轮回答",
+            "canvas": {
+              "title": "旧 Canvas",
+              "content": "旧版 canvas 正文"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

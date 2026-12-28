@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chat Archive Reader</title>
+    <link rel="stylesheet" href="vendor/katex/katex.min.css">
+    <link rel="stylesheet" href="style.css">
+    <script defer src="vendor/marked.min.js"></script>
+    <script defer src="vendor/purify.min.js"></script>
+    <script defer src="vendor/katex/katex.min.js"></script>
+    <script defer src="vendor/prism/prism.min.js"></script>
+    <script defer src="vendor/jszip.min.js"></script>
+    <script defer src="content-normalizer.js"></script>
+    <script defer src="adapters.js"></script>
+    <script defer src="markdown-builder.js"></script>
+    <script defer src="library-store.js"></script>
+    <script defer src="app.js"></script>
+</head>
+<body>
+    <section id="library-view" class="library-view" hidden aria-label="总库首页">
+    <header class="lib-topbar">
+        <div class="lib-brand">
+            <span class="lib-brand-title">Chat Archive 总库</span>
+            <span class="lib-brand-sub">多会话本地归档 · 离线 IndexedDB 存储</span>
+        </div>
+        <div class="lib-actions">
+            <button type="button" class="btn" id="lib-btn-starred" aria-pressed="false" title="仅看会话级星标的对话">★ Starred</button>
+            <button type="button" class="btn btn-primary" id="lib-btn-import-json">导入 JSON</button>
+            <button type="button" class="btn" id="lib-btn-import-zip">导入 ZIP</button>
+            <button type="button" class="btn" id="lib-btn-import-dir">导入文件夹</button>
+            <button type="button" class="btn btn-small" id="lib-btn-export-index" title="导出轻量总库索引 JSON（不含正文与附件）">导出索引</button>
+            <button type="button" class="btn btn-small" id="lib-btn-clear" title="清空 IndexedDB 总库中的全部记录（不影响磁盘原文件）">清空总库</button>
+        </div>
+        <input type="file" id="lib-input-json" accept=".json,application/json" multiple hidden>
+        <input type="file" id="lib-input-zip" accept=".zip,application/zip" multiple hidden>
+        <input type="file" id="lib-input-dir" webkitdirectory directory multiple hidden>
+    </header>
+    <section class="lib-filter-panel" aria-label="总库筛选条件">
+        <label class="lib-field lib-field-kw">
+            <span>关键词搜索</span>
+            <input type="search" id="lib-filter-keyword" placeholder="搜索标题或内容摘要…" class="search-input">
+        </label>
+        <label class="lib-field">
+            <span>平台来源</span>
+            <select id="lib-filter-platform" class="setting-select lib-select">
+                <option value="all">全部平台</option>
+                <option value="gemini">Gemini</option>
+                <option value="chatgpt">ChatGPT</option>
+                <option value="other">其他</option>
+            </select>
+        </label>
+        <label class="lib-field">
+            <span>时间范围</span>
+            <select id="lib-filter-time" class="setting-select lib-select">
+                <option value="all">全部时间</option>
+                <option value="7d">近 7 天</option>
+                <option value="30d">近 30 天</option>
+                <option value="90d">近 90 天</option>
+            </select>
+        </label>
+        <label class="lib-field">
+            <span>状态筛选</span>
+            <select id="lib-filter-status" class="setting-select lib-select">
+                <option value="all">全部（隐藏已归档删除）</option>
+                <option value="unprocessed">未处理</option>
+                <option value="starred">★ 星标</option>
+                <option value="completed">✓ 已完成</option>
+                <option value="deleted">🗑 已归档删除</option>
+            </select>
+        </label>
+        <label class="lib-field">
+            <span>排序方式</span>
+            <select id="lib-filter-sort" class="setting-select lib-select">
+                <option value="updatedAt">最近对话时间</option>
+                <option value="importedAt">最近导入</option>
+                <option value="turnCount">消息数</option>
+                <option value="title">标题</option>
+            </select>
+        </label>
+        <button type="button" class="btn btn-small" id="lib-btn-reset-filters">重置筛选</button>
+    </section>
+    <div class="lib-scroll" id="lib-scroll">
+        <div class="lib-stats-row">
+            <span id="lib-stats-text">显示 0 / 0 篇对话</span>
+            <span id="lib-storage-status" class="lib-storage-status"></span>
+        </div>
+        <div id="lib-grid" class="lib-grid"></div>
+        <div id="lib-empty" class="lib-empty" hidden>
+            <p class="lib-empty-title" id="lib-empty-title">总库还是空的</p>
+            <p class="lib-empty-desc" id="lib-empty-desc">导入 .json / .zip 或拖入文件夹中的归档即可建立本地总库；油猴推送到此地址的会话也会自动入库。</p>
+            <button type="button" class="btn btn-primary" id="lib-empty-import">导入 .json 归档</button>
+        </div>
+    </div>
+</section>
+
+<div class="app-shell" id="workbench-shell">
+        <header class="topbar">
+            <button type="button" class="btn" id="btn-back-library" title="返回总库首页（保留总库筛选条件）">← 总库 (<span id="lib-back-count">0</span>)</button>
+            <div class="brand">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/><path d="M8 7h8M8 11h5"/></svg>
+                </span>
+                <span class="brand-name">Chat Archive</span>
+            </div>
+            <div class="topbar-actions">
+                <div class="seg-group topbar-view-toggle" id="view-mode-toggle">
+                    <button type="button" class="seg-btn active" data-view-mode="detail" title="单条详情（快捷键：↑ / ↓ 切换消息）">单条详情</button>
+                    <button type="button" class="seg-btn" data-view-mode="stream" title="当前分支连续阅读流（快捷键：↑ / ↓ 切换消息）">当前分支连续阅读流</button>
+                </div>
+                <button type="button" class="btn btn-icon" id="btn-reading-width" title="切换满宽 / 适中页宽（也可拖拽正文左右边缘调节，双击边缘复位）" aria-label="切换满宽或适中页宽" aria-pressed="false">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6v12M20 6v12"/><path d="M7 12h10M7 12l3-3M7 12l3 3M17 12l-3-3M17 12l-3 3"/></svg>
+                </button>
+                <button type="button" class="btn btn-primary" id="btn-open-files">打开 .json</button>
+                <input type="file" id="file-input" accept=".json,application/json" multiple hidden>
+                <select id="conv-selector" class="conv-selector" title="切换会话" hidden></select>
+                <span class="asset-sync-status" id="asset-sync-status" role="status" hidden></span>
+                <div class="topbar-spacer"></div>
+                <div class="copy-split" id="copy-md-split">
+                    <button type="button" class="btn copy-split-main" id="btn-copy-md" title="按当前勾选与导出设置复制 Markdown">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                        <span>复制 Markdown</span>
+                    </button>
+                    <button type="button" class="btn copy-split-toggle" id="btn-copy-md-menu" aria-haspopup="menu" aria-expanded="false" title="无损直复制（不改勾选）">
+                        <span aria-hidden="true">▾</span>
+                    </button>
+                    <div class="copy-menu" id="copy-md-menu" role="menu" hidden>
+                        <div class="copy-menu-label" id="copy-menu-scope-label">当前范围标记直出（不改勾选）</div>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="undeleted" data-mode="copy"><span>复制：全部未删</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="starred" data-mode="copy"><span>复制：仅星标</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="completed" data-mode="copy"><span>复制：仅已完成</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
+                    </div>
+                </div>
+                <div class="copy-split download-split" id="download-split">
+                    <button type="button" class="btn download-split-toggle" id="btn-download-menu" aria-haspopup="menu" aria-expanded="false" title="下载 Markdown / ZIP / 归档 JSON（含无损直下载）">下载 <span aria-hidden="true">▾</span></button>
+                    <div class="copy-menu download-menu" id="download-menu" role="menu" hidden>
+                        <div class="copy-menu-label">当前勾选（遵循导出设置）</div>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="current" data-dl-format="md">下载 Markdown (.md)</button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="current" data-dl-format="zip">打包 Markdown + 附件 (.zip)</button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="current" data-dl-format="json">另存归档源文件 (.json)</button>
+                        <div class="copy-menu-sep" role="separator"></div>
+                        <div class="copy-menu-label">无损直下载（不改勾选）</div>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="md"><span>全部未删：下载 .md</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="zip"><span>全部未删：下载 .zip</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="md"><span>仅星标：下载 .md</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="zip"><span>仅星标：下载 .zip</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="md"><span>仅已完成：下载 .md</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="zip"><span>仅已完成：下载 .zip</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
+                    </div>
+                </div>
+                <button type="button" class="btn btn-accent" id="btn-open-export">⚙ 导出设置</button>
+                <button type="button" class="btn btn-icon" id="btn-theme" title="切换深色 / 浅色暖色主题" aria-label="切换主题">
+                    <svg id="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+                </button>
+            </div>
+        </header>
+
+        <main class="workspace" id="workspace">
+            <aside class="left-col" id="left-col">
+                <div class="info-card" id="info-card">
+                    <div class="info-title-row">
+                        <span class="platform-badge" id="conv-platform-badge">
+                            <img id="conv-platform-icon" src="icons/ChatGPT.svg" alt="">
+                        </span>
+                        <span id="conv-title-text" class="title-input title-static" title="点击收起/展开信息卡，双击或点铅笔重命名">打开 JSON 开始阅读</span><input type="text" id="conv-title-input" class="title-input title-edit-input" value="" aria-label="对话标题（可编辑）" hidden><button type="button" id="btn-rename-title" class="mark-btn rename-title-btn" title="重命名会话标题" aria-label="重命名会话标题"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+                        <div class="conv-marks" role="group" aria-label="会话标记">
+                            <button type="button" class="mark-btn conv-mark-btn" id="conv-mark-starred" data-conv-mark="starred" title="会话星标 · 标记整篇会话（用于总库筛选）" aria-label="会话星标" aria-pressed="false">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><polygon points="12 2.6 15 8.7 21.6 9.6 16.8 14.3 17.9 20.9 12 17.8 6.1 20.9 7.2 14.3 2.4 9.6 9 8.7"/></svg>
+                            </button>
+                            <button type="button" class="mark-btn conv-mark-btn" id="conv-mark-completed" data-conv-mark="completed" title="会话完成标记 · 标记整篇会话（用于总库筛选）" aria-label="会话完成标记" aria-pressed="false">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.7 2.7L16.2 9"/></svg>
+                            </button>
+                            <button type="button" class="mark-btn conv-mark-btn" id="conv-mark-deleted" data-conv-mark="deleted" title="会话删除标记 · 标记整篇会话（用于总库筛选）" aria-label="会话删除标记" aria-pressed="false">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+                            </button>
+                        </div>
+                        <button type="button" class="mark-btn info-collapse-btn" id="btn-toggle-info" title="收起信息卡" aria-label="收起或展开信息卡" aria-expanded="true">
+                            <svg id="info-collapse-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 15l-6-6-6 6"/></svg>
+                        </button>
+                    </div>
+                    <div class="info-card-body" id="info-card-body">
+                        <div class="info-meta-row">
+                            <code id="conv-model" class="model-code">—</code>
+                            <span id="conv-count" class="meta-count">0 条</span>
+                            <span id="checked-summary" class="meta-checked">已选 0 / 0 条</span>
+                        </div>
+                        <div class="info-search-row">
+                            <input type="search" id="msg-search" class="search-input" placeholder="搜索当前列表摘要…" aria-label="搜索消息摘要">
+                            <button type="button" class="btn btn-small jump-btn" id="btn-jump-first" title="跳至开头">开头</button>
+                            <button type="button" class="btn btn-small jump-btn" id="btn-jump-last" title="跳至最新">最新</button>
+                        </div>
+                        <div class="info-seg-row">
+                            <span class="seg-label">范围</span>
+                            <div class="seg-group flex-1" id="branch-scope-toggle">
+                                <button type="button" class="seg-btn active" data-scope="current">当前分支</button>
+                                <button type="button" class="seg-btn" data-scope="all">全部分支</button>
+                            </div>
+                        </div>
+                        <div class="info-seg-row">
+                            <span class="seg-label">密度</span>
+                            <div class="seg-group flex-1" id="density-toggle">
+                                <button type="button" class="seg-btn active" data-density="compact">紧凑</button>
+                                <button type="button" class="seg-btn" data-density="comfortable">宽松</button>
+                            </div>
+                        </div>
+                        <div class="info-seg-row">
+                            <span class="seg-label">筛选</span>
+                            <div class="seg-group flex-1" id="mark-filter-toggle">
+                                <button type="button" class="seg-btn active" data-mark-filter="all">全部</button>
+                                <button type="button" class="seg-btn" data-mark-filter="starred">星标</button>
+                                <button type="button" class="seg-btn" data-mark-filter="completed">完成</button>
+                                <button type="button" class="seg-btn" data-mark-filter="undeleted">未删</button>
+                            </div>
+                        </div>
+                        <div class="left-compact-links" aria-label="批量勾选快捷操作">
+                            <button type="button" class="link-btn" id="btn-select-all-visible">全选</button>
+                            <span class="link-sep" aria-hidden="true">·</span>
+                            <button type="button" class="link-btn" id="btn-select-none-visible">清空</button>
+                            <span class="link-sep" aria-hidden="true">·</span>
+                            <button type="button" class="link-btn" id="btn-reset-overrides">恢复默认</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="msg-list" id="msg-list" role="listbox" aria-label="消息列表"></div>
+            </aside>
+
+            <div class="col-resizer" id="col-resizer" role="separator" aria-orientation="vertical" title="拖动调整左栏宽度"></div>
+
+            <section class="right-col">
+                <div class="reading-pane" id="reading-pane"></div>
+            </section>
+        </main>
+    </div>
+
+    <div class="modal-backdrop" id="export-modal" hidden>
+        <div class="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-dialog-title">
+            <div class="dialog-header">
+                <h2 id="export-dialog-title">⚙ 导出设置</h2>
+                <button type="button" class="btn btn-icon" id="btn-close-export" aria-label="关闭导出设置">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+            </div>
+            <div class="export-body">
+                <div class="export-settings">
+                    <p class="export-rule-note">以下规则决定复制或下载 Markdown 时保留哪些内容，不影响主页面阅读展示</p>
+                    <section class="setting-group filter-rules-group">
+                        <h3>导出内容过滤规则</h3>
+                        <div class="sub-settings">
+                            <section class="setting-group sub-group">
+                                <h4>过渡消息处理</h4>
+                                <label class="radio-row">
+                                    <input type="radio" name="opt-commentary" value="omit" checked>
+                                    <span><strong>精简省略</strong><small>默认不导出；手动勾选可保留</small></span>
+                                </label>
+                                <label class="radio-row">
+                                    <input type="radio" name="opt-commentary" value="merge">
+                                    <span><strong>合并进正式回复</strong><small>【Thinking】…【正式回复】…</small></span>
+                                </label>
+                                <label class="radio-row">
+                                    <input type="radio" name="opt-commentary" value="separate">
+                                    <span><strong>保留为独立楼层</strong><small>单独标注为「过渡」楼层</small></span>
+                                </label>
+                            </section>
+
+                            <section class="setting-group sub-group">
+                                <h4>预设档位与内容包含项</h4>
+                                <div class="seg-group md-preset-group" id="md-preset-group" role="group" aria-label="Markdown 预设档位">
+                                    <button type="button" class="seg-btn" data-md-preset="concise" title="精简档：仅真实用户消息与最终正式正文">精简档</button>
+                                    <button type="button" class="seg-btn" data-md-preset="reasoning" title="推理复盘档：正文 + 思考步骤与子智能体执行摘要">推理复盘档</button>
+                                    <button type="button" class="seg-btn" data-md-preset="debug" title="全量排障档：正文 + 思考步骤 + 完整搜索/工具与子智能体执行轨迹">全量排障档</button>
+                                </div>
+                                <label class="check-row"><input type="checkbox" id="opt-include-thinking"><span>包含思考摘要</span></label>
+                                <label class="check-row"><input type="checkbox" id="opt-include-tools"><span>包含工具调用与返回</span></label>
+                                <label class="check-row"><input type="checkbox" id="opt-include-text-attachments" checked><span>包含文本附件原文</span></label>
+                                <label class="check-row"><input type="checkbox" id="opt-include-artifact" checked><span>包含 Canvas / Artifact 正文</span></label>
+                            </section>
+
+                            <section class="setting-group sub-group">
+                                <h4>引用处理方式</h4>
+                                <label class="radio-row"><input type="radio" name="opt-citation" value="strip" checked><span>彻底清理引用标记</span></label>
+                                <label class="radio-row"><input type="radio" name="opt-citation" value="links"><span>解析为 Markdown 来源链接</span></label>
+                            </section>
+
+                            <section class="setting-group sub-group">
+                                <h4>Intelligent UI 数据源优先级</h4>
+                                <label class="radio-row"><input type="radio" name="opt-dil" value="dil" checked><span>DIL 结构转换优先</span></label>
+                                <label class="radio-row"><input type="radio" name="opt-dil" value="fallback"><span>官方 fallbackMarkdown 优先</span></label>
+                            </section>
+                        </div>
+                    </section>
+
+                    <section class="setting-group naming-settings-group">
+                        <h3>文件命名设置</h3>
+                        <label class="naming-field-row" for="artifact-naming-rule">
+                            <span class="naming-field-label">产物默认命名规则</span>
+                            <select id="artifact-naming-rule" class="setting-select">
+                                <option value="original">原始文件名优先</option>
+                                <option value="title">卡片标题优先</option>
+                                <option value="conv_title">会话名_卡片标题</option>
+                            </select>
+                        </label>
+                        <label class="check-row"><input type="checkbox" id="opt-confirm-download-name" checked><span>下载文件前确认/修改文件名</span></label>
+                    </section>
+                </div>
+                <details class="export-source-details" id="export-source-details">
+                    <summary id="export-source-summary">展开将导出的纯文本源码核对（当前 0 条 · 0 字）</summary>
+                    <div class="export-source-body">
+                        <textarea id="export-preview-source" class="export-preview-source" readonly spellcheck="false" aria-label="Markdown 源码预览"></textarea>
+                    </div>
+                </details>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal-backdrop" id="raw-modal" hidden>
+        <div class="raw-dialog" role="dialog" aria-modal="true">
+            <div class="dialog-header">
+                <h2 id="raw-modal-title">原始消息数据</h2>
+                <button type="button" class="btn btn-icon" id="btn-close-raw" aria-label="关闭">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+            </div>
+            <pre id="raw-modal-body" class="raw-modal-body"></pre>
+        </div>
+    </div>
+
+    <div class="drop-overlay" id="drop-overlay" hidden>
+        <div class="drop-box">松开鼠标导入 .json 归档文件</div>
+    </div>
+    <div class="lightbox" id="lightbox" hidden>
+        <div class="lightbox-stage">
+            <img id="lightbox-img" alt="预览原图">
+            <div class="lightbox-bar">
+                <span class="lightbox-caption" id="lightbox-caption"></span>
+                <a id="lightbox-orig-link" href="#" target="_blank" rel="noopener noreferrer">新标签打开原图</a>
+                <a id="lightbox-page-link" href="#" target="_blank" rel="noopener noreferrer" hidden>来源网页</a>
+                <button type="button" class="btn btn-small" id="lightbox-close">关闭</button>
+            </div>
+        </div>
+    </div>
+    <div class="modal-backdrop name-confirm-backdrop" id="name-confirm-modal" hidden>
+        <div class="name-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="name-confirm-title">
+            <h3 id="name-confirm-title">确认下载文件名</h3>
+            <input type="text" id="name-confirm-input" class="name-confirm-input" autocomplete="off" spellcheck="false" aria-label="下载文件名">
+            <label class="check-row name-confirm-remember"><input type="checkbox" id="name-confirm-remember"><span>记住，下次直接按默认规则下载</span></label>
+            <div class="name-confirm-actions">
+                <button type="button" class="btn btn-small" id="name-confirm-cancel">取消</button>
+                <button type="button" class="btn btn-small btn-primary" id="name-confirm-ok">下载</button>
+            </div>
+        </div>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
