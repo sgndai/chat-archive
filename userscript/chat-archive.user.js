@@ -32,7 +32,7 @@
     'use strict';
 
     const PAGE_SIZE = 100;
-    const DEFAULT_VIEWER_URL = 'http://localhost:8070/';
+    const DEFAULT_VIEWER_URL = 'https://sgndai.github.io/chat-archive/';
     const CONCURRENCY = 3;
     const MAX_GEMINI_PAGES = 200;
     const ASSET_TIMEOUT_MS = 25000;
@@ -2275,7 +2275,7 @@
                 <details class="ca-details" data-role="advanced-details">
                     <summary>${gearIcon}<span>连接与高级设置</span></summary>
                     <label class="ca-label">工作台地址（Viewer URL）<small style="display:block;font-weight:400;opacity:0.82;margin-top:2px;line-height:1.4">支持本地 http://localhost:8070/ 或 GitHub Pages 在线地址（如 https://&lt;用户名&gt;.github.io/chat-archive/），自动保存（GM_setValue）</small></label>
-                    <input type="text" class="ca-input" data-role="viewer-url" placeholder="http://localhost:8070/" spellcheck="false">
+                    <input type="text" class="ca-input" data-role="viewer-url" placeholder="https://sgndai.github.io/chat-archive/" spellcheck="false">
                     <div data-role="chatgpt-workspace-wrap" class="ca-field-block">
                         <label class="ca-row"><span>团队空间（ChatGPT-Account-Id）</span><input type="checkbox" data-role="team-mode"></label>
                         <div data-role="workspace-id-wrap" style="display:none;">
