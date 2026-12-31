@@ -366,7 +366,7 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(hdr.includes('// @version      1.1.1'), 'version bumped to 1.1.1');
+        assert.ok(hdr.includes('// @version      1.1.2'), 'version bumped to 1.1.2');
         assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
         assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
         assert.ok(!src.includes('event.source !== s.viewerWin'), 'strict event.source === viewerWin check removed for cross-sandbox proxy');
@@ -927,6 +927,146 @@ async function run() {
         assert.strictEqual(gmCalls.filter((c) => c.url.includes('good2')).length, 0, 'download fallback candidate succeeded in channel 1 without needing GM');
 
         Object.defineProperty(vWin, 'closed', { value: false, configurable: true });
+        dom.window.close();
+        viewerDom.window.close();
+    });
+
+    await test('跨沙盒 ArrayBuffer 提取（禁用 instanceof）、AVIF/HEIC 魔数、CHIPS cookiePartition 重试与 overrideMimeType 兜底', async () => {
+        const vm = require('vm');
+        // Foreign realm ArrayBuffer & TypedArray created in a separate vm context.
+        const foreignAb = vm.runInNewContext(`(() => { const b = new ArrayBuffer(8); const v = new Uint8Array(b); v.set([0x89,0x50,0x4e,0x47,1,2,3,4]); return b; })()`);
+        assert.strictEqual(foreignAb instanceof ArrayBuffer, false, 'precondition: foreign ArrayBuffer fails local instanceof');
+        const fromForeign = await us.extractGmResponseBytes(foreignAb, '');
+        assert.strictEqual(fromForeign.byteLength, 8);
+        assert.deepStrictEqual(Array.from(fromForeign), [0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+
+        const foreignView = vm.runInNewContext('new Uint8Array([7, 8, 9])');
+        const fromView = await us.extractGmResponseBytes(foreignView, '');
+        assert.deepStrictEqual(Array.from(fromView), [7, 8, 9]);
+
+        const fromByteLenObj = await us.extractGmResponseBytes({ byteLength: 5 }, '');
+        assert.strictEqual(fromByteLenObj.byteLength, 5);
+        const fromRespText = await us.extractGmResponseBytes({}, String.fromCharCode(0x189, 0x150, 0x14e, 0x147));
+        assert.deepStrictEqual(Array.from(fromRespText), [0x89, 0x50, 0x4e, 0x47], 'responseText low-8-bit masking extracts exact bytes');
+
+        const avifBytes = new Uint8Array(24);
+        avifBytes.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66], 0); // ftypavif
+        assert.strictEqual(us.sniffMimeType(avifBytes), 'image/avif');
+        const heicBytes = new Uint8Array(24);
+        heicBytes.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63], 0);
+        assert.strictEqual(us.sniffMimeType(heicBytes), 'image/heic');
+        const avisBytes = heicBytes.slice(); avisBytes.set([0x61, 0x76, 0x69, 0x73], 8);
+        assert.strictEqual(us.sniffMimeType(avisBytes), 'image/avif');
+        const mif1Bytes = heicBytes.slice(); mif1Bytes.set([0x6d, 0x69, 0x66, 0x31], 8);
+        assert.strictEqual(us.sniffMimeType(mif1Bytes), 'image/heic');
+        assert.strictEqual(us.validateDownloadedAssetBytes(avifBytes, 'application/octet-stream', { isImage: true, mime: 'image/avif' }), true, 'AVIF magic accepted under octet-stream');
+        assert.strictEqual(us.validateDownloadedAssetBytes(new Uint8Array([1, 2, 3, 4, 5]), 'image/webp', { isImage: true, mime: 'image/webp' }), true, 'image/* header accepted per spec');
+        assert.throws(() => us.validateDownloadedAssetBytes(new TextEncoder().encode('{"error":{"code":403}}'), 'application/octet-stream', { isImage: true }), /登录页|JSON/, 'JSON error body rejected');
+        assert.throws(() => us.validateDownloadedAssetBytes(new TextEncoder().encode('  \n <HEAD><title>Sign in</title>'), 'application/octet-stream', { isImage: true }), /登录页/, '<head> prefix rejected');
+
+        // JSDOM integration: cookiePartition sequence + overrideMimeType responseText fallback through retry jobs.
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const T0 = pageInner[0][0];
+        T0[2][0][4] = [[null, null, null, [
+            [0, 1, 'cookie-a.avif', 'https://lh3.google.com/gg/cookieA', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=ca'],0,0,0,'image/avif'],
+            [0, 1, 'cookie-b.png', 'https://lh3.google.com/gg/cookieB', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=cb'],0,0,0,'image/png']
+        ]]];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 11, 22, 33, 44]);
+        const pngBinaryText = Array.from(pngBytes).map((b) => String.fromCharCode(b + 0x100)).join('');
+
+        const dom = new JSDOM('<!doctype html><html><body><main>chat</main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        const postedLoads = [];
+        const postedUpdates = [];
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+            else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') postedUpdates.push({ msg, origin });
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('CORS blocked so GM channel runs'));
+        };
+        const gmCalls = [];
+        w.GM_xmlhttpRequest = (opts) => {
+            gmCalls.push({ url: opts.url, cookiePartition: opts.cookiePartition || null, responseType: opts.responseType || null, overrideMimeType: opts.overrideMimeType || null, anonymous: opts.anonymous, accept: opts.headers && opts.headers.Accept });
+            setTimeout(() => {
+                if (opts.url.includes('cookieA')) {
+                    if (!opts.overrideMimeType && opts.cookiePartition && opts.cookiePartition.topLevelSite === 'https://google.com') {
+                        opts.onload({ status: 403, response: {}, responseHeaders: 'Content-Type: text/html' });
+                    } else {
+                        opts.onload({ status: 200, response: foreignAvifAbFrom(avifBytes), responseHeaders: 'Content-Type: image/avif' });
+                    }
+                } else if (opts.url.includes('cookieB')) {
+                    if (opts.overrideMimeType === 'text/plain; charset=x-user-defined') {
+                        opts.onload({ status: 200, response: '', responseText: pngBinaryText, responseHeaders: 'Content-Type: application/octet-stream' });
+                    } else {
+                        opts.onload({ status: 200, response: {}, responseHeaders: 'Content-Type: application/octet-stream' });
+                    }
+                } else {
+                    opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
+                }
+            }, 3);
+            return { abort() {} };
+        };
+        function foreignAvifAbFrom(u8) {
+            const ab = vm.runInNewContext(`new ArrayBuffer(${u8.byteLength})`);
+            new Uint8Array(ab).set(u8);
+            return ab;
+        }
+        w.eval(src);
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, label) => {
+            for (let i = 0; i < 100; i++) { if (fn()) return; await sleep(40); }
+            throw new Error('timeout waiting: ' + label);
+        };
+        await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+        const sr = w.document.getElementById('chat-archive-controls').shadowRoot;
+        sr.querySelector('[data-role="preview-text-only"]').click();
+        await until(() => postedLoads.length === 1, 'text-only pushed');
+        const sessionId = postedLoads[0].msg.sessionId;
+        const assets = postedLoads[0].msg.data.content.assets;
+        const aidA = Object.keys(assets).find((k) => assets[k].filename === 'cookie-a.avif');
+        const aidB = Object.keys(assets).find((k) => assets[k].filename === 'cookie-b.png');
+        assert.ok(aidA && aidB);
+
+        w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: aidA }, origin: 'https://sgndai.github.io', source: vWin }));
+        await until(() => postedUpdates.some((u) => u.msg.updates[0].assetId === aidA), 'cookieA embedded');
+        const recA = postedUpdates.find((u) => u.msg.updates[0].assetId === aidA).msg.updates[0].record;
+        assert.strictEqual(recA.status, 'embedded', 'cookieA embedded via second cookiePartition after 403: ' + recA.error);
+        assert.strictEqual(recA.mime_type, 'image/avif', 'AVIF embedded with image/avif mime (not utf8)');
+        assert.strictEqual(recA.encoding, 'base64');
+        assert.deepStrictEqual(Array.from(Buffer.from(recA.data, 'base64')), Array.from(avifBytes), 'AVIF bytes extracted from cross-realm ArrayBuffer intact');
+        const gmA = gmCalls.filter((c) => c.url.includes('cookieA'));
+        assert.strictEqual(gmA[0].cookiePartition && gmA[0].cookiePartition.topLevelSite, 'https://google.com', 'first GM attempt uses google.com CHIPS topLevelSite');
+        assert.strictEqual(gmA[1].cookiePartition && gmA[1].cookiePartition.topLevelSite, 'https://gemini.google.com', 'second GM attempt uses location.origin CHIPS topLevelSite after 403');
+        assert.strictEqual(gmA[0].responseType, 'arraybuffer');
+        assert.strictEqual(gmA[0].anonymous, false);
+        assert.ok(gmA[0].accept && gmA[0].accept.includes('image/avif'), 'image Accept header included');
+
+        w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: aidB }, origin: 'https://sgndai.github.io', source: vWin }));
+        await until(() => postedUpdates.some((u) => u.msg.updates[0].assetId === aidB), 'cookieB embedded via text fallback');
+        const recB = postedUpdates.find((u) => u.msg.updates[0].assetId === aidB).msg.updates[0].record;
+        assert.strictEqual(recB.status, 'embedded', 'cookieB embedded via overrideMimeType fallback: ' + recB.error);
+        assert.deepStrictEqual(Array.from(Buffer.from(recB.data, 'base64')), Array.from(pngBytes), 'responseText low-8-bit fallback bytes match exact PNG bytes');
+        const gmB = gmCalls.filter((c) => c.url.includes('cookieB'));
+        assert.ok(gmB.some((c) => c.overrideMimeType === 'text/plain; charset=x-user-defined' && c.responseType === null), 'overrideMimeType binary text request issued without arraybuffer responseType');
+
         dom.window.close();
         viewerDom.window.close();
     });

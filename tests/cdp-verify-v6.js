@@ -529,7 +529,7 @@ async function run() {
         })()`);
         console.log('B failed card UI after Phase 2:', failedUi);
         assert.ok(failedUi, 'failed card rendered in workbench');
-        assert.strictEqual(failedUi.meta, '未离线内嵌（原链接可直接下载）');
+        assert.ok(failedUi.meta.startsWith('未离线内嵌（') && failedUi.meta.endsWith('）'), 'failed meta shows short error reason');
         assert.strictEqual(failedUi.linkText, '下载/查看原文件');
         assert.strictEqual(failedUi.retryText, '重试内嵌');
         assert.ok(!/\d+\/\d+/.test(failedUi.syncText), `sync chip has no stale ratio: ${failedUi.syncText}`);

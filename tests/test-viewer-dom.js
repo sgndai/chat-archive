@@ -105,7 +105,7 @@ async function run() {
         assert.strictEqual(doc.getElementById('export-preview-source').value, '', 'textarea not populated while <details> collapsed');
         openExportSource(win, doc);
         assert.ok(doc.getElementById('export-preview-source').value.includes('正在整理公式'), 'manually checked commentary in live preview');
-        assert.match(doc.getElementById('export-source-summary').textContent, /^展开将导出的纯文本源码核对（当前 \d+ 条 · [\d,]+ 字）$/);
+        assert.match(doc.getElementById('export-source-summary').textContent, /^展开预览将导出的 Markdown 文本（当前左侧已勾选 \d+ 条消息 · 共 [\d,]+ 字）$/);
         assert.strictEqual(doc.querySelectorAll('.export-settings textarea').length, 0, 'no nested textarea in settings panel');
         doc.getElementById('btn-close-export').click();
         assert.strictEqual(doc.getElementById('export-modal').hidden, true);
@@ -229,10 +229,16 @@ async function run() {
         app.openExportModal();
         const modal = doc.getElementById('export-modal');
         assert.strictEqual(modal.hidden, false);
-        assert.strictEqual(doc.getElementById('export-dialog-title').textContent.trim(), '导出设置');
-        assert.strictEqual(doc.getElementById('btn-open-export').textContent.trim(), '导出设置');
+        assert.strictEqual(doc.getElementById('export-dialog-title').textContent.trim(), 'Markdown 导出设置');
+        assert.strictEqual(doc.getElementById('btn-open-export').textContent.trim(), 'Markdown 设置');
         assert.ok(doc.getElementById('export-dialog-title').querySelector('svg') && doc.getElementById('btn-open-export').querySelector('svg'), 'export settings buttons use inline SVG icons');
-        assert.ok(doc.querySelector('.export-rule-note').textContent.includes('不影响主页面阅读展示'));
+        assert.strictEqual(doc.querySelector('.export-rule-note').textContent.trim(), '以下选项仅决定「复制 / 下载 Markdown（含 ZIP 内 Markdown）」时写入哪些内容，不影响主页面阅读展示与 JSON 完整备份');
+        const adv = doc.querySelector('.export-advanced-details');
+        assert.ok(adv && adv.open === false && adv.querySelector('summary').textContent === '特殊格式兼容选项（一般无需改动）' && adv.querySelector('input[name="opt-dil"]'), 'DIL radios collapsed inside default-closed advanced details');
+        assert.deepStrictEqual(Array.from(doc.querySelectorAll('#md-preset-group [data-md-preset]')).map((b) => b.textContent), ['只要对话正文', '正文 + AI 思考过程', '正文 + 思考 + 搜索/工具记录'], 'preset labels plain language with data-md-preset kept');
+        assert.ok(doc.querySelector('.export-two-col') && doc.querySelectorAll('.export-two-col input[name="opt-commentary"]').length === 3 && doc.querySelectorAll('.export-two-col input[name="opt-citation"]').length === 2, 'commentary and citation radios in two-column layout');
+        assert.ok(doc.getElementById('opt-include-thinking').parentElement.textContent.includes('附带 AI 的思考过程'));
+        assert.ok(doc.getElementById('opt-confirm-download-name').parentElement.textContent.includes('每次下载文件前弹出输入框确认或修改文件名'));
         doc.getElementById('export-source-details').open = false;
         app.openExportModal();
         assert.strictEqual(doc.getElementById('export-source-details').open, false, 'source details stays collapsed until user expands');
@@ -1540,7 +1546,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         const failedCard = d.querySelector('.attachment-card.is-failed[data-asset-id="asset_r1"]') || Array.from(d.querySelectorAll('.attachment-card.is-failed')).find((el) => el.textContent.includes('r1.pdf'));
         assert.ok(failedCard, 'failed attachment card rendered with is-failed');
         const muted = failedCard.querySelector('.attachment-meta-failed');
-        assert.strictEqual(muted.textContent, '未离线内嵌（原链接可直接下载）');
+        assert.strictEqual(muted.textContent, '未离线内嵌（下载超时（25 秒））', 'failed card meta directly displays short error reason');
         assert.ok(muted.title.includes('下载超时') && muted.title.includes('请检查 Tampermonkey 跨域权限是否已允许'), 'error and Tampermonkey permission hint in title');
         const origLink = failedCard.querySelector('.attachment-open-orig');
         assert.ok(origLink && origLink.textContent === '下载/查看原文件' && origLink.href.includes('contribution.usercontent.google.com'), 'primary action is download/view original link');
@@ -2400,6 +2406,116 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         const restoredBtn = slot().querySelector('.attachment-retry-btn, .media-inline-retry-btn');
         assert.ok(restoredBtn && !restoredBtn.disabled && (restoredBtn.textContent === '重试内嵌' || restoredBtn.textContent === '重试离线内嵌'), 'retry button restored clickable');
         assert.ok(d.getElementById('toast').textContent.includes('原采集页未响应，请确认原标签页未刷新或关闭'), 'timeout toast shown');
+        dom.window.close();
+    });
+
+    await test('短代码块 <=12 行默认 code-wrapable is-wrapped 且反引号链接还原为 <a>', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const app = w.ChatArchive.App;
+        const shortCode = Array.from({ length: 5 }, (_, i) => `const value_${i} = "${'很长的内容'.repeat(30)}";`).join('\n');
+        const parts = [
+            `短代码示例：\n\n\`\`\`javascript\n${shortCode}\n\`\`\`\n\n误包链接：\`[点击访问参考页](https://example.com/wrapped-link)\`\n\n围栏内不动：\n\n\`\`\`text\n\`[围栏内链接](https://example.com/fence-link)\`\n\`\`\``
+        ];
+        app.loadArchiveData({
+            title: '短代码与反引号链接', current_node: 'u_sc',
+            mapping: { u_sc: { id: 'u_sc', parent: null, children: [], message: { id: 'm_sc', author: { role: 'user' }, content: { content_type: 'text', parts } } } }
+        }, 'short-code.json');
+        if (app._getState().state.viewMode !== 'detail') app.switchViewMode('detail');
+        app.jumpToNode('u_sc');
+        const pane = d.getElementById('reading-pane');
+        const shortPre = Array.from(pane.querySelectorAll('pre.code-wrapable')).find((p) => p.textContent.includes('value_0') && p.textContent.includes('value_4'));
+        assert.ok(shortPre, 'short <=12 line code pre marked code-wrapable');
+        assert.ok(shortPre.classList.contains('is-wrapped'), 'short code block wrapped by default codeWrap=true');
+        const link = Array.from(pane.querySelectorAll('.md-content a[href]')).find((a) => a.getAttribute('href') === 'https://example.com/wrapped-link');
+        assert.ok(link && link.textContent === '点击访问参考页', 'backtick-wrapped link rendered as clickable <a>');
+        assert.ok(!pane.querySelector('a[href="https://example.com/fence-link"]'), 'link inside fenced code not unwrapped');
+        assert.ok(Array.from(pane.querySelectorAll('code')).some((c) => c.textContent.includes('[围栏内链接](https://example.com/fence-link)')), 'fence code text preserved verbatim');
+        dom.window.close();
+    });
+
+    await test('分支控件大热区 SVG 箭头、滚轮切分支首尾停靠不绕圈与 12 分支目录浮层第 9 条直跳', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const app = w.ChatArchive.App;
+        const mapping = {
+            root_u: { id: 'root_u', parent: null, children: Array.from({ length: 12 }, (_, i) => `b${i}`), message: { id: 'm_root', author: { role: 'user' }, create_time: 1700000000, content: { content_type: 'text', parts: ['顶层提问：请给出方案'] } } }
+        };
+        for (let i = 0; i < 12; i++) {
+            mapping[`b${i}`] = {
+                id: `b${i}`, parent: 'root_u', children: [],
+                message: {
+                    id: `m_b${i}`, author: { role: 'assistant' }, metadata: { model_slug: 'gpt-branch-test' }, create_time: 1700000100 + i * 60,
+                    content: { content_type: 'text', parts: [`第 ${i + 1} 号方案的独特开头摘要 ` + `后续详细内容${i}`.repeat(25)] }
+                }
+            };
+        }
+        app.loadArchiveData({ title: '12 分支会话', current_node: 'b0', mapping }, 'branches12.json');
+        const conv = app._getState().currentConv();
+        if (app._getState().state.viewMode !== 'detail') app.switchViewMode('detail');
+        app.jumpToNode('b0');
+        const ui = app._getState().getConvUi(conv);
+
+        let branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
+        assert.ok(branchWrap && branchWrap.classList.contains('is-detail-branch'), 'detail branch control has is-detail-branch class');
+        const arrows = branchWrap.querySelectorAll('button');
+        assert.strictEqual(arrows.length, 2, 'strictly two <button> arrows so .row-branch button matches [prev,next]');
+        assert.ok(arrows[0].querySelector('svg') && arrows[1].querySelector('svg'), 'arrow buttons use inline SVG icons, not raw < >');
+        let trigger = branchWrap.querySelector('span.branch-index-trigger[role="button"]');
+        assert.ok(trigger && trigger.getAttribute('tabindex') === '0' && trigger.textContent.includes('1 / 12 ▾'), 'span trigger with k / N ▾ label');
+        const css = fs.readFileSync(path.join(VIEWER_DIR, 'style.css'), 'utf8');
+        assert.ok(/\.row-branch\.is-detail-branch\s*\{[^}]*height:\s*28px/s.test(css) && /\.row-branch\.is-detail-branch button\s*\{[^}]*width:\s*28px;\s*height:\s*26px/s.test(css), 'detail branch hot zones 28px / 28x26px in CSS');
+
+        trigger.click();
+        const pop = d.querySelector('body > .branch-popover');
+        assert.ok(pop, 'popover mounted on document.body');
+        const items = pop.querySelectorAll('.branch-popover-item');
+        assert.strictEqual(items.length, 12, 'popover lists all 12 siblings');
+        assert.ok(pop.querySelector('.branch-popover-item.active'), 'active sibling highlighted');
+        for (const it of items) assert.ok(it.querySelector('.branch-pop-item-summary').textContent.length <= 70 && it.querySelector('.branch-pop-item-summary').textContent.length > 0, 'summary non-empty and <=70 chars');
+        assert.ok(items[0].querySelector('.branch-pop-item-meta').textContent.includes('gpt-branch-test'), 'model name shown in item meta');
+
+        const wheelOnPop = new w.WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true });
+        pop.dispatchEvent(wheelOnPop);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b0', 'wheel inside popover does not switch branch');
+
+        items[8].click();
+        assert.strictEqual(d.querySelector('.branch-popover'), null, 'popover closed after item click');
+        assert.strictEqual(ui.branchSelection['root_u'], 'b8', 'click item 9 jumped directly to 9th sibling b8');
+
+        branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
+        const fireWheel = async (deltaY) => {
+            branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
+            const ev = new w.WheelEvent('wheel', { deltaY, deltaX: 0, bubbles: true, cancelable: true });
+            branchWrap.dispatchEvent(ev);
+            assert.strictEqual(ev.defaultPrevented, true, 'branch wheel preventDefault stops outer list/page scroll');
+            await sleep(80);
+        };
+        assert.ok(branchWrap.querySelector('.branch-index-trigger').textContent.includes('9 / 12'), 'trigger updated to 9 / 12');
+        await fireWheel(-120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b7', 'wheel deltaY<0 moves to previous branch');
+        await fireWheel(120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b8', 'wheel deltaY>0 moves to next branch');
+
+        trigger = branchWrap.querySelector('.branch-index-trigger');
+        trigger.click();
+        d.querySelectorAll('.branch-popover .branch-popover-item')[11].click();
+        assert.strictEqual(ui.branchSelection['root_u'], 'b11');
+        branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
+        await fireWheel(120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b11', 'wheel at last branch does not wrap around to first');
+        assert.ok(branchWrap.querySelector('.branch-index-trigger').textContent.includes('12 / 12'));
+        branchWrap.querySelectorAll('button')[1].click();
+        assert.strictEqual(ui.branchSelection['root_u'], 'b0', 'click arrow button retains cyclic switching');
+
+        branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
+        await fireWheel(-120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b0', 'wheel at first branch does not wrap around to last');
+
+        branchWrap.querySelector('.branch-index-trigger').click();
+        assert.ok(d.querySelector('.branch-popover'), 'popover reopened');
+        d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.strictEqual(d.querySelector('.branch-popover'), null, 'Escape closes branch popover');
         dom.window.close();
     });
 

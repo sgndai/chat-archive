@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.1
+// @version      1.1.2
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -117,32 +117,89 @@
         if (u8[0] === 0x42 && u8[1] === 0x4d) return 'image/bmp';
         if (u8[0] === 0x00 && u8[1] === 0x00 && u8[2] === 0x01 && u8[3] === 0x00) return 'image/x-icon';
         if (u8[0] === 0x25 && u8[1] === 0x50 && u8[2] === 0x44 && u8[3] === 0x46) return 'application/pdf';
+        if (u8.length >= 12 && u8[4] === 0x66 && u8[5] === 0x74 && u8[6] === 0x79 && u8[7] === 0x70) {
+            const brand = String.fromCharCode(u8[8], u8[9], u8[10], u8[11]).toLowerCase();
+            if (brand === 'avif' || brand === 'avis') return 'image/avif';
+            if (brand === 'heic' || brand === 'heix' || brand === 'mif1') return 'image/heic';
+        }
         let head = '';
         for (let i = 0; i < Math.min(u8.length, 256); i++) head += String.fromCharCode(u8[i]);
         if (/^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(head)) return 'image/svg+xml';
         return '';
     }
 
+    function looksLikeLoginOrErrorPayload(u8, headerMime = '', job = null) {
+        const cleanHeader = String(headerMime || '').split(';')[0].trim().toLowerCase();
+        const jobMime = String(job?.mime || '').toLowerCase();
+        const jobName = String(job?.filename || '').toLowerCase();
+        const expectedHtml = jobMime.includes('html') || jobName.endsWith('.html') || jobName.endsWith('.htm');
+        const expectedJson = jobMime.includes('json') || jobName.endsWith('.json');
+        let headText = '';
+        for (let i = 0; i < Math.min(u8.length, 512); i++) headText += String.fromCharCode(u8[i]);
+        if (headText.charCodeAt(0) === 0xfeff) headText = headText.slice(1);
+        const lowerHead = headText.trimStart().toLowerCase();
+        const compactHead = lowerHead.replace(/\s+/g, '');
+        const errorPrefix = lowerHead.startsWith('<!doctype html') || lowerHead.startsWith('<html') ||
+            lowerHead.startsWith('<head') || lowerHead.startsWith('<body') || lowerHead.startsWith('{"error"') ||
+            compactHead.startsWith('<!doctypehtml') || compactHead.startsWith('{"error"');
+        if (!expectedHtml && (cleanHeader === 'text/html' || cleanHeader === 'application/xhtml+xml' || errorPrefix)) return true;
+        if (!expectedJson && cleanHeader === 'application/json') return true;
+        return false;
+    }
+
     function validateDownloadedAssetBytes(bytes, headerMime = '', job = {}) {
         const u8 = toUint8Bytes(bytes);
         if (!u8 || u8.byteLength === 0) throw new Error('下载内容为空');
         const cleanHeader = String(headerMime || '').split(';')[0].trim().toLowerCase();
-        let headText = '';
-        for (let i = 0; i < Math.min(u8.length, 256); i++) headText += String.fromCharCode(u8[i]);
-        const lowerHead = headText.toLowerCase();
-        const looksHtml = lowerHead.includes('<!doctype html') || lowerHead.includes('<html');
-        const expectImage = Boolean(job && (job.isImage || String(job.mime || job.mimeType || '').toLowerCase().startsWith('image/')));
-        const expectedHtml = String(job?.mime || '').toLowerCase().includes('html') || /\.html?$/i.test(String(job?.filename || ''));
-        if (!expectedHtml && (cleanHeader === 'text/html' || looksHtml)) {
-            throw new Error('候选地址返回 HTML 页面而非资源文件（可能跳转登录页）');
+        if (looksLikeLoginOrErrorPayload(u8, cleanHeader, job)) {
+            throw new Error('候选地址返回 HTML 登录页或 JSON 错误而非图片数据');
         }
+        const expectImage = Boolean(job && (job.isImage || String(job.mime || job.mimeType || '').toLowerCase().startsWith('image/')));
         if (expectImage) {
             const magic = sniffMimeType(u8);
-            if (!magic || !magic.startsWith('image/')) {
-                throw new Error(`图片魔数校验失败（header=${cleanHeader || 'unknown'}, sniff=${magic || 'unknown'}）`);
+            const magicOk = Boolean(magic && magic.startsWith('image/'));
+            if (!magicOk && !cleanHeader.startsWith('image/') && cleanHeader !== 'application/octet-stream') {
+                throw new Error(`图片内容校验失败（header=${cleanHeader || 'unknown'}, sniff=${magic || 'unknown'}）`);
             }
         }
         return true;
+    }
+
+    function isGoogleCookieHost(url) {
+        try {
+            const h = new URL(url).hostname.toLowerCase();
+            return h === 'google.com' || h.endsWith('.google.com') || h === 'googleusercontent.com' || h.endsWith('.googleusercontent.com');
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function extractGmResponseBytes(resp, responseText) {
+        const fromBinaryString = (str) => {
+            const out = new Uint8Array(str.length);
+            for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+            return out;
+        };
+        try {
+            if (resp && typeof resp.arrayBuffer === 'function') {
+                return Promise.resolve(resp.arrayBuffer()).then((ab) => new Uint8Array(ab));
+            }
+            if (Object.prototype.toString.call(resp) === '[object ArrayBuffer]' ||
+                (resp && typeof resp === 'object' && typeof resp.byteLength === 'number' && !('byteOffset' in resp))) {
+                const u8 = new Uint8Array(resp);
+                if (u8.byteLength === 0 && resp.byteLength > 0) return Promise.resolve(new Uint8Array(resp.byteLength));
+                return Promise.resolve(u8);
+            }
+            if (ArrayBuffer.isView(resp) || (resp && resp.buffer && typeof resp.byteLength === 'number')) {
+                return Promise.resolve(new Uint8Array(resp.buffer, resp.byteOffset || 0, resp.byteLength));
+            }
+            if (typeof resp === 'string' && resp.length > 0) return Promise.resolve(fromBinaryString(resp));
+            if (typeof responseText === 'string' && responseText.length > 0) return Promise.resolve(fromBinaryString(responseText));
+        } catch (err) {
+            if (typeof responseText === 'string' && responseText.length > 0) return Promise.resolve(fromBinaryString(responseText));
+            return Promise.reject(err);
+        }
+        return Promise.resolve(new Uint8Array(0));
     }
 
     function resolveMimeType(headerMime, bytes, filename) {
@@ -1399,43 +1456,12 @@
             }
         };
 
-        function normalizeGmResponsePayload(response, responseHeaders, responseMime = '') {
-            const headerMatch = String(responseHeaders || '').match(/content-type\s*:\s*([^\r\n;]+)/i);
-            const headerMime = headerMatch ? headerMatch[1].trim() : '';
-            const fallbackMime = responseMime || headerMime || '';
-            const pack = (buffer, mimeType) => ({ buffer, mimeType: mimeType || fallbackMime });
-            if (!response) return Promise.resolve(pack(new ArrayBuffer(0), fallbackMime));
-            if (response instanceof ArrayBuffer || Object.prototype.toString.call(response) === '[object ArrayBuffer]') {
-                return Promise.resolve(pack(response, headerMime));
-            }
-            if (ArrayBuffer.isView(response)) {
-                return Promise.resolve(pack(response.buffer.slice(response.byteOffset, response.byteOffset + response.byteLength), headerMime));
-            }
-            if (typeof response.arrayBuffer === 'function') {
-                return Promise.resolve(response.arrayBuffer()).then((buf) => pack(buf, response.type || headerMime));
-            }
-            if (typeof response === 'string') {
-                return Promise.resolve(pack(new TextEncoder().encode(response).buffer, headerMime || 'text/plain'));
-            }
-            if (typeof Blob !== 'undefined' && response instanceof Blob && typeof FileReader === 'function') {
-                return new Promise((resolve, reject) => {
-                    const fr = new FileReader();
-                    fr.onload = () => resolve(pack(fr.result, response.type || headerMime));
-                    fr.onerror = () => reject(new Error('GM 响应读取失败'));
-                    fr.readAsArrayBuffer(response);
-                });
-            }
-            return Promise.reject(new Error('不支持的 GM 响应类型'));
-        }
-
-        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null) {
+        function gmRequestOnce(url, details, timeoutMs = ASSET_TIMEOUT_MS, signal = null) {
             return new Promise((resolve, reject) => {
                 if (signal && signal.aborted) { reject(makeAbortError()); return; }
                 let settled = false;
                 let timer = null;
                 let reqHandle = null;
-                let fbCtrl = null;
-                const mergedHeaders = { Referer: `${location.origin}/`, ...headers };
                 const cleanup = () => {
                     if (timer) clearTimeout(timer);
                     if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
@@ -1443,46 +1469,106 @@
                 const finish = (fn, val) => { if (settled) return; settled = true; cleanup(); fn(val); };
                 const onAbort = () => {
                     try { if (reqHandle && typeof reqHandle.abort === 'function') reqHandle.abort(); } catch (_) {}
-                    try { if (fbCtrl) fbCtrl.abort(); } catch (_) {}
                     finish(reject, makeAbortError());
                 };
                 if (signal) signal.addEventListener('abort', onAbort, { once: true });
-
-                if (typeof GM_xmlhttpRequest === 'undefined') {
-                    fbCtrl = new AbortController();
-                    timer = setTimeout(() => { try { fbCtrl.abort(); } catch (_) {} finish(reject, new Error('下载超时')); }, timeoutMs);
-                    pageFetch(url, { headers: mergedHeaders, credentials: 'include', signal: fbCtrl.signal })
-                        .then((r) => (r.ok ? r.arrayBuffer().then((buf) => ({ buffer: buf, mimeType: r.headers.get('content-type') || '' })) : Promise.reject(new Error(`HTTP ${r.status}`))))
-                        .then((res) => finish(resolve, res), (err) => finish(reject, (signal && signal.aborted) ? makeAbortError() : err));
-                    return;
-                }
-
-                // Hard safety timer in addition to GM's own timeout, guarantees settle even if GM stalls.
                 timer = setTimeout(() => {
                     try { if (reqHandle && typeof reqHandle.abort === 'function') reqHandle.abort(); } catch (_) {}
                     finish(reject, new Error(`下载超时（${Math.round(timeoutMs / 1000)} 秒）`));
                 }, timeoutMs + 500);
 
-                reqHandle = GM_xmlhttpRequest({
+                const opts = {
                     method: 'GET',
                     url,
-                    headers: mergedHeaders,
-                    responseType: 'arraybuffer',
-                    anonymous: false,
+                    headers: details.headers || {},
+                    anonymous: details.anonymous !== undefined ? details.anonymous : false,
                     timeout: timeoutMs,
                     onload: (r) => {
-                        if (r.status >= 200 && r.status < 300) {
-                            normalizeGmResponsePayload(r.response, r.responseHeaders, r.response && r.response.type)
-                                .then((res) => finish(resolve, res), (err) => finish(reject, err));
-                        } else {
-                            finish(reject, new Error(`HTTP ${r.status}`));
-                        }
+                        extractGmResponseBytes(r && r.response, r && r.responseText).then((u8) => {
+                            const copy = new Uint8Array(u8.byteLength);
+                            copy.set(u8);
+                            const headerMatch = String(r && r.responseHeaders || '').match(/content-type\s*:\s*([^\r\n]+)/i);
+                            const mimeType = headerMatch ? headerMatch[1].trim() : ((r && r.response && r.response.type) || '');
+                            finish(resolve, { status: r ? r.status : 0, bytes: copy, buffer: copy.buffer, mimeType, raw: r ? r.response : null });
+                        }, (err) => finish(reject, err));
                     },
                     onerror: (e) => finish(reject, new Error(e?.statusText || 'Network error')),
                     ontimeout: () => finish(reject, new Error(`下载超时（${Math.round(timeoutMs / 1000)} 秒）`)),
                     onabort: () => finish(reject, makeAbortError())
-                });
+                };
+                if (details.responseType !== null) opts.responseType = details.responseType || 'arraybuffer';
+                if (details.cookiePartition) opts.cookiePartition = details.cookiePartition;
+                if (details.overrideMimeType) opts.overrideMimeType = details.overrideMimeType;
+                try {
+                    reqHandle = GM_xmlhttpRequest(opts);
+                } catch (err) {
+                    finish(reject, err);
+                }
             });
+        }
+
+        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal) {
+            return gmRequestOnce(url, { ...baseDetails, responseType: 'arraybuffer' }, timeoutMs, signal).then(async (first) => {
+                const rawIsEmptyObj = first.raw && typeof first.raw === 'object' && Object.prototype.toString.call(first.raw) !== '[object ArrayBuffer]' &&
+                    !ArrayBuffer.isView(first.raw) && !(typeof first.raw.arrayBuffer === 'function') && Object.keys(first.raw).length === 0;
+                if (first.status === 200 && (first.bytes.byteLength === 0 || rawIsEmptyObj)) {
+                    try {
+                        const fallback = await gmRequestOnce(url, {
+                            ...baseDetails,
+                            responseType: null,
+                            overrideMimeType: 'text/plain; charset=x-user-defined'
+                        }, timeoutMs, signal);
+                        if (fallback.bytes.byteLength > 0) return fallback;
+                    } catch (err) {
+                        if (signal && signal.aborted) throw err;
+                    }
+                }
+                return first;
+            });
+        }
+
+        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null) {
+            if (signal && signal.aborted) return Promise.reject(makeAbortError());
+            if (typeof GM_xmlhttpRequest === 'undefined') {
+                return pageFetch(url, { headers: { Referer: `${location.origin}/`, ...headers }, credentials: 'include', signal })
+                    .then((r) => (r.ok ? r.arrayBuffer().then((buf) => ({ buffer: buf, mimeType: r.headers.get('content-type') || '' })) : Promise.reject(new Error(`HTTP ${r.status}`))));
+            }
+
+            const referer = `${location.origin}/`;
+            const acceptHeader = 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
+            const attempts = isGoogleCookieHost(url)
+                ? [
+                    { cookiePartition: { topLevelSite: 'https://google.com' }, headers: { Accept: acceptHeader, ...headers, Referer: referer } },
+                    { cookiePartition: { topLevelSite: location.origin }, headers: { Accept: acceptHeader, ...headers, Referer: referer } },
+                    { headers: { Accept: acceptHeader, ...headers, Referer: referer } }
+                ]
+                : [{ headers: { Referer: referer, ...headers } }];
+
+            return (async () => {
+                let lastError = new Error('下载失败');
+                for (const attempt of attempts) {
+                    if (signal && signal.aborted) throw makeAbortError();
+                    try {
+                        const res = await gmRequestWithTextFallback(url, { headers: attempt.headers, cookiePartition: attempt.cookiePartition, anonymous: false }, timeoutMs, signal);
+                        if (res.status >= 200 && res.status < 300) {
+                            if (res.bytes.byteLength === 0) {
+                                lastError = new Error('返回空字节');
+                                continue;
+                            }
+                            if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) {
+                                lastError = new Error('返回 HTML 登录页而非资源数据');
+                                continue;
+                            }
+                            return { buffer: res.buffer, mimeType: res.mimeType };
+                        }
+                        lastError = new Error(`HTTP ${res.status}`);
+                    } catch (err) {
+                        if (signal && signal.aborted) throw makeAbortError();
+                        lastError = err;
+                    }
+                }
+                throw lastError;
+            })();
         }
 
         async function processImageElement(imgElement, accessToken = null) {
@@ -3257,6 +3343,7 @@
             planGeminiAssetJobs,
             resolveMimeType,
             sniffMimeType,
+            extractGmResponseBytes,
             bytesToBase64,
             base64ToBytes,
             stripFilePointerPrefix,

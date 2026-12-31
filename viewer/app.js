@@ -606,11 +606,14 @@
         });
     }
 
-    function switchBranchRelative(conv, node, delta) {
+    function switchBranchRelative(conv, node, delta, wrapAround = true) {
         const ui = getConvUi(conv);
         const info = Adapters().getBranchInfo(conv, node, ui.branchSelection);
         if (!info || info.siblings.length < 2) return;
-        const nextIdx = (info.index + delta + info.siblings.length) % info.siblings.length;
+        const nextIdx = wrapAround
+            ? (info.index + delta + info.siblings.length) % info.siblings.length
+            : Math.min(info.siblings.length - 1, Math.max(0, info.index + delta));
+        if (nextIdx === info.index) return;
         const target = info.siblings[nextIdx];
 
         let offset = 0;
@@ -703,30 +706,197 @@
         persistSelectionSnapshot(conv);
     }
 
-    function makeBranchSwitcher(conv, node) {
+    const BRANCH_PREV_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>';
+    const BRANCH_NEXT_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>';
+
+    let branchWheelAccumY = 0;
+    let branchWheelAccumX = 0;
+    let branchWheelLastSwitchAt = 0;
+    let branchPopoverEl = null;
+    let branchPopoverTrigger = null;
+    let branchPopoverConvId = null;
+    let branchPopoverDocBound = false;
+
+    function closeBranchPopover() {
+        if (branchPopoverEl) branchPopoverEl.remove();
+        branchPopoverEl = null;
+        branchPopoverTrigger = null;
+        branchPopoverConvId = null;
+    }
+
+    function bindBranchPopoverGlobalEvents() {
+        if (branchPopoverDocBound || typeof document === 'undefined') return;
+        branchPopoverDocBound = true;
+        document.addEventListener('pointerdown', (e) => {
+            if (!branchPopoverEl) return;
+            if (branchPopoverEl.contains(e.target)) return;
+            if (branchPopoverTrigger && branchPopoverTrigger.contains && branchPopoverTrigger.contains(e.target)) return;
+            closeBranchPopover();
+        }, true);
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && branchPopoverEl) {
+                e.stopPropagation();
+                closeBranchPopover();
+            }
+        }, true);
+    }
+
+    function branchPreviewNode(conv, sib) {
+        const isVisibleMsg = (n) => n && !n.isHidden && !Adapters().PROCESS_KINDS.has(n.kind);
+        if (isVisibleMsg(sib)) return sib;
+        const queue = [sib];
+        const seen = new Set([sib.id]);
+        for (let qi = 0; qi < queue.length && qi < 80; qi++) {
+            const cur = queue[qi];
+            const kids = (cur.childIds || []).map((id) => conv.nodesById.get(id)).filter(Boolean);
+            for (const kid of kids) {
+                if (seen.has(kid.id)) continue;
+                seen.add(kid.id);
+                if (isVisibleMsg(kid)) {
+                    const txt = summaryOf(conv, kid);
+                    if (txt) return kid;
+                }
+                queue.push(kid);
+            }
+        }
+        return sib;
+    }
+
+    function openBranchPopover(conv, info, triggerEl) {
+        closeBranchPopover();
+        bindBranchPopoverGlobalEvents();
+        const pop = document.createElement('div');
+        pop.className = 'branch-popover';
+        pop.setAttribute('role', 'listbox');
+        pop.setAttribute('aria-label', '全部分支目录');
+        pop.style.cssText = 'position:fixed;width:320px;max-height:320px;overflow-y:auto;overflow-x:hidden;z-index:1500;';
+        pop.addEventListener('wheel', (e) => { e.stopPropagation(); }, { passive: true });
+        ['pointerdown', 'mousedown'].forEach((evName) => pop.addEventListener(evName, (e) => e.stopPropagation()));
+
+        let activeItem = null;
+        info.siblings.forEach((sib, i) => {
+            const item = document.createElement('div');
+            item.className = 'branch-popover-item' + (i === info.index ? ' active is-active' : '');
+            item.dataset.branchId = sib.id;
+            item.setAttribute('role', 'option');
+            item.setAttribute('aria-selected', String(i === info.index));
+            const head = document.createElement('div');
+            head.className = 'branch-pop-item-head';
+            const badge = document.createElement('span');
+            badge.className = 'branch-pop-item-badge';
+            badge.textContent = `分支 ${i + 1}`;
+            head.appendChild(badge);
+            const summaryNode = branchPreviewNode(conv, sib);
+            const metaStr = [
+                (sib.timestamp || summaryNode.timestamp) ? formatFullTime(sib.timestamp || summaryNode.timestamp).slice(5, 16) : '',
+                sib.modelSlug || summaryNode.modelSlug || conv.modelSlug || ''
+            ].filter(Boolean).join(' · ');
+            if (metaStr) {
+                const metaEl = document.createElement('span');
+                metaEl.className = 'branch-pop-item-meta';
+                metaEl.textContent = metaStr;
+                head.appendChild(metaEl);
+            }
+            const sumEl = document.createElement('div');
+            sumEl.className = 'branch-pop-item-summary';
+            const rawSum = summaryOf(conv, summaryNode) || summaryNode.rawText || '';
+            const cleanSum = String(rawSum).replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[`*_#~]/g, '').replace(/\s+/g, ' ').trim();
+            sumEl.textContent = cleanSum ? Array.from(cleanSum).slice(0, 70).join('') : '（无文本摘要）';
+            item.appendChild(head);
+            item.appendChild(sumEl);
+            item.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const parentKey = info.parentKey === Adapters().VIRTUAL_ROOT ? null : info.parentKey;
+                closeBranchPopover();
+                switchBranch(parentKey, sib.id);
+            });
+            pop.appendChild(item);
+            if (i === info.index) activeItem = item;
+        });
+
+        document.body.appendChild(pop);
+        branchPopoverEl = pop;
+        branchPopoverTrigger = triggerEl;
+        branchPopoverConvId = conv.id || conv.conversationId || null;
+        pop.dataset.convKey = String(branchPopoverConvId || '');
+        const rect = triggerEl.getBoundingClientRect();
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        const measuredH = Math.min(320, pop.getBoundingClientRect().height || 320);
+        const left = Math.max(8, Math.min(rect.left, vw - 328));
+        const belowTop = rect.bottom + 6;
+        const top = (belowTop + measuredH <= vh - 8)
+            ? belowTop
+            : Math.max(8, rect.top - measuredH - 6);
+        pop.style.left = Math.round(left) + 'px';
+        pop.style.top = Math.round(top) + 'px';
+        pop.dataset.placement = (belowTop + measuredH <= vh - 8) ? 'bottom' : 'top';
+        if (activeItem && typeof activeItem.scrollIntoView === 'function') {
+            try { activeItem.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+        }
+    }
+
+    function makeBranchSwitcher(conv, node, variant = 'row') {
         const ui = getConvUi(conv);
         const info = Adapters().getBranchInfo(conv, node, ui.branchSelection);
         if (!info || info.siblings.length < 2) return null;
+        const isDetail = variant === 'detail';
         const wrap = document.createElement('span');
-        wrap.className = 'row-branch';
-        wrap.addEventListener('click', (e) => e.stopPropagation());
+        wrap.className = 'row-branch' + (isDetail ? ' is-detail-branch' : '');
+        ['pointerdown', 'mousedown', 'click'].forEach((evName) => wrap.addEventListener(evName, (e) => e.stopPropagation()));
 
         const prev = document.createElement('button');
         prev.type = 'button';
-        prev.textContent = '<';
+        prev.innerHTML = BRANCH_PREV_SVG;
         prev.title = '上一个分支';
         prev.setAttribute('aria-label', '上一个分支');
         prev.addEventListener('click', (e) => { e.stopPropagation(); switchBranchRelative(conv, node, -1); });
 
         const label = document.createElement('span');
-        label.textContent = `${info.index + 1}/${info.siblings.length}`;
+        label.className = 'branch-index-trigger';
+        label.setAttribute('role', 'button');
+        label.setAttribute('tabindex', '0');
+        label.title = '点击查看全部分支目录（悬停滚轮也可切换）';
+        label.textContent = `${info.index + 1} / ${info.siblings.length} ▾`;
+        label.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (branchPopoverEl && branchPopoverTrigger === label) closeBranchPopover();
+            else openBranchPopover(conv, info, label);
+        });
+        label.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                e.preventDefault();
+                e.stopPropagation();
+                if (branchPopoverEl && branchPopoverTrigger === label) closeBranchPopover();
+                else openBranchPopover(conv, info, label);
+            }
+        });
 
         const next = document.createElement('button');
         next.type = 'button';
-        next.textContent = '>';
+        next.innerHTML = BRANCH_NEXT_SVG;
         next.title = '下一个分支';
         next.setAttribute('aria-label', '下一个分支');
         next.addEventListener('click', (e) => { e.stopPropagation(); switchBranchRelative(conv, node, 1); });
+
+        wrap.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const now = Date.now();
+            if (now - branchWheelLastSwitchAt > 250) { branchWheelAccumY = 0; branchWheelAccumX = 0; }
+            branchWheelAccumY += e.deltaY || 0;
+            branchWheelAccumX += e.deltaX || 0;
+            if (now - branchWheelLastSwitchAt < 65) return;
+            const sum = Math.abs(branchWheelAccumY) >= Math.abs(branchWheelAccumX) ? branchWheelAccumY : branchWheelAccumX;
+            if (!sum) return;
+            const dir = sum < 0 ? -1 : 1;
+            branchWheelAccumY = 0;
+            branchWheelAccumX = 0;
+            branchWheelLastSwitchAt = now;
+            switchBranchRelative(conv, node, dir, false);
+        }, { passive: false });
 
         wrap.appendChild(prev);
         wrap.appendChild(label);
@@ -828,7 +998,7 @@
         const badges = buildMarkBadges(conv, node.id);
         if (badges) row.appendChild(badges);
 
-        const bs = makeBranchSwitcher(conv, node);
+        const bs = makeBranchSwitcher(conv, node, 'row');
         if (bs) row.appendChild(bs);
 
         row.addEventListener('click', (e) => {
@@ -879,7 +1049,7 @@
 
         head.appendChild(buildMarkButtons(conv, node, false));
 
-        const bs = makeBranchSwitcher(conv, node);
+        const bs = makeBranchSwitcher(conv, node, 'row');
         if (bs) head.appendChild(bs);
         card.appendChild(head);
 
@@ -1051,7 +1221,7 @@
             m.textContent = mSlug;
             meta.appendChild(m);
         }
-        const bs = makeBranchSwitcher(conv, node);
+        const bs = makeBranchSwitcher(conv, node, 'detail');
         if (bs) meta.appendChild(bs);
         header.appendChild(meta);
 
@@ -1581,7 +1751,7 @@
         if (failedStatus && !embedded) {
             const metaEl = document.createElement('span');
             metaEl.className = 'attachment-meta attachment-meta-failed';
-            metaEl.textContent = '未离线内嵌（原链接可直接下载）';
+            metaEl.textContent = '未离线内嵌（' + rawError.slice(0, 42) + '）';
             const timeoutHint = /超时|timeout/i.test(rawError) ? '；请检查 Tampermonkey 跨域权限是否已允许' : '';
             metaEl.title = `具体错误：${rawError}${timeoutHint}`;
             head.appendChild(metaEl);
@@ -2283,7 +2453,7 @@
             const timeSpan = makeNodeTimeSpan(node);
             if (timeSpan) head.appendChild(timeSpan);
 
-            const bs = makeBranchSwitcher(conv, node);
+            const bs = makeBranchSwitcher(conv, node, 'detail');
             if (bs) head.appendChild(bs);
 
             const spacer = document.createElement('span');
@@ -2814,6 +2984,7 @@
                 return;
             }
 
+            markCodeWrapTarget(pre);
             wrap.appendChild(pre);
             const btn = doc.createElement('button');
             btn.type = 'button';
@@ -3025,13 +3196,13 @@
         const isOpen = Boolean(details.open);
         if (isOpen) {
             const { markdown, stats } = buildCurrentExport();
-            summary.textContent = `展开将导出的纯文本源码核对（当前 ${stats.floors} 条 · ${stats.charCount.toLocaleString()} 字）`;
+            summary.textContent = `展开预览将导出的 Markdown 文本（当前左侧已勾选 ${stats.floors} 条消息 · 共 ${stats.charCount.toLocaleString()} 字）`;
             $('export-preview-source').value = markdown;
         } else {
             const conv = currentConv();
             if (conv) {
                 const { stats } = buildCurrentExport();
-                summary.textContent = `展开将导出的纯文本源码核对（当前 ${stats.floors} 条 · ${stats.charCount.toLocaleString()} 字）`;
+                summary.textContent = `展开预览将导出的 Markdown 文本（当前左侧已勾选 ${stats.floors} 条消息 · 共 ${stats.charCount.toLocaleString()} 字）`;
             }
             $('export-preview-source').value = '';
         }
@@ -4293,6 +4464,7 @@
 
     function renderAll(opts = {}) {
         const conv = currentConv();
+        if (branchPopoverEl && branchPopoverConvId !== (conv && (conv.id || conv.conversationId || null))) closeBranchPopover();
         renderLeftHeader(conv);
         renderLeftList({ keepListScroll: Boolean(opts.keepListScroll) });
         renderReadingPane();

@@ -145,5 +145,12 @@ test('isMeaningfulMarkdown 拒绝纯标点/空壳', () => {
     assert.strictEqual(CN.isMeaningfulMarkdown('有内容'), true);
 });
 
+test('围栏代码块之外单反引号误包链接还原为标准 Markdown 链接，代码块内原样保留', () => {
+    const src = '参考这里：`[示例文档](https://example.com/docs?a=1)` 结束\n\n```markdown\n`[代码内不动](https://example.com/code)`\n```';
+    const out = CN.normalizeMarkdown(src);
+    assert.ok(out.includes('[示例文档](https://example.com/docs?a=1)') && !out.includes('`[示例文档]'), 'backtick-wrapped link unwrapped outside code');
+    assert.ok(out.includes('`[代码内不动](https://example.com/code)`'), 'fenced code content untouched');
+});
+
 console.log(`\nContentNormalizer tests: ${passed} passed, ${failed} failed`);
 if (failed) process.exitCode = 1;

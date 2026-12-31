@@ -131,7 +131,10 @@
                 if (close < 0) { output += line.slice(cursor, runEnd); cursor = runEnd; continue; }
                 output += line.slice(cursor, start);
                 const expressionPrefix = line.slice(line.lastIndexOf('{', start) + 1, start);
-                if (/\bString\.raw\s*$/.test(expressionPrefix)) output += line.slice(start, close + delimiter.length);
+                const inlineSpan = line.slice(start + delimiter.length, close);
+                const backtickLink = delimiter === '`' ? inlineSpan.match(/^\s*\[([^\]\n]+)\]\((https?:\/\/[^)\s`]+)\)\s*$/) : null;
+                if (backtickLink) output += `[${backtickLink[1]}](${backtickLink[2]})`;
+                else if (/\bString\.raw\s*$/.test(expressionPrefix)) output += line.slice(start, close + delimiter.length);
                 else output += stash(line.slice(start, close + delimiter.length));
                 cursor = close + delimiter.length;
             }
