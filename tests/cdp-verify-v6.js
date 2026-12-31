@@ -474,7 +474,7 @@ async function run() {
         })()`);
         await evalJs(gmClient, `() => {
             const sr = document.getElementById('chat-archive-controls').shadowRoot;
-            sr.getElementById('chat-archive-toggle').click();
+            const host = document.getElementById('chat-archive-controls'); host.dispatchEvent(new PointerEvent('pointerenter')); host.dispatchEvent(new MouseEvent('mouseenter'));
             const cb = sr.querySelector('[data-role="include-assets"]');
             if (!cb.checked) cb.click();
             return true;

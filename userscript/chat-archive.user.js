@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.0
+// @version      1.1.1
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -17,6 +17,8 @@
 // @connect      usercontent.google.com
 // @connect      googleusercontent.com
 // @connect      lh3.googleusercontent.com
+// @connect      lh3.google.com
+// @connect      accounts.google.com
 // @connect      gstatic.com
 // @connect      storage.googleapis.com
 // @connect      google.com
@@ -96,15 +98,51 @@
         return TEXT_EXTENSIONS.has(getExtension(filename));
     }
 
+    function toUint8Bytes(bytes) {
+        if (!bytes) return null;
+        if (bytes instanceof Uint8Array) return bytes;
+        if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (typeof bytes.byteLength === 'number') return new Uint8Array(bytes.buffer || bytes);
+        return null;
+    }
+
     function sniffMimeType(bytes) {
-        if (!bytes || bytes.length < 4) return '';
-        if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
-        if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-        if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
-        if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
-            bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
-        if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) return 'application/pdf';
+        const u8 = toUint8Bytes(bytes);
+        if (!u8 || u8.length < 4) return '';
+        if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) return 'image/png';
+        if (u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) return 'image/jpeg';
+        if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) return 'image/gif';
+        if (u8.length >= 12 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+            u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) return 'image/webp';
+        if (u8[0] === 0x42 && u8[1] === 0x4d) return 'image/bmp';
+        if (u8[0] === 0x00 && u8[1] === 0x00 && u8[2] === 0x01 && u8[3] === 0x00) return 'image/x-icon';
+        if (u8[0] === 0x25 && u8[1] === 0x50 && u8[2] === 0x44 && u8[3] === 0x46) return 'application/pdf';
+        let head = '';
+        for (let i = 0; i < Math.min(u8.length, 256); i++) head += String.fromCharCode(u8[i]);
+        if (/^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(head)) return 'image/svg+xml';
         return '';
+    }
+
+    function validateDownloadedAssetBytes(bytes, headerMime = '', job = {}) {
+        const u8 = toUint8Bytes(bytes);
+        if (!u8 || u8.byteLength === 0) throw new Error('下载内容为空');
+        const cleanHeader = String(headerMime || '').split(';')[0].trim().toLowerCase();
+        let headText = '';
+        for (let i = 0; i < Math.min(u8.length, 256); i++) headText += String.fromCharCode(u8[i]);
+        const lowerHead = headText.toLowerCase();
+        const looksHtml = lowerHead.includes('<!doctype html') || lowerHead.includes('<html');
+        const expectImage = Boolean(job && (job.isImage || String(job.mime || job.mimeType || '').toLowerCase().startsWith('image/')));
+        const expectedHtml = String(job?.mime || '').toLowerCase().includes('html') || /\.html?$/i.test(String(job?.filename || ''));
+        if (!expectedHtml && (cleanHeader === 'text/html' || looksHtml)) {
+            throw new Error('候选地址返回 HTML 页面而非资源文件（可能跳转登录页）');
+        }
+        if (expectImage) {
+            const magic = sniffMimeType(u8);
+            if (!magic || !magic.startsWith('image/')) {
+                throw new Error(`图片魔数校验失败（header=${cleanHeader || 'unknown'}, sniff=${magic || 'unknown'}）`);
+            }
+        }
+        return true;
     }
 
     function resolveMimeType(headerMime, bytes, filename) {
@@ -545,6 +583,7 @@
 
     function normalizeLh3OriginalUrl(url) {
         if (typeof url !== 'string') return '';
+        if (!/^https:\/\/lh3\.googleusercontent\.com\//i.test(url)) return url;
         return url.replace(/=(?:s\d+|w\d+(?:-h\d+)?(?:-[a-zA-Z0-9_-]+)?|h\d+)$/i, '=s0');
     }
 
@@ -555,7 +594,7 @@
             node[1] === 1 &&
             typeof node[2] === 'string' &&
             typeof node[3] === 'string' &&
-            node[3].startsWith('https://lh3.googleusercontent.com/') &&
+            /^https:\/\/lh3\.google(?:usercontent)?\.com\//i.test(node[3]) &&
             typeof node[11] === 'string' &&
             node[11].startsWith('image/');
     }
@@ -572,7 +611,7 @@
                 if (!seenUrls.has(pick[3]) && !seenNames.has(pick[2])) {
                     seenUrls.add(pick[3]);
                     seenNames.add(pick[2]);
-                    out.push({ filename: pick[2] || 'generated.png', url: normalizeLh3OriginalUrl(pick[3]), mime: pick[11] });
+                    out.push({ filename: pick[2] || 'generated.png', url: normalizeLh3OriginalUrl(pick[3]), rawUrl: pick[3], mime: pick[11] });
                 }
                 return;
             }
@@ -595,11 +634,18 @@
             const filename = typeof A[2] === 'string' && A[2] ? A[2] : 'attachment';
             const mime = typeof A[11] === 'string' ? A[11] : '';
             if (typeCode === 1) {
-                if (typeof A[3] === 'string' && A[3]) {
+                const rawA3 = typeof A[3] === 'string' && A[3] ? (A[3].startsWith('/') ? `${originBase}${A[3]}` : A[3]) : '';
+                const rawDl = typeof A?.[7]?.[1] === 'string' && A[7][1]
+                    ? (A[7][1].startsWith('/') ? `${originBase}${A[7][1]}` : A[7][1])
+                    : '';
+                if (rawA3 || rawDl) {
                     out.push({
                         filename,
                         mime: mime || 'image/png',
-                        url: normalizeLh3OriginalUrl(A[3]),
+                        url: rawA3 ? normalizeLh3OriginalUrl(rawA3) : rawDl,
+                        rawUrl: rawA3,
+                        downloadUrl: rawDl,
+                        typeCode,
                         origin: 'user_upload',
                         isImage: true
                     });
@@ -688,6 +734,9 @@
                 byUrl.set(job.url, {
                     kind: 'url',
                     url: job.url,
+                    rawUrl: job.rawUrl || job.url,
+                    downloadUrl: job.downloadUrl || '',
+                    typeCode: job.typeCode,
                     filename: job.filename || 'attachment',
                     mime: job.mime || '',
                     origin: job.origin || 'user_upload',
@@ -705,6 +754,7 @@
             job.isImage = isImageAssetJob(job);
             allJobs.push(job);
         }
+        attachGeminiCandidateUrls(allJobs, { originBase });
 
         if (modeOrBool === false) return { jobs: [], pendingAssets: {}, allJobs };
 
@@ -721,6 +771,124 @@
             }
         }
         return { jobs, pendingAssets, allJobs };
+    }
+
+    function lh3S0FallbackVariant(url) {
+        if (typeof url !== 'string' || !/^https:\/\/lh3\.google(?:usercontent)?\.com\//i.test(url)) return '';
+        if (url.includes('?')) return '';
+        if (/=[^=/]+$/.test(url)) return url.replace(/=[^=/]+$/, '=s0');
+        return `${url}=s0`;
+    }
+
+    function buildGeminiCandidateUrls(job, env = {}) {
+        const originBase = env.originBase || (typeof location !== 'undefined' ? location.origin : 'https://gemini.google.com');
+        const pathname = env.pathname !== undefined
+            ? env.pathname
+            : (typeof location !== 'undefined' ? location.pathname : '');
+        const loc = pathname ? parseGeminiLocation(pathname) : null;
+        const accountPrefix = env.accountPrefix !== undefined ? env.accountPrefix : (loc ? loc.accountPrefix : '');
+        const acctMatch = String(accountPrefix || '').match(/^\/u\/(\d+)$/i);
+        const acctNum = acctMatch ? acctMatch[1] : '';
+
+        const out = [];
+        const push = (u) => {
+            if (typeof u !== 'string') return;
+            let full = u;
+            if (full.startsWith('/')) full = `${originBase}${full}`;
+            if (/^https?:\/\//i.test(full) && !out.includes(full)) out.push(full);
+        };
+        const addAccountVariants = (u) => {
+            if (!acctNum || typeof u !== 'string' || !u) return;
+            try {
+                const parsed = new URL(u);
+                if (parsed.hostname.toLowerCase() === 'lh3.google.com' && !/^\/u\/\d+\//i.test(parsed.pathname)) {
+                    push(`https://lh3.google.com/u/${acctNum}${parsed.pathname}${parsed.search}`);
+                }
+                if (parsed.hostname.toLowerCase() === 'contribution.usercontent.google.com' && !parsed.searchParams.has('authuser')) {
+                    parsed.searchParams.set('authuser', acctNum);
+                    push(parsed.toString());
+                }
+            } catch (_) {}
+        };
+
+        // 1. Live rendered DOM image URL first (most reliable signed/session URL).
+        push(env.domUrl);
+
+        // 2. Multi-account variants for base URLs and raw URLs.
+        const basePool = [job.url, job.rawUrl, env.domUrl].filter(Boolean);
+        for (const u of basePool) addAccountVariants(u);
+
+        // 3. Raw unmodified A[3] + normalized lh3 variant (+ =s0 fallback variant).
+        push(job.rawUrl);
+        push(normalizeLh3OriginalUrl(job.rawUrl || job.url));
+        push(job.url);
+        push(lh3S0FallbackVariant(job.rawUrl || job.url));
+
+        // 4. Download fallback A[7][1] (plus account variant of it) and relative A[3] resolved.
+        push(job.downloadUrl);
+        addAccountVariants(job.downloadUrl);
+        return out;
+    }
+
+    function collectGeminiDomImageHints(doc) {
+        const hints = [];
+        if (!doc || typeof doc.querySelectorAll !== 'function') return hints;
+        const root = doc.querySelector('main') || doc.querySelector('chat-window') || doc;
+        for (const img of root.querySelectorAll('img[src^="https://lh3.google"]')) {
+            const url = img.currentSrc || img.src || img.getAttribute('src') || '';
+            if (!/^https:\/\/lh3\.google/i.test(url)) continue;
+            const alt = String(img.getAttribute('alt') || '').trim();
+            let ariaName = '';
+            const holder = (typeof img.closest === 'function' && img.closest('button')) ||
+                (img.parentElement && typeof img.parentElement.querySelector === 'function' ? img.parentElement.querySelector('button[aria-label]') : null) ||
+                (img.parentElement && img.parentElement.parentElement && typeof img.parentElement.parentElement.querySelector === 'function' ? img.parentElement.parentElement.querySelector('button[aria-label]') : null);
+            if (holder) ariaName = String(holder.getAttribute('aria-label') || '').trim();
+            hints.push({ url, alt, ariaName });
+        }
+        return hints;
+    }
+
+    function geminiLh3BasePath(url) {
+        try {
+            const u = new URL(url);
+            const p = u.pathname.replace(/^\/u\/\d+(?=\/)/i, '').replace(/=[^=]+$/, '');
+            return `${u.hostname.toLowerCase()}${p}`;
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function matchGeminiDomImageUrl(job, hints) {
+        if (!Array.isArray(hints) || !hints.length) return '';
+        const jobPaths = [job.rawUrl, job.url, ...(job.candidateUrls || [])].map(geminiLh3BasePath).filter(Boolean);
+        for (const h of hints) {
+            const hp = geminiLh3BasePath(h.url);
+            if (hp && jobPaths.some((jp) => jp === hp || jp.endsWith(hp.slice(hp.indexOf('.com') + 4)) || hp.endsWith(jp.slice(jp.indexOf('.com') + 4)))) return h.url;
+        }
+        const fname = String(job.filename || '').trim();
+        if (fname && fname !== 'attachment') {
+            for (const h of hints) {
+                if (h.alt === fname || h.ariaName === fname || (h.ariaName && h.ariaName.includes(fname))) return h.url;
+            }
+        }
+        return '';
+    }
+
+    function attachGeminiCandidateUrls(allJobs, env = {}) {
+        for (const job of allJobs || []) {
+            const mergedEnv = { ...env };
+            if (!mergedEnv.domUrl && env.domHints) mergedEnv.domUrl = matchGeminiDomImageUrl(job, env.domHints);
+            job.candidateUrls = buildGeminiCandidateUrls(job, mergedEnv);
+        }
+    }
+
+    function isGeminiAssetHostUrl(u) {
+        try {
+            const h = new URL(u).hostname.toLowerCase();
+            return h === 'google.com' || h.endsWith('.google.com') || h === 'googleusercontent.com' || h.endsWith('.googleusercontent.com');
+        } catch (_) {
+            return false;
+        }
     }
 
     function isGenericGeminiTitle(text) {
@@ -760,23 +928,21 @@
     }
 
     const DOCK_MODES = ['composer-right', 'composer-left', 'screen-right'];
-    const EAR_WIDTH = 34;
-    const EAR_HEIGHT = 34;
+    const EAR_WIDTH = 32;
+    const EAR_HEIGHT = 32;
 
     function computeDockLayout(opts = {}) {
         const requested = DOCK_MODES.includes(opts.dockMode) ? opts.dockMode : 'composer-right';
         const vw = Number.isFinite(opts.vw) && opts.vw > 0 ? opts.vw : 1280;
         const vh = Number.isFinite(opts.vh) && opts.vh > 0 ? opts.vh : 800;
-        const rightLimit = Number.isFinite(opts.rightLimit) ? opts.rightLimit : vw - 8;
-        const leftLimit = Number.isFinite(opts.leftLimit) ? opts.leftLimit : 0;
         const anchor = opts.anchor || null;
         const fr = anchor && anchor.formRect;
         let effective = requested;
 
         if (requested === 'composer-right') {
-            if (!fr || (rightLimit - fr.right) < 26) effective = 'screen-right';
+            if (!fr || (vw - fr.right) < 46) effective = 'screen-right';
         } else if (requested === 'composer-left') {
-            if (!fr || (fr.left - leftLimit) < 26) effective = 'screen-right';
+            if (!fr || fr.left < 46) effective = 'screen-right';
         }
 
         if (effective === 'screen-right') {
@@ -788,39 +954,40 @@
                 width: EAR_WIDTH,
                 height: EAR_HEIGHT,
                 radiusSide: 'left',
-                idleTransform: 'translateX(14px)',
+                idleTransform: 'translateX(10px)',
                 panelDir: 'left',
                 panelVdir: 'above'
             };
         }
 
-        const anchorY = Number.isFinite(anchor.anchorY) ? anchor.anchorY : (fr.bottom - 24);
-        const top = Math.min(Math.max(8, Math.round(anchorY - EAR_HEIGHT / 2)), Math.max(8, Math.round(vh) - EAR_HEIGHT - 8));
+        const rawTop = fr.height <= 68
+            ? Math.round(fr.top + (fr.height - EAR_HEIGHT) / 2)
+            : Math.round(fr.bottom - 12 - EAR_HEIGHT);
+        const top = Math.min(Math.max(8, rawTop), Math.max(8, Math.round(vh) - EAR_HEIGHT - 8));
         if (effective === 'composer-left') {
-            const left = Math.round(fr.left) - EAR_WIDTH;
             return {
                 effectiveMode: effective,
-                left,
+                left: Math.round(fr.left - EAR_WIDTH - 10),
                 top,
                 width: EAR_WIDTH,
                 height: EAR_HEIGHT,
-                radiusSide: 'left',
-                idleTransform: 'translateX(13px)',
+                radiusSide: 'circle',
+                idleTransform: 'translateX(0)',
                 panelDir: 'left',
                 panelVdir: 'above'
             };
         }
 
-        const left = Math.round(fr.right);
-        const panelDir = (vw - left >= 228) ? 'right' : 'left';
+        const left = Math.round(fr.right + 10);
+        const panelDir = (left + 212 <= vw - 8) ? 'right' : 'left';
         return {
             effectiveMode: effective,
             left,
             top,
             width: EAR_WIDTH,
             height: EAR_HEIGHT,
-            radiusSide: 'right',
-            idleTransform: 'translateX(-13px)',
+            radiusSide: 'circle',
+            idleTransform: 'translateX(0)',
             panelDir,
             panelVdir: 'above'
         };
@@ -1232,6 +1399,35 @@
             }
         };
 
+        function normalizeGmResponsePayload(response, responseHeaders, responseMime = '') {
+            const headerMatch = String(responseHeaders || '').match(/content-type\s*:\s*([^\r\n;]+)/i);
+            const headerMime = headerMatch ? headerMatch[1].trim() : '';
+            const fallbackMime = responseMime || headerMime || '';
+            const pack = (buffer, mimeType) => ({ buffer, mimeType: mimeType || fallbackMime });
+            if (!response) return Promise.resolve(pack(new ArrayBuffer(0), fallbackMime));
+            if (response instanceof ArrayBuffer || Object.prototype.toString.call(response) === '[object ArrayBuffer]') {
+                return Promise.resolve(pack(response, headerMime));
+            }
+            if (ArrayBuffer.isView(response)) {
+                return Promise.resolve(pack(response.buffer.slice(response.byteOffset, response.byteOffset + response.byteLength), headerMime));
+            }
+            if (typeof response.arrayBuffer === 'function') {
+                return Promise.resolve(response.arrayBuffer()).then((buf) => pack(buf, response.type || headerMime));
+            }
+            if (typeof response === 'string') {
+                return Promise.resolve(pack(new TextEncoder().encode(response).buffer, headerMime || 'text/plain'));
+            }
+            if (typeof Blob !== 'undefined' && response instanceof Blob && typeof FileReader === 'function') {
+                return new Promise((resolve, reject) => {
+                    const fr = new FileReader();
+                    fr.onload = () => resolve(pack(fr.result, response.type || headerMime));
+                    fr.onerror = () => reject(new Error('GM 响应读取失败'));
+                    fr.readAsArrayBuffer(response);
+                });
+            }
+            return Promise.reject(new Error('不支持的 GM 响应类型'));
+        }
+
         function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null) {
             return new Promise((resolve, reject) => {
                 if (signal && signal.aborted) { reject(makeAbortError()); return; }
@@ -1239,6 +1435,7 @@
                 let timer = null;
                 let reqHandle = null;
                 let fbCtrl = null;
+                const mergedHeaders = { Referer: `${location.origin}/`, ...headers };
                 const cleanup = () => {
                     if (timer) clearTimeout(timer);
                     if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
@@ -1254,9 +1451,9 @@
                 if (typeof GM_xmlhttpRequest === 'undefined') {
                     fbCtrl = new AbortController();
                     timer = setTimeout(() => { try { fbCtrl.abort(); } catch (_) {} finish(reject, new Error('下载超时')); }, timeoutMs);
-                    pageFetch(url, { headers, credentials: 'include', signal: fbCtrl.signal })
-                        .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
-                        .then((b) => finish(resolve, b), (err) => finish(reject, (signal && signal.aborted) ? makeAbortError() : err));
+                    pageFetch(url, { headers: mergedHeaders, credentials: 'include', signal: fbCtrl.signal })
+                        .then((r) => (r.ok ? r.arrayBuffer().then((buf) => ({ buffer: buf, mimeType: r.headers.get('content-type') || '' })) : Promise.reject(new Error(`HTTP ${r.status}`))))
+                        .then((res) => finish(resolve, res), (err) => finish(reject, (signal && signal.aborted) ? makeAbortError() : err));
                     return;
                 }
 
@@ -1269,13 +1466,17 @@
                 reqHandle = GM_xmlhttpRequest({
                     method: 'GET',
                     url,
-                    headers,
-                    responseType: 'blob',
+                    headers: mergedHeaders,
+                    responseType: 'arraybuffer',
                     anonymous: false,
                     timeout: timeoutMs,
                     onload: (r) => {
-                        if (r.status >= 200 && r.status < 300) finish(resolve, r.response);
-                        else finish(reject, new Error(`HTTP ${r.status}`));
+                        if (r.status >= 200 && r.status < 300) {
+                            normalizeGmResponsePayload(r.response, r.responseHeaders, r.response && r.response.type)
+                                .then((res) => finish(resolve, res), (err) => finish(reject, err));
+                        } else {
+                            finish(reject, new Error(`HTTP ${r.status}`));
+                        }
                     },
                     onerror: (e) => finish(reject, new Error(e?.statusText || 'Network error')),
                     ontimeout: () => finish(reject, new Error(`下载超时（${Math.round(timeoutMs / 1000)} 秒）`)),
@@ -1304,7 +1505,10 @@
                     if ((url.includes('backend-api') || url.includes('/backend-api/files/')) && accessToken) {
                         headers['Authorization'] = `Bearer ${accessToken}`;
                     }
-                    blob = await fetchViaGM(url, headers, 45000);
+                    const gmRes = await fetchViaGM(url, headers, 45000);
+                    const gmBytes = toUint8Bytes(gmRes.buffer) || new Uint8Array(0);
+                    const gmMime = resolveMimeType(gmRes.mimeType, gmBytes, url);
+                    return { type: 'image', format: gmMime, size: gmBytes.byteLength, data: bytesToBase64(gmBytes), original_src: url };
                 }
                 const base64Data = await Utils.blobToBase64(blob);
                 const bytes = base64ToBytes(base64Data);
@@ -1380,8 +1584,69 @@
                     if (signal) signal.removeEventListener('abort', onAbort);
                 }
             }
-            const blob = await fetchViaGM(url, {}, timeoutMs, signal);
-            return { buffer: await blob.arrayBuffer(), mimeType: blob.type || '' };
+            const gmRes = await fetchViaGM(url, {}, timeoutMs, signal);
+            if (gmRes && gmRes.buffer) return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || '' };
+            return { buffer: await gmRes.arrayBuffer(), mimeType: gmRes.type || '' };
+        }
+
+        function fetchPageWithLocalTimeout(url, timeoutMs, outerSignal) {
+            const ctrl = new AbortController();
+            const onOuterAbort = () => { try { ctrl.abort(); } catch (_) {} };
+            if (outerSignal) {
+                if (outerSignal.aborted) ctrl.abort();
+                else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+            }
+            let timer = null;
+            const timeoutPromise = new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    try { ctrl.abort(); } catch (_) {}
+                    reject(new Error(`页内拉取超时（${timeoutMs}ms）`));
+                }, timeoutMs);
+            });
+            const work = (async () => {
+                const resp = await pageFetch(url, { credentials: 'include', signal: ctrl.signal });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const buffer = await resp.arrayBuffer();
+                return { buffer, mimeType: (resp.headers && resp.headers.get('content-type')) || '' };
+            })();
+            return Promise.race([work, timeoutPromise]).finally(() => {
+                clearTimeout(timer);
+                if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+            });
+        }
+
+        async function downloadJobWithFallbacks(job, signal = null) {
+            const urls = [];
+            for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
+                if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
+            }
+            const useGeminiDualChannel = job.candidateUrls || urls.some(isGeminiAssetHostUrl);
+            if (!useGeminiDualChannel) {
+                return downloadUrlToBuffer(job.url, null, ASSET_TIMEOUT_MS, signal);
+            }
+            let lastErr = new Error('无可用下载地址');
+            for (const candidateUrl of urls) {
+                if (signal && signal.aborted) throw makeAbortError();
+                // Channel 1: in-page same-site fetch reusing first-party cookies/proxy/cache (5s cap).
+                try {
+                    const res = await fetchPageWithLocalTimeout(candidateUrl, 5000, signal);
+                    validateDownloadedAssetBytes(res.buffer, res.mimeType, job);
+                    return { ...res, mimeType: res.mimeType || sniffMimeType(res.buffer) || job.mime || '' };
+                } catch (err) {
+                    if (signal && signal.aborted) throw makeAbortError();
+                    lastErr = err;
+                }
+                // Channel 2: GM_xmlhttpRequest arraybuffer with cookies (12s per candidate).
+                try {
+                    const gmRes = await fetchViaGM(candidateUrl, { Referer: `${location.origin}/` }, 12000, signal);
+                    validateDownloadedAssetBytes(gmRes.buffer, gmRes.mimeType, job);
+                    return { ...gmRes, mimeType: gmRes.mimeType || sniffMimeType(gmRes.buffer) || job.mime || '' };
+                } catch (err) {
+                    if (signal && signal.aborted) throw makeAbortError();
+                    lastErr = err;
+                }
+            }
+            throw lastErr;
         }
 
         function filenameFromUrl(url, fallbackMime) {
@@ -1899,12 +2164,18 @@
             const { rawPages, warnings, loc, allTurnsOldestFirst } = await fetchGeminiRawPages({ signal }, progress);
             const assetStore = new AssetStore({ warnings });
             if (includeAssets) {
-                const { jobs } = planGeminiAssetJobs(allTurnsOldestFirst, true, location.origin, warnings);
+                const planned = planGeminiAssetJobs(allTurnsOldestFirst, true, location.origin, warnings);
+                const jobs = planned.jobs;
+                attachGeminiCandidateUrls(planned.allJobs, {
+                    originBase: location.origin,
+                    accountPrefix: loc.accountPrefix,
+                    domHints: collectGeminiDomImageHints(document)
+                });
                 let done = 0;
                 progress(`正在下载图片与附件 (0/${jobs.length})…`, 50);
                 await mapWithConcurrency(jobs, CONCURRENCY, async (job) => {
                     try {
-                        const downloaded = await downloadUrlToBuffer(job.url, null, ASSET_TIMEOUT_MS, signal);
+                        const downloaded = await downloadJobWithFallbacks(job, signal);
                         assetStore.addFromBytes(downloaded.buffer, {
                             filename: job.filename,
                             mimeType: downloaded.mimeType || job.mime,
@@ -1937,6 +2208,11 @@
             const mode = resolveAssetMode({ assetMode, includeAssets }, 'all');
             const { rawPages, warnings, loc, allTurnsOldestFirst } = await fetchGeminiRawPages({ signal }, progress);
             const planned = planGeminiAssetJobs(allTurnsOldestFirst, mode, location.origin, warnings);
+            attachGeminiCandidateUrls(planned.allJobs, {
+                originBase: location.origin,
+                accountPrefix: loc.accountPrefix,
+                domHints: collectGeminiDomImageHints(document)
+            });
             const archive = buildGeminiArchiveObject(rawPages, allTurnsOldestFirst, loc, warnings, planned.pendingAssets);
             progress(`文字数据已读取（${allTurnsOldestFirst.length} 轮）`, 50);
             return { archive, jobs: planned.jobs, allJobs: planned.allJobs };
@@ -2037,7 +2313,7 @@
                         ...commonMeta, mimeType: downloaded.mimeType || meta.mime_type || '', url: meta.download_url
                     });
                 }
-                const downloaded = await downloadUrlToBuffer(job.url, null, ASSET_TIMEOUT_MS, signal);
+                const downloaded = await downloadJobWithFallbacks(job, signal);
                 return buildEmbeddedAssetRecord(downloaded.buffer, { ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: job.url });
             } catch (err) {
                 if (isAbortError(err) || (signal && signal.aborted)) return null;
@@ -2077,13 +2353,13 @@
         const SHADOW_CSS = `
             :host {
                 all: initial;
-                position: fixed; width: 34px; height: 34px; z-index: 2147483647; display: block;
+                position: fixed; width: 32px; height: 32px; z-index: 2147483647; display: block;
                 font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
                 --ca-accent: #10a37f; --ca-accent-hover: #0d8c6d;
                 --ca-bg: #f7f6f2; --ca-panel: #ffffff; --ca-text: #23262b; --ca-muted: #5c6270;
                 --ca-border: #e1dfd8; --ca-input-bg: #ffffff; --ca-sub-bg: #f3f2ee; --ca-status-bg: #f5f4f0;
                 --ca-error-text: #b42318; --ca-error-bg: rgba(217, 45, 32, 0.09);
-                --ca-ear-bg: rgba(244, 245, 248, 0.95); --ca-ear-border: rgba(0, 0, 0, 0.12); --ca-ear-fg: #4b5563;
+                --ca-ear-bg: rgba(0, 0, 0, 0.035); --ca-ear-border: rgba(0, 0, 0, 0.09); --ca-ear-fg: #4b5563;
             }
             :host(.ca-gemini) { --ca-accent: #1a73e8; --ca-accent-hover: #1559b8; }
             :host(.ca-dark) {
@@ -2091,32 +2367,49 @@
                 --ca-bg: #222327; --ca-panel: #2a2b30; --ca-text: #e9e7e2; --ca-muted: #a5a29a;
                 --ca-border: #3b3d44; --ca-input-bg: #1d1e22; --ca-sub-bg: #303138; --ca-status-bg: #1e1f24;
                 --ca-error-text: #f39a90; --ca-error-bg: rgba(240, 95, 82, 0.14);
-                --ca-ear-bg: rgba(38, 40, 45, 0.9); --ca-ear-border: rgba(255, 255, 255, 0.11); --ca-ear-fg: #d4d6dc;
+                --ca-ear-bg: rgba(255, 255, 255, 0.045); --ca-ear-border: rgba(255, 255, 255, 0.09); --ca-ear-fg: #d4d6dc;
             }
             :host(.ca-dark.ca-gemini) { --ca-accent: #669df6; --ca-accent-hover: #82b2f8; }
             *, *::before, *::after { box-sizing: border-box; }
             [hidden] { display: none !important; }
-            .ca-wrap { position: relative; width: 34px; height: 34px; overflow: visible; }
-            .ca-ear-clip { position: relative; width: 34px; height: 34px; overflow: hidden; }
+            .ca-wrap { position: relative; width: 32px; height: 32px; overflow: visible; }
+            .ca-ear-clip { position: relative; width: 32px; height: 32px; overflow: visible; }
             #chat-archive-toggle {
-                position: absolute; top: 1px; left: 0; width: 32px; height: 32px; padding: 0;
-                border-radius: 0 9px 9px 0; background: var(--ca-ear-bg); color: var(--ca-ear-fg);
-                border: 1px solid var(--ca-ear-border); border-left: none;
-                opacity: 0.52; transform: translateX(-13px);
-                box-shadow: 0 1px 4px rgba(0,0,0,0.10);
+                position: absolute; top: 0; left: 0; width: 32px; height: 32px; padding: 0;
+                border-radius: 50%; background: var(--ca-ear-bg); color: var(--ca-ear-fg);
+                border: 1px solid var(--ca-ear-border);
+                opacity: 1; transform: translateX(0);
+                box-shadow: none;
                 display: flex; align-items: center; justify-content: center;
                 cursor: pointer; user-select: none; z-index: 2;
-                transition: transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1), background 0.15s ease;
+                transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1), background 160ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 160ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 160ms cubic-bezier(0.2, 0.8, 0.2, 1), color 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
             }
-            :host([data-dock-mode="composer-left"]) #chat-archive-toggle,
+            #chat-archive-toggle svg { opacity: 0.52; transition: opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1); }
             :host([data-dock-mode="screen-right"]) #chat-archive-toggle {
-                border-radius: 9px 0 0 9px; border-left: 1px solid var(--ca-ear-border); border-right: none;
+                border-radius: 16px 0 0 16px; border-right: none; transform: translateX(10px);
+                background: rgba(255, 255, 255, 0.86); border-color: rgba(0, 0, 0, 0.10);
             }
-            :host([data-dock-mode="composer-left"]) #chat-archive-toggle { transform: translateX(13px); }
-            :host([data-dock-mode="screen-right"]) #chat-archive-toggle { transform: translateX(14px); }
+            :host(.ca-dark[data-dock-mode="screen-right"]) #chat-archive-toggle {
+                background: rgba(40, 42, 48, 0.88); border-color: rgba(255, 255, 255, 0.10);
+            }
+            :host([data-dock-mode="screen-right"]:hover) #chat-archive-toggle,
+            :host([data-dock-mode="screen-right"].chat-archive-open) #chat-archive-toggle {
+                transform: translateX(0); opacity: 1; background: var(--ca-panel);
+                border-color: var(--ca-border); color: var(--ca-accent); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+            }
             :host(:hover) #chat-archive-toggle,
             :host(.chat-archive-open) #chat-archive-toggle,
-            :host(.ca-collecting) #chat-archive-toggle { transform: translateX(0); opacity: 1; }
+            :host(.ca-collecting) #chat-archive-toggle {
+                transform: translateX(0); opacity: 1; background: var(--ca-panel);
+                border-color: var(--ca-border); color: var(--ca-accent); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+            }
+            :host(:hover) #chat-archive-toggle svg,
+            :host(.chat-archive-open) #chat-archive-toggle svg,
+            :host(.ca-collecting) #chat-archive-toggle svg,
+            :host([data-dock-mode="screen-right"]:hover) #chat-archive-toggle svg,
+            :host([data-dock-mode="screen-right"].chat-archive-open) #chat-archive-toggle svg { opacity: 1; }
+            #chat-archive-toggle:active { transform: scale(0.95); }
+            :host([data-dock-mode="screen-right"]) #chat-archive-toggle:active { transform: translateX(0) scale(0.95); }
             :host(.ca-collecting) #chat-archive-toggle::after {
                 content: ''; position: absolute; inset: 2px; border-radius: 50%;
                 border: 1.5px solid transparent; border-top-color: var(--ca-ear-fg);
@@ -2197,6 +2490,7 @@
         let dockRafId = 0;
         let hoverOpenTimer = null;
         let hoverCloseTimer = null;
+        let hostPointerInside = false;
         let statusHideTimer = null;
         let statusVisibleUntil = 0;
         let lastStatusIsError = false;
@@ -2224,7 +2518,9 @@
             activeHost.dataset.dockRadius = layout.radiusSide;
             activeHost.style.left = layout.left + 'px';
             activeHost.style.top = layout.top + 'px';
-            activeHost.style.right = layout.effectiveMode === 'screen-right' ? '0px' : 'auto';
+            activeHost.style.right = 'auto';
+            activeHost.style.width = layout.width + 'px';
+            activeHost.style.height = layout.height + 'px';
             const panelEl = activeShadowRoot && activeShadowRoot.querySelector('#chat-archive-panel');
             if (panelEl) {
                 panelEl.dataset.dir = layout.panelDir;
@@ -2257,6 +2553,8 @@
         function canAutoClosePanel() {
             if (State.isPanelPinned) return false;
             if (collectAbortCtrl || pendingReadyArchive) return false;
+            const adv = activeShadowRoot && activeShadowRoot.querySelector('[data-role="advanced-details"]');
+            if (adv && adv.open) return false;
             const ae = activeShadowRoot && activeShadowRoot.activeElement;
             if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return false;
             return true;
@@ -2548,7 +2846,6 @@
             const s = activeTwoStage;
             if (!s || !event || event.data?.type !== 'LOOMINARY_RETRY_ASSET') return;
             if (event.origin !== s.targetOrigin) return;
-            if (event.source && event.source !== s.viewerWin) return;
             if (event.data.sessionId !== s.sessionId) return;
             const assetId = String(event.data.assetId || '');
             const job = s.jobsByAssetId.get(assetId);
@@ -2556,8 +2853,9 @@
             s.retrying.add(assetId);
             const sendRetryResult = (record) => {
                 try {
-                    if (s.viewerWin && !s.viewerWin.closed) {
-                        s.viewerWin.postMessage({
+                    const dest = (s.viewerWin && !s.viewerWin.closed) ? s.viewerWin : event.source;
+                    if (dest && typeof dest.postMessage === 'function') {
+                        dest.postMessage({
                             type: 'LOOMINARY_ASSET_UPDATE',
                             sessionId: s.sessionId,
                             updates: [{ assetId, record }],
@@ -2573,11 +2871,25 @@
                     s.archive.assets[assetId] = record;
                     sendRetryResult(record);
                 }
+            } catch (err) {
+                const failedRecord = buildFailedAssetRecord({
+                    filename: job.filename,
+                    mimeType: job.mime,
+                    origin: job.origin,
+                    url: job.url || '',
+                    messageRefs: job.messageRefs,
+                    error: formatErrorMessage(err)
+                });
+                sendRetryResult(failedRecord);
             } finally {
                 s.retrying.delete(assetId);
             }
         }
-        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        const openerWinForRetry = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
+        if (openerWinForRetry && typeof openerWinForRetry.addEventListener === 'function') {
+            openerWinForRetry.addEventListener('message', (event) => { handleRetryAssetMessage(event); });
+        }
+        if (typeof window !== 'undefined' && window !== openerWinForRetry && typeof window.addEventListener === 'function') {
             window.addEventListener('message', (event) => { handleRetryAssetMessage(event); });
         }
 
@@ -2625,7 +2937,7 @@
 
             const container = document.createElement('div');
             container.id = 'chat-archive-controls';
-            container.style.cssText = 'position:fixed;left:0;top:0;width:34px;height:34px;z-index:2147483647;display:block;margin:0;padding:0;background:transparent;overflow:visible;';
+            container.style.cssText = 'position:fixed;left:0;top:0;width:32px;height:32px;z-index:2147483647;display:block;margin:0;padding:0;background:transparent;overflow:visible;';
             const shadow = container.attachShadow({ mode: 'open' });
             const styleEl = document.createElement('style');
             styleEl.textContent = SHADOW_CSS;
@@ -2642,7 +2954,7 @@
             const toggle = document.createElement('button');
             toggle.type = 'button';
             toggle.id = 'chat-archive-toggle';
-            toggle.title = 'Chat Archive Exporter（悬停展开，点击钉住）';
+            toggle.title = '点击直接预览对话（悬停展开更多选项）';
             toggle.setAttribute('aria-label', 'Chat Archive 菜单');
             safeSetInnerHTML(toggle, archiveBoxIcon);
             earClip.appendChild(toggle);
@@ -2721,6 +3033,16 @@
                 advDetails.open = !advDetails.open;
                 advBtn.setAttribute('aria-expanded', String(advDetails.open));
                 advBtn.classList.toggle('active', advDetails.open);
+                if (!advDetails.open) {
+                    setTimeout(() => {
+                        if (activeHost === container && !hostPointerInside && canAutoClosePanel()) setPanelOpen(false);
+                    }, 200);
+                }
+            });
+            panel.addEventListener('focusout', () => {
+                setTimeout(() => {
+                    if (activeHost === container && !hostPointerInside && canAutoClosePanel()) setPanelOpen(false);
+                }, 200);
             });
 
             const dockBtns = Array.from(panel.querySelectorAll('[data-dock-value]'));
@@ -2795,7 +3117,8 @@
             });
             q('[data-role="download"]').addEventListener('click', (e) => { e.stopPropagation(); onDownloadClicked(); });
 
-            container.addEventListener('pointerenter', () => {
+            const onHostEnter = () => {
+                hostPointerInside = true;
                 if (hoverCloseTimer) { clearTimeout(hoverCloseTimer); hoverCloseTimer = null; }
                 if (container.classList.contains('chat-archive-open')) return;
                 if (hoverOpenTimer) clearTimeout(hoverOpenTimer);
@@ -2803,8 +3126,9 @@
                     hoverOpenTimer = null;
                     if (activeHost === container && !container.classList.contains('chat-archive-open')) setPanelOpen(true);
                 }, 45);
-            });
-            container.addEventListener('pointerleave', () => {
+            };
+            const onHostLeave = () => {
+                hostPointerInside = false;
                 if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
                 if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
                 hoverCloseTimer = setTimeout(() => {
@@ -2813,21 +3137,33 @@
                         setPanelOpen(false);
                     }
                 }, 200);
-            });
+            };
+            container.addEventListener('pointerenter', onHostEnter);
+            container.addEventListener('mouseenter', onHostEnter);
+            container.addEventListener('pointerleave', onHostLeave);
+            container.addEventListener('mouseleave', onHostLeave);
 
             toggle.addEventListener('click', (e) => {
                 e.stopPropagation();
                 if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
-                const nextOpen = !activeHost.classList.contains('chat-archive-open');
-                setPanelOpen(nextOpen, { pinned: nextOpen });
+                if (collectAbortCtrl) {
+                    setPanelOpen(true);
+                    if (activeTwoStage && activeTwoStage.viewerWin && !activeTwoStage.viewerWin.closed) {
+                        try { activeTwoStage.viewerWin.focus(); } catch (_) {}
+                    }
+                    return;
+                }
+                setPanelOpen(true);
+                onPreviewClicked();
             });
 
             if (!State.docOutsidePinBound) {
                 State.docOutsidePinBound = true;
                 document.addEventListener('pointerdown', (e) => {
-                    if (!activeHost || !State.isPanelPinned) return;
-                    if (e.target === activeHost || (activeHost.contains && activeHost.contains(e.target))) return;
-                    setPanelOpen(false, { pinned: false });
+                    if (!activeHost) return;
+                    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+                    if (path.includes(activeHost) || e.target === activeHost || (activeHost.contains && activeHost.contains(e.target))) return;
+                    if (activeHost.classList.contains('chat-archive-open')) setPanelOpen(false, { pinned: false });
                 }, true);
             }
 
@@ -2910,7 +3246,12 @@
             buildSkippedAssetRecord,
             isImageAssetJob,
             resolveAssetMode,
+            validateDownloadedAssetBytes,
+            buildGeminiCandidateUrls,
+            collectGeminiDomImageHints,
+            attachGeminiCandidateUrls,
             computeDockLayout,
+            computeDockGeometry: computeDockLayout,
             findVisibleComposerAnchor,
             getGeminiCodeGeneratedFileRefs,
             planGeminiAssetJobs,

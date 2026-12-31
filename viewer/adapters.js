@@ -1813,7 +1813,7 @@
 
     function isGeminiGeneratedImageLeaf(node) {
         return Array.isArray(node) && node.length >= 12 && node[0] === null && node[1] === 1 &&
-            typeof node[2] === 'string' && typeof node[3] === 'string' && node[3].startsWith('https://lh3.googleusercontent.com/') &&
+            typeof node[2] === 'string' && typeof node[3] === 'string' && /^https:\/\/lh3\.google(?:usercontent)?\.com\//i.test(node[3]) &&
             typeof node[11] === 'string' && node[11].startsWith('image/');
     }
 

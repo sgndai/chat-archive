@@ -2338,6 +2338,71 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         dom.window.close();
     });
 
+    await test('失败图片优先直显在线原图（含行内重试离线内嵌按钮），onerror 回退失败卡与 25s 无回包保底恢复', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const sent = [];
+        const fakeOpener = { closed: false, postMessage(msg, origin) { sent.push({ msg, origin }); } };
+        Object.defineProperty(w, 'opener', { configurable: true, value: fakeOpener });
+
+        const remoteImg = 'https://lh3.google.com/gg/failed-but-online.png';
+        const convArchive = loadSample1Raw();
+        const failedImgRec = { filename: 'online.png', mime_type: 'image/png', size: 0, encoding: 'base64', data: '', origin: 'assistant_generated', status: 'failed', error: 'HTTP 403', remote_url: remoteImg, message_refs: [] };
+        convArchive.assets = Object.assign({}, convArchive.assets, { asset_img_fail: failedImgRec });
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        const msg = (data) => w.dispatchEvent(new w.MessageEvent('message', { data, origin: 'https://gemini.google.com' }));
+        msg({ type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess-img-fail', data: { content: convArchive, filename: 'img.json', sessionId: 'sess-img-fail', deferredAssets: false } });
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[1];
+        node.blocks = (node.blocks || []).concat([
+            { type: 'image', assetId: 'asset_img_fail', filename: 'online.png', mimeType: 'image/png', remoteUrl: remoteImg, status: 'failed', failed: true }
+        ]);
+        showDetailNode(w, app, node.id);
+
+        const slot = () => d.querySelector('[data-asset-slot="asset_img_fail"]');
+        let img = slot() && slot().querySelector('img.msg-image');
+        assert.ok(img, 'failed image with remote_url renders direct <img.msg-image>');
+        assert.strictEqual(img.getAttribute('src'), remoteImg);
+        assert.strictEqual(img.getAttribute('referrerpolicy'), 'no-referrer');
+        assert.ok(!slot().querySelector('.attachment-card.is-failed'), 'no immediate failed card for image with valid remote');
+        assert.ok(slot().querySelector('.media-caption').textContent.includes('online.png（在线原图，未离线内嵌）'));
+        const inlineBtn = slot().querySelector('.media-inline-retry-btn');
+        assert.ok(inlineBtn && inlineBtn.textContent === '重试离线内嵌', 'inline retry button present');
+
+        // Inline retry -> request sent; embedded update replaces online img with data URI img.
+        inlineBtn.click();
+        assert.strictEqual(sent.length, 1);
+        assert.strictEqual(sent[0].msg.type, 'LOOMINARY_RETRY_ASSET');
+        assert.strictEqual(sent[0].origin, 'https://gemini.google.com');
+        msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-img-fail', updates: [{ assetId: 'asset_img_fail', record: { filename: 'online.png', mime_type: 'image/png', size: 8, encoding: 'base64', data: 'iVBORw0KGgo=', status: 'embedded', error: null, remote_url: remoteImg, message_refs: [] } }] });
+        assert.ok(slot().querySelector('img.msg-image').getAttribute('src').startsWith('data:image/png;base64,'), 'slot replaced with embedded image after inline retry');
+
+        // Simulate later failed update -> online img again -> trigger img error -> falls back to failed card with 重试内嵌.
+        msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-img-fail', updates: [{ assetId: 'asset_img_fail', record: Object.assign({}, failedImgRec) }] });
+        img = slot().querySelector('img.msg-image');
+        assert.ok(img && !slot().querySelector('.is-failed'), 'failed update with remote URL still shows online image');
+        img.dispatchEvent(new w.Event('error'));
+        const failCard = slot().querySelector('.attachment-card.is-failed');
+        assert.ok(failCard, 'img error event falls back to failed attachment card');
+        const cardRetry = failCard.querySelector('.attachment-retry-btn');
+        assert.strictEqual(cardRetry.textContent, '重试内嵌');
+
+        // Watchdog timeout: opener never replies -> retrying flag cleared, UI button restored and toast shown.
+        const realSetTimeout = w.setTimeout.bind(w);
+        w.setTimeout = (fn, ms, ...rest) => realSetTimeout(fn, ms === 25000 ? 40 : ms, ...rest);
+        cardRetry.click();
+        assert.strictEqual(app._getState().state.retryingAssetIds.has('asset_img_fail'), true);
+        assert.strictEqual(slot().querySelector('.attachment-retry-btn, .media-inline-retry-btn').textContent, '重试中…');
+        await sleep(120);
+        w.setTimeout = realSetTimeout;
+        assert.strictEqual(app._getState().state.retryingAssetIds.has('asset_img_fail'), false, 'watchdog cleared retrying flag');
+        const restoredBtn = slot().querySelector('.attachment-retry-btn, .media-inline-retry-btn');
+        assert.ok(restoredBtn && !restoredBtn.disabled && (restoredBtn.textContent === '重试内嵌' || restoredBtn.textContent === '重试离线内嵌'), 'retry button restored clickable');
+        assert.ok(d.getElementById('toast').textContent.includes('原采集页未响应，请确认原标签页未刷新或关闭'), 'timeout toast shown');
+        dom.window.close();
+    });
+
     console.log(`\nViewer DOM tests: ${passed} passed, ${failed} failed`);
     if (failed) process.exitCode = 1;
 }

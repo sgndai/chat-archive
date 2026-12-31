@@ -1522,6 +1522,18 @@
 
     function isSafeHttpUrl(u) { return /^https?:\/\//i.test(String(u || '')); }
 
+    const retryWatchdogTimers = new Map();
+
+    function clearRetryWatchdog(assetId) {
+        const t = retryWatchdogTimers.get(assetId);
+        if (t) { clearTimeout(t); retryWatchdogTimers.delete(assetId); }
+    }
+
+    function clearAllRetryWatchdogs() {
+        for (const t of retryWatchdogTimers.values()) clearTimeout(t);
+        retryWatchdogTimers.clear();
+    }
+
     function retryAssetInBackground(assetId) {
         const opener = window.opener;
         if (!opener || opener.closed) {
@@ -1538,6 +1550,15 @@
         }
         const sessionId = state.activeSessionId || '';
         state.retryingAssetIds.add(assetId);
+        clearRetryWatchdog(assetId);
+        retryWatchdogTimers.set(assetId, setTimeout(() => {
+            retryWatchdogTimers.delete(assetId);
+            if (!state.retryingAssetIds.has(assetId)) return;
+            state.retryingAssetIds.delete(assetId);
+            const conv = currentConv();
+            if (conv) patchAssetSlotsInDom(conv, assetId);
+            showToast('原采集页未响应，请确认原标签页未刷新或关闭');
+        }, 25000));
         try { opener.postMessage({ type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId }, targetOrigin); } catch (_) {}
         showToast('已请求原采集页后台重试内嵌该附件');
         return true;
@@ -1724,21 +1745,39 @@
                 box.appendChild(img);
                 box.appendChild(cap);
                 return box;
-            } else if (b.remoteUrl && isSafeHttpUrl(b.remoteUrl) && !b.failed) {
+            } else if (status !== 'skipped' && rec?.status !== 'skipped' && isSafeHttpUrl(b.remoteUrl || rec?.remote_url)) {
+                const remote = b.remoteUrl || rec?.remote_url;
                 const box = document.createElement('div');
-                box.className = 'media-block';
+                box.className = 'media-block media-block-online';
                 const img = document.createElement('img');
                 img.className = 'msg-image';
-                img.src = b.remoteUrl;
+                img.src = remote;
                 img.alt = b.filename || 'image';
                 img.setAttribute('loading', 'lazy');
                 img.loading = 'lazy';
                 img.setAttribute('referrerpolicy', 'no-referrer');
                 img.referrerPolicy = 'no-referrer';
-                img.addEventListener('click', () => openLightbox(img.src, { caption: b.filename || '', origUrl: b.remoteUrl || img.src }));
+                img.addEventListener('click', () => openLightbox(img.src, { caption: b.filename || '', origUrl: remote }));
                 const cap = document.createElement('div');
                 cap.className = 'media-caption';
-                cap.textContent = `${b.filename || 'image'}（外链原图，未内嵌）`;
+                cap.appendChild(document.createTextNode(`${b.filename || 'image'}（在线原图，未离线内嵌）`));
+                if (b.assetId) {
+                    const aid = b.assetId;
+                    const retryBtn = document.createElement('button');
+                    retryBtn.type = 'button';
+                    retryBtn.className = 'btn btn-small media-inline-retry-btn';
+                    const alreadyRetrying = state.retryingAssetIds.has(aid);
+                    retryBtn.textContent = alreadyRetrying ? '重试中…' : '重试离线内嵌';
+                    retryBtn.disabled = alreadyRetrying;
+                    retryBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        if (retryAssetInBackground(aid)) {
+                            retryBtn.textContent = '重试中…';
+                            retryBtn.disabled = true;
+                        }
+                    });
+                    cap.appendChild(retryBtn);
+                }
                 img.addEventListener('error', () => {
                     box.textContent = '';
                     box.appendChild(buildAttachmentCardElement(b, rec, true));
@@ -3326,6 +3365,7 @@
             const record = item && item.record;
             if (!assetId || !record || typeof record !== 'object') continue;
             state.retryingAssetIds.delete(assetId);
+            clearRetryWatchdog(assetId);
             const active = currentConv();
             const targets = active ? [active] : state.conversations.filter((c) => c.assets && Object.prototype.hasOwnProperty.call(c.assets, assetId));
             for (const conv of targets) {
@@ -3434,6 +3474,7 @@
             state.activeLibraryConvId = libraryConvId || null;
             state.titleEditing = false;
             state.retryingAssetIds = new Set();
+            clearAllRetryWatchdogs();
             lastAssetProgress = null;
             if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
             $('msg-search').value = '';
@@ -3466,6 +3507,7 @@
         state.convUi = new Map();
         state.activeSessionId = null;
         state.retryingAssetIds = new Set();
+        clearAllRetryWatchdogs();
         lastAssetProgress = null;
         updateAssetSyncStatus();
         state.searchQuery = '';

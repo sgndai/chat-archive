@@ -350,12 +350,13 @@ async function run() {
         assert.deepStrictEqual(builtFail, storeFail);
     });
 
-    await test('油猴头部显式声明 10 个常用附件与图片域名 @connect 且位于 @connect * 之前', () => {
+    await test('油猴头部显式声明 12 个常用附件与图片域名 @connect 且位于 @connect * 之前', () => {
         const src = fs.readFileSync(path.resolve(__dirname, '..', 'userscript/chat-archive.user.js'), 'utf8');
         const hdr = src.split('// ==/UserScript==')[0];
         const domains = [
             'contribution.usercontent.google.com', 'usercontent.google.com', 'googleusercontent.com',
-            'lh3.googleusercontent.com', 'gstatic.com', 'storage.googleapis.com', 'google.com',
+            'lh3.googleusercontent.com', 'lh3.google.com', 'accounts.google.com',
+            'gstatic.com', 'storage.googleapis.com', 'google.com',
             'oaiusercontent.com', 'oaistatic.com', 'chatgpt.com'
         ];
         const starIdx = hdr.indexOf('// @connect      *');
@@ -365,8 +366,41 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(src.includes('window.addEventListener(\'message\''), 'retry message listener registered');
+        assert.ok(hdr.includes('// @version      1.1.1'), 'version bumped to 1.1.1');
+        assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
+        assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
+        assert.ok(!src.includes('event.source !== s.viewerWin'), 'strict event.source === viewerWin check removed for cross-sandbox proxy');
         assert.ok(src.includes("'LOOMINARY_RETRY_ASSET'"), 'LOOMINARY_RETRY_ASSET handled');
+    });
+
+    await test('lh3.google.com 新域名识别、签名 URL 保留、多账号候选构造与图片魔数/HTML 校验', () => {
+        const ggLeaf = [null, 1, 'gg.png', 'https://lh3.google.com/gg/signedTok=w800', 0,0,0,0,0,0,0, 'image/png'];
+        assert.strictEqual(us.isGeminiGeneratedImageLeaf(ggLeaf), true, 'lh3.google.com leaf accepted');
+        const extracted = us.extractGeminiGeneratedImages(['rc_x', ['hi'], [[ggLeaf]]]);
+        assert.strictEqual(extracted.length, 1);
+        assert.strictEqual(extracted[0].url, 'https://lh3.google.com/gg/signedTok=w800', 'lh3.google.com/gg signed URL kept as primary without =s0 rewrite');
+        assert.strictEqual(us.normalizeLh3OriginalUrl('https://lh3.google.com/gg/signedTok=w800'), 'https://lh3.google.com/gg/signedTok=w800');
+        assert.strictEqual(us.normalizeLh3OriginalUrl('https://lh3.googleusercontent.com/a/b=w400'), 'https://lh3.googleusercontent.com/a/b=s0');
+
+        const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+        assert.strictEqual(us.validateDownloadedAssetBytes(png, 'image/png', { isImage: true }), true);
+        assert.strictEqual(us.sniffMimeType(new Uint8Array([0x42, 0x4d, 0, 0])), 'image/bmp');
+        assert.strictEqual(us.sniffMimeType(new Uint8Array([0, 0, 1, 0])), 'image/x-icon');
+        assert.strictEqual(us.sniffMimeType(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>')), 'image/svg+xml');
+        const htmlPage = new TextEncoder().encode('<!DOCTYPE html><html><head><title>Sign in</title></head><body>accounts.google.com</body></html>');
+        assert.throws(() => us.validateDownloadedAssetBytes(htmlPage, 'text/html', { isImage: true, mime: 'image/png' }), /HTML/, 'HTML login page rejected even with 200');
+        assert.throws(() => us.validateDownloadedAssetBytes(htmlPage, 'image/png', { isImage: true, mime: 'image/png' }), /HTML/, 'HTML login page rejected even if mislabeled image/png');
+        assert.throws(() => us.validateDownloadedAssetBytes(new Uint8Array(0), 'image/png', { isImage: true }), /空/);
+
+        const rawGg = 'https://lh3.google.com/gg/signedTok=w800';
+        const contrib = 'https://contribution.usercontent.google.com/download?c=abc';
+        const job = { url: rawGg, rawUrl: rawGg, downloadUrl: contrib, mime: 'image/png', filename: 'gg.png' };
+        const cands = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', accountPrefix: '/u/1', domUrl: 'https://lh3.google.com/gg/liveDomSrc' });
+        assert.strictEqual(cands[0], 'https://lh3.google.com/gg/liveDomSrc', 'live DOM img URL comes first');
+        assert.ok(cands.includes('https://lh3.google.com/u/1/gg/signedTok=w800'), 'multi-account /u/1/gg/ candidate generated');
+        assert.ok(cands.includes(rawGg), 'original URL present');
+        assert.ok(cands.some((u) => u.includes('authuser=1')), 'authuser=1 variant generated for contribution download');
+        assert.strictEqual(new Set(cands).size, cands.length, 'candidateUrls deduplicated');
     });
 
     await test('GitHub Pages 兼容：GM_setValue 持久化声明、URL targetOrigin 非硬编码与 Pages 工作流文件就位', () => {
@@ -591,35 +625,45 @@ async function run() {
         };
         const cr = us.computeDockLayout({ dockMode: 'composer-right', anchor, rightLimit: 1260, leftLimit: 260, vw: 1280, vh: 800 });
         assert.strictEqual(cr.effectiveMode, 'composer-right');
-        assert.strictEqual(cr.left, 860);
-        assert.strictEqual(cr.top, 719);
-        assert.strictEqual(cr.idleTransform, 'translateX(-13px)');
-        assert.strictEqual(cr.radiusSide, 'right');
+        assert.strictEqual(cr.left, 870, 'composer-right leaves clean 10px gap after formRect.right');
+        assert.strictEqual(cr.top, 760 - 12 - 32, 'multi-line (>68px) form aligns to bottom action row');
+        assert.strictEqual(cr.idleTransform, 'translateX(0)', 'no half-ear horizontal offset in composer-right');
+        assert.strictEqual(cr.radiusSide, 'circle');
+        assert.strictEqual(cr.width, 32);
+        assert.strictEqual(cr.height, 32);
         assert.strictEqual(cr.panelDir, 'right');
         assert.strictEqual(cr.panelVdir, 'above');
 
         const cl = us.computeDockLayout({ dockMode: 'composer-left', anchor, rightLimit: 1260, leftLimit: 260, vw: 1280, vh: 800 });
         assert.strictEqual(cl.effectiveMode, 'composer-left');
-        assert.strictEqual(cl.left, 266, 'composer-left clip right edge aligns to formRect.left (left = formRect.left - 34)');
-        assert.strictEqual(cl.idleTransform, 'translateX(13px)');
-        assert.strictEqual(cl.radiusSide, 'left');
+        assert.strictEqual(cl.left, 300 - 32 - 10, 'composer-left 10px gap to left of formRect.left');
+        assert.strictEqual(cl.idleTransform, 'translateX(0)');
+        assert.strictEqual(cl.radiusSide, 'circle');
+
+        const singleLineAnchor = { formRect: { left: 300, right: 860, top: 600, bottom: 656, width: 560, height: 56 }, anchorY: 632 };
+        const sl = us.computeDockGeometry({ dockMode: 'composer-right', anchor: singleLineAnchor, vw: 1280, vh: 800 });
+        assert.strictEqual(sl.left, 870);
+        assert.strictEqual(sl.top, 612, 'single-line 56px input vertically centers 32px button at form center line');
+        assert.strictEqual(sl.idleTransform, 'translateX(0)');
 
         const sr = us.computeDockLayout({ dockMode: 'screen-right', anchor, rightLimit: 1260, vw: 1280, vh: 800 });
         assert.strictEqual(sr.effectiveMode, 'screen-right');
-        assert.strictEqual(sr.left, 1246, 'screen-right ear right edge touches vw');
-        assert.strictEqual(sr.top, 800 - 136 - 34);
-        assert.strictEqual(sr.idleTransform, 'translateX(14px)');
+        assert.strictEqual(sr.left, 1248, 'screen-right left = vw - 32');
+        assert.strictEqual(sr.top, 800 - 136 - 32);
+        assert.strictEqual(sr.idleTransform, 'translateX(10px)');
         assert.strictEqual(sr.panelDir, 'left');
 
-        const narrow = us.computeDockLayout({ dockMode: 'composer-right', anchor, rightLimit: 880, vw: 1280, vh: 800 });
-        assert.strictEqual(narrow.effectiveMode, 'screen-right', 'rightLimit - formRect.right = 20 < 26 falls back to screen-right');
-        assert.strictEqual(narrow.left, 1246);
-        assert.strictEqual(narrow.idleTransform, 'translateX(14px)');
+        const narrowAnchor = { formRect: { left: 700, right: 1245, top: 600, bottom: 656, width: 545, height: 56 }, anchorY: 628 };
+        const narrow = us.computeDockLayout({ dockMode: 'composer-right', anchor: narrowAnchor, vw: 1280, vh: 800 });
+        assert.strictEqual(narrow.effectiveMode, 'screen-right', 'vw - formRect.right = 35 < 46 falls back to screen-right');
+        assert.strictEqual(narrow.left, 1248);
+        assert.strictEqual(narrow.idleTransform, 'translateX(10px)');
 
         const noAnchor = us.computeDockLayout({ dockMode: 'composer-right', anchor: null, vw: 1280, vh: 800 });
         assert.strictEqual(noAnchor.effectiveMode, 'screen-right');
-        const narrowLeft = us.computeDockLayout({ dockMode: 'composer-left', anchor, leftLimit: 290, vw: 1280, vh: 800 });
-        assert.strictEqual(narrowLeft.effectiveMode, 'screen-right', 'composer-left insufficient left margin falls back');
+        const narrowLeftAnchor = { formRect: { left: 30, right: 600, top: 600, bottom: 656, width: 570, height: 56 }, anchorY: 628 };
+        const narrowLeft = us.computeDockLayout({ dockMode: 'composer-left', anchor: narrowLeftAnchor, vw: 1280, vh: 800 });
+        assert.strictEqual(narrowLeft.effectiveMode, 'screen-right', 'formRect.left < 46 falls back to screen-right');
 
         // DOM anchor finder: hidden high-priority candidate skipped, bottom button row locks anchorY even if form grows taller
         const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
@@ -653,61 +697,238 @@ async function run() {
         dom.window.close();
     });
 
-    await test('油猴微菜单悬停展开、单击钉住、外部点击解钉、齿轮高级设置与停靠切换即时生效', async () => {
+    await test('圆形悬浮钮悬停展开微菜单、点击一键直跳工作台、齿轮抽屉/输入焦点驻留与外部点击收起', async () => {
         const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
         const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = sampleRaw.raw_snapshot.payload[0];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+
         const dom = new JSDOM('<!doctype html><html><body><main><p>mock chat</p></main></body></html>', {
             url: 'https://gemini.google.com/app/0123456789abcdef',
             runScripts: 'outside-only',
             pretendToBeVisual: true
         });
         const w = dom.window;
-        w.GM_xmlhttpRequest = () => ({ abort() {} });
-        w.fetch = () => Promise.resolve(new Response('{}', { status: 200 }));
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        const postedLoads = [];
+        vWin.focus = () => {};
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => {
+                    try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {}
+                }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') {
+                postedLoads.push({ msg, origin });
+            }
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.GM_xmlhttpRequest = (opts) => { setTimeout(() => opts.onload({ status: 200, response: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]).buffer, responseHeaders: 'Content-Type: image/png' }), 5); return { abort() {} }; };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.resolve(new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+        };
         w.eval(src);
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-        for (let i = 0; i < 40 && !w.document.getElementById('chat-archive-controls'); i++) await sleep(25);
+        const until = async (fn, label) => {
+            for (let i = 0; i < 80; i++) { if (fn()) return; await sleep(50); }
+            throw new Error('timeout waiting: ' + label);
+        };
+        await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
         const host = w.document.getElementById('chat-archive-controls');
         const sr = host.shadowRoot;
         const toggle = sr.getElementById('chat-archive-toggle');
         assert.ok(host.querySelector('noscript') === null && sr.querySelector('.ca-ear-clip > #chat-archive-toggle'), 'toggle lives inside .ca-ear-clip');
         assert.strictEqual(toggle.parentElement.parentElement.querySelector(':scope > #chat-archive-panel') !== null, true, 'panel is sibling of .ca-ear-clip under .ca-wrap');
+        assert.strictEqual(toggle.title, '点击直接预览对话（悬停展开更多选项）');
+        const cssText = sr.querySelector('style').textContent;
+        assert.ok(cssText.includes('.ca-ear-clip { position: relative; width: 32px; height: 32px; overflow: visible; }'), 'ear clip no longer crops button');
+        assert.ok(cssText.includes('border-radius: 50%'), 'circular 32px button style');
 
+        // Hover 45ms opens menu; pointerleave 200ms closes it.
         host.dispatchEvent(new w.Event('pointerenter'));
         await sleep(80);
         assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'hover opens panel after 45ms');
         host.dispatchEvent(new w.Event('pointerleave'));
         await sleep(240);
-        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'pointerleave auto closes unpinned hover panel after 200ms');
+        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'pointerleave auto closes hover panel after 200ms');
 
+        // Click toggle directly triggers one-click preview and pushes archive without clicking [data-role=preview].
         toggle.click();
-        assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'toggle click opens panel');
-        host.dispatchEvent(new w.Event('pointerleave'));
-        await sleep(240);
-        assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'pinned panel stays open on pointerleave');
+        await until(() => postedLoads.length === 1, 'toggle click pushed archive to viewer');
+        assert.strictEqual(postedLoads[0].origin, 'https://sgndai.github.io');
+        sr.querySelector('[data-role="cancel"]').click();
+        await until(() => sr.querySelector('[data-role="preview"]').textContent === '预览对话' && !sr.querySelector('[data-role="preview"]').disabled, 'collection idle after cancel');
+        if (!host.classList.contains('chat-archive-open')) {
+            host.dispatchEvent(new w.Event('pointerenter'));
+            await sleep(80);
+        }
 
-        w.document.body.dispatchEvent(new w.Event('pointerdown', { bubbles: true }));
-        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'outside click unpins and closes pinned panel');
-
-        toggle.click();
-        assert.strictEqual(host.classList.contains('chat-archive-open'), true);
-        toggle.click();
-        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'second toggle click unpins and closes');
-
+        // Gear drawer keeps menu open on pointerleave; closing drawer while pointer outside auto closes after grace.
         const advBtn = sr.querySelector('[data-role="toggle-advanced"]');
         const advDetails = sr.querySelector('[data-role="advanced-details"]');
         assert.strictEqual(advDetails.open, false);
         advBtn.click();
         assert.strictEqual(advDetails.open, true, 'gear button opens advanced details');
         assert.strictEqual(advBtn.getAttribute('aria-expanded'), 'true');
+        host.dispatchEvent(new w.Event('pointerleave'));
+        await sleep(250);
+        assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'open settings drawer keeps menu open on pointerleave');
+        advBtn.click();
+        assert.strictEqual(advDetails.open, false);
+        await sleep(260);
+        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'closing drawer while pointer outside auto closes menu');
 
+        // Input focus inside panel also prevents auto close on leave; outside document pointerdown closes.
+        host.dispatchEvent(new w.Event('pointerenter'));
+        await sleep(80);
+        assert.strictEqual(host.classList.contains('chat-archive-open'), true);
+        const urlInput = sr.querySelector('[data-role="viewer-url"]');
+        urlInput.focus();
+        host.dispatchEvent(new w.Event('pointerleave'));
+        await sleep(250);
+        assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'focused input keeps menu resident');
+        urlInput.blur();
+        w.document.body.dispatchEvent(new w.Event('pointerdown', { bubbles: true }));
+        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'outside document click closes menu');
+
+        host.dispatchEvent(new w.Event('pointerenter'));
+        await sleep(80);
         sr.querySelector('[data-dock-value="screen-right"]').click();
         assert.strictEqual(host.dataset.dockMode, 'screen-right', 'dock switch immediately applies screen-right');
         assert.strictEqual(w.localStorage.getItem('chatArchive.dockMode.v1'), 'screen-right');
         sr.querySelector('[data-dock-value="composer-left"]').click();
         assert.strictEqual(w.localStorage.getItem('chatArchive.dockMode.v1'), 'composer-left');
+        host.dispatchEvent(new w.Event('pointerleave'));
         await sleep(80);
         dom.window.close();
+        viewerDom.window.close();
+    });
+
+    await test('图片多候选 HTML 登录页拦截回退真实 PNG + 跨沙盒代理 event.source 触发 LOOMINARY_RETRY_ASSET 闭环', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const T0 = pageInner[0][0];
+        T0[2][0][4] = [[null, null, null, [
+            [0, 1, 'gg-test-1.png', 'https://lh3.google.com/gg/candFail1', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=good1'],0,0,0,'image/png'],
+            [0, 1, 'gg-test-2.png', 'https://lh3.google.com/gg/candHtml2', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=good2'],0,0,0,'image/png']
+        ]]];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+        const htmlLogin = '<!DOCTYPE html><html><body><a href="https://accounts.google.com/">Sign in</a></body></html>';
+
+        const dom = new JSDOM('<!doctype html><html><body><main><p>chat</p></main></body></html>', {
+            url: 'https://gemini.google.com/u/1/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        const postedLoads = [];
+        const postedUpdates = [];
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => {
+                    try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {}
+                }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') {
+                postedLoads.push({ msg, origin });
+            } else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') {
+                postedUpdates.push({ msg, origin });
+            }
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+
+        const fetchCalls = [];
+        const gmCalls = [];
+        // Channel 1 (in-page fetch): CORS/network fail for candFail1, HTML login page for candHtml2; PNG on contribution download.
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            fetchCalls.push(u);
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            if (u.includes('contribution.usercontent.google.com/download?c=good2')) {
+                return Promise.resolve(new Response(pngBytes.slice(), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+            }
+            if (u.includes('candFail1')) return Promise.reject(new TypeError('Failed to fetch (CORS)'));
+            if (u.includes('candHtml2')) {
+                return Promise.resolve(new Response(htmlLogin, { status: 200, headers: { 'Content-Type': 'text/html; charset=UTF-8' } }));
+            }
+            return Promise.reject(new TypeError('unexpected pageFetch URL: ' + u));
+        };
+        // Channel 2 (GM arraybuffer): serves PNG for candFail1 candidates.
+        w.GM_xmlhttpRequest = (opts) => {
+            gmCalls.push(opts);
+            if (opts.url.includes('candHtml2')) {
+                setTimeout(() => opts.onload({ status: 200, response: new TextEncoder().encode(htmlLogin).buffer, responseHeaders: 'Content-Type: text/html' }), 5);
+                return { abort() {} };
+            }
+            setTimeout(() => opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png\r\n' }), 5);
+            return { abort() {} };
+        };
+        w.eval(src);
+
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, label) => {
+            for (let i = 0; i < 100; i++) { if (fn()) return; await sleep(40); }
+            throw new Error('timeout waiting: ' + label);
+        };
+        await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+        const sr = w.document.getElementById('chat-archive-controls').shadowRoot;
+        sr.querySelector('[data-role="preview-text-only"]').click();
+        await until(() => postedLoads.length === 1, 'text-only archive pushed');
+        const sessionId = postedLoads[0].msg.sessionId;
+        const assets = postedLoads[0].msg.data.content.assets;
+        const aid1 = Object.keys(assets).find((k) => assets[k].filename === 'gg-test-1.png');
+        const aid2 = Object.keys(assets).find((k) => assets[k].filename === 'gg-test-2.png');
+        assert.ok(aid1 && aid2 && sessionId, 'both test images present in skipped assets with sessionId');
+        assert.strictEqual(assets[aid1].status, 'skipped');
+
+        // 1) Cross-sandbox proxy event.source (!== viewerWin) triggers retry; GM arraybuffer fallback embeds PNG.
+        const proxySource = { messages: [], postMessage(msg, origin) { this.messages.push({ msg, origin }); } };
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: aid1 },
+            origin: 'https://sgndai.github.io',
+            source: proxySource
+        }));
+        await until(() => postedUpdates.some((u) => u.msg.updates[0].assetId === aid1), 'retry update posted back to viewerWin despite proxy event.source');
+        const rec1 = postedUpdates.find((u) => u.msg.updates[0].assetId === aid1).msg.updates[0].record;
+        assert.strictEqual(rec1.status, 'embedded', `candidate 1 expected embedded, got: ${rec1.error}`);
+        assert.strictEqual(rec1.encoding, 'base64');
+        assert.strictEqual(rec1.mime_type, 'image/png');
+        assert.strictEqual(Buffer.from(rec1.data, 'base64')[0], 0x89, 'decoded bytes start with PNG magic, never utf8 HTML');
+        assert.strictEqual(postedUpdates.find((u) => u.msg.updates[0].assetId === aid1).origin, 'https://sgndai.github.io');
+        assert.ok(gmCalls.length >= 1 && gmCalls[0].responseType === 'arraybuffer', 'GM fallback requested arraybuffer');
+        assert.ok(gmCalls[0].url.includes('/u/1/gg/candFail1'), 'first candidate for /u/1 path is multi-account lh3 URL: ' + gmCalls[0].url);
+        assert.ok(gmCalls[0].headers && gmCalls[0].headers.Referer === 'https://gemini.google.com/', 'GM Referer header attached');
+
+        // 2) When viewerWin.closed, retry response falls back to event.source.postMessage.
+        const proxySource2 = { messages: [], postMessage(msg, origin) { this.messages.push({ msg, origin }); } };
+        Object.defineProperty(vWin, 'closed', { value: true, configurable: true });
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: aid2 },
+            origin: 'https://sgndai.github.io',
+            source: proxySource2
+        }));
+        await until(() => proxySource2.messages.length === 1, 'event.source fallback receives reply when viewerWin.closed');
+        const rec2 = proxySource2.messages[0].msg.updates[0].record;
+        assert.strictEqual(rec2.status, 'embedded', `cand2 expected embedded via candidate fallback, got: ${rec2.error}`);
+        assert.strictEqual(Buffer.from(rec2.data, 'base64')[0], 0x89, 'HTML login page candidate rejected and real PNG bytes embedded');
+        assert.ok(fetchCalls.some((u) => u.includes('candHtml2')), 'HTML candidate was attempted via channel 1');
+        assert.ok(fetchCalls.some((u) => u.includes('download?c=good2')), 'download fallback candidate attempted after HTML candidates rejected');
+        assert.ok(gmCalls.filter((c) => c.url.includes('candHtml2')).length >= 1, 'GM channel also rejected HTML candidates');
+        assert.strictEqual(gmCalls.filter((c) => c.url.includes('good2')).length, 0, 'download fallback candidate succeeded in channel 1 without needing GM');
+
+        Object.defineProperty(vWin, 'closed', { value: false, configurable: true });
+        dom.window.close();
+        viewerDom.window.close();
     });
 
     console.log(`\nUserscript tests: ${passed} passed, ${failed} failed`);

@@ -168,7 +168,7 @@ window.GM_xmlhttpRequest = function(opts) {
             const sr = document.getElementById('chat-archive-controls').shadowRoot;
             sr.querySelector('[data-role="viewer-url"]').value = ${JSON.stringify(LIVE_URL.replace(/\/$/, ''))}; // no trailing slash
             sr.querySelector('[data-role="viewer-url"]').dispatchEvent(new Event('change', { bubbles: true }));
-            sr.getElementById('chat-archive-toggle').click();
+            const host = document.getElementById('chat-archive-controls'); host.dispatchEvent(new PointerEvent('pointerenter')); host.dispatchEvent(new MouseEvent('mouseenter'));
             return true;
         }`);
         await sleep(150);
