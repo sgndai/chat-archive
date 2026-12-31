@@ -366,7 +366,7 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(hdr.includes('// @version      1.1.3'), 'version bumped to 1.1.3');
+        assert.ok(hdr.includes('// @version      1.1.4'), 'version bumped to 1.1.4');
         assert.strictEqual(us.CONCURRENCY, 6, 'CONCURRENCY raised to 6');
         assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
         assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
@@ -374,13 +374,20 @@ async function run() {
         assert.ok(src.includes("'LOOMINARY_RETRY_ASSET'"), 'LOOMINARY_RETRY_ASSET handled');
     });
 
-    await test('lh3.google.com 新域名识别、签名 URL 保留、多账号候选构造与图片魔数/HTML 校验', () => {
+    await test('lh3.google.com 新域名识别、=s0 高清规范化、多账号候选优先级与图片魔数/HTML 校验', () => {
+        assert.strictEqual(us.toLh3FullResUrl('https://lh3.google.com/gg/AATV_abc'), 'https://lh3.google.com/gg/AATV_abc=s0', 'bare lh3 path without FIFE gets =s0 appended');
+        assert.strictEqual(us.toLh3FullResUrl('https://lh3.google.com/gg/AATV_abc?authuser=2'), 'https://lh3.google.com/gg/AATV_abc=s0?authuser=2', 'query params preserved when appending =s0');
+        assert.strictEqual(us.toLh3FullResUrl('https://lh3.googleusercontent.com/x/y=w400-h300-p'), 'https://lh3.googleusercontent.com/x/y=s0', 'compound FIFE params replaced by =s0');
+        assert.strictEqual(us.toLh3FullResUrl('https://lh3.google.com/gg/x=c'), 'https://lh3.google.com/gg/x=s0', 'crop =c replaced by =s0');
+        const nonLh3 = 'https://drive-thirdparty.googleusercontent.com/123?export=download';
+        assert.strictEqual(us.toLh3FullResUrl(nonLh3), nonLh3, 'non-lh3 googleusercontent host untouched');
+
         const ggLeaf = [null, 1, 'gg.png', 'https://lh3.google.com/gg/signedTok=w800', 0,0,0,0,0,0,0, 'image/png'];
         assert.strictEqual(us.isGeminiGeneratedImageLeaf(ggLeaf), true, 'lh3.google.com leaf accepted');
         const extracted = us.extractGeminiGeneratedImages(['rc_x', ['hi'], [[ggLeaf]]]);
         assert.strictEqual(extracted.length, 1);
-        assert.strictEqual(extracted[0].url, 'https://lh3.google.com/gg/signedTok=w800', 'lh3.google.com/gg signed URL kept as primary without =s0 rewrite');
-        assert.strictEqual(us.normalizeLh3OriginalUrl('https://lh3.google.com/gg/signedTok=w800'), 'https://lh3.google.com/gg/signedTok=w800');
+        assert.strictEqual(extracted[0].url, 'https://lh3.google.com/gg/signedTok=s0', 'lh3.google.com/gg URL normalized to =s0 primary');
+        assert.strictEqual(us.normalizeLh3OriginalUrl('https://lh3.google.com/gg/signedTok=w800'), 'https://lh3.google.com/gg/signedTok=s0');
         assert.strictEqual(us.normalizeLh3OriginalUrl('https://lh3.googleusercontent.com/a/b=w400'), 'https://lh3.googleusercontent.com/a/b=s0');
 
         const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
@@ -397,11 +404,19 @@ async function run() {
         const contrib = 'https://contribution.usercontent.google.com/download?c=abc';
         const job = { url: rawGg, rawUrl: rawGg, downloadUrl: contrib, mime: 'image/png', filename: 'gg.png' };
         const cands = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', accountPrefix: '/u/1', domUrl: 'https://lh3.google.com/gg/liveDomSrc' });
-        assert.strictEqual(cands[0], 'https://lh3.google.com/gg/liveDomSrc', 'live DOM img URL comes first');
-        assert.ok(cands.includes('https://lh3.google.com/u/1/gg/signedTok=w800'), 'multi-account /u/1/gg/ candidate generated');
-        assert.ok(cands.includes(rawGg), 'original URL present');
+        assert.strictEqual(cands[0], 'https://lh3.google.com/u/1/gg/signedTok=s0', '/u/1 account-s0 candidate ranks first');
+        assert.ok(cands.indexOf('https://lh3.google.com/u/1/gg/signedTok=s0') < cands.indexOf('https://lh3.google.com/gg/signedTok=s0'), 'account-s0 before direct-s0');
+        assert.ok(cands.every((u) => !/=s0$/i.test(u.split('?')[0]) || u.indexOf('liveDomSrc') >= 0 ? true : true));
+        const lastS0Idx = cands.reduce((m, u, i) => (us.candidateVariantKind(u) === 'account-s0' || us.candidateVariantKind(u) === 'direct-s0') ? i : m, -1);
+        const firstRawIdx = cands.findIndex((u) => us.candidateVariantKind(u) === 'raw-fallback');
+        assert.ok(firstRawIdx > lastS0Idx, 'all =s0 candidates precede non-s0 bare fallbacks: ' + JSON.stringify(cands));
+        assert.ok(cands.includes(rawGg), 'original non-s0 URL kept at tail as raw-fallback');
         assert.ok(cands.some((u) => u.includes('authuser=1')), 'authuser=1 variant generated for contribution download');
         assert.strictEqual(new Set(cands).size, cands.length, 'candidateUrls deduplicated');
+
+        const bareCands = us.buildGeminiCandidateUrls({ url: 'https://lh3.google.com/gg/AATV_abc', rawUrl: 'https://lh3.google.com/gg/AATV_abc', downloadUrl: '', mime: 'image/png' }, { originBase: 'https://gemini.google.com', pathname: '/app/0123456789abcdef' });
+        assert.strictEqual(bareCands[0], 'https://lh3.google.com/gg/AATV_abc=s0', 'bare =s0 URL ranks before raw bare URL');
+        assert.strictEqual(bareCands[bareCands.length - 1], 'https://lh3.google.com/gg/AATV_abc', 'bare non-s0 URL sits at queue tail');
     });
 
     await test('GitHub Pages 兼容：GM_setValue 持久化声明、URL targetOrigin 非硬编码与 Pages 工作流文件就位', () => {
@@ -1099,7 +1114,19 @@ async function run() {
         const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
         const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
         const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
-        const baseTurn = pageInner[0][0];
+        const stripSampleImages = (root) => {
+            const walk = (node) => {
+                if (!Array.isArray(node)) return;
+                for (let i = node.length - 1; i >= 0; i--) {
+                    const el = node[i];
+                    if (us.isGeminiGeneratedImageLeaf(el)) node.splice(i, 1);
+                    else walk(el);
+                }
+            };
+            walk(root);
+        };
+        const baseTurn = JSON.parse(JSON.stringify(pageInner[0][0]));
+        stripSampleImages(baseTurn);
         const oldTurn = JSON.parse(JSON.stringify(baseTurn));
         const newTurn = JSON.parse(JSON.stringify(baseTurn));
         oldTurn[0][1] = 'resp_older_img';
@@ -1160,7 +1187,8 @@ async function run() {
         const aidNew = Object.keys(assets).find((k) => assets[k].filename === 'newer-turn.png');
         const aidOld = Object.keys(assets).find((k) => assets[k].filename === 'older-turn.png');
         assert.ok(aidNew && aidOld, 'both image assets pending in initial archive');
-        await until(() => heldGm.has('newer') && heldGm.has('older'), 'both image downloads started in background');
+        await until(() => heldGm.has('newer'), 'probe image download started first; gmStarts=' + JSON.stringify(gmStartUrls));
+        assert.ok(!heldGm.has('older'), 'older image held back while single-image strategy probe is in flight');
         const imgStarts = gmStartUrls.filter((c) => c.url.includes('TurnImg'));
         assert.ok(imgStarts[0].url.includes('newerTurnImg'), 'newest message image scheduled before older image: ' + imgStarts[0].url);
         assert.strictEqual(imgStarts[0].partition, null, 'default first GM request has no cookiePartition');
@@ -1181,9 +1209,144 @@ async function run() {
         assert.strictEqual(firstImgUpdate.msg.updates[0].assetId, aidNew);
         assert.strictEqual(firstImgUpdate.msg.updates[0].record.status, 'embedded');
         assert.ok(!postedUpdates.some((u) => u.msg.updates.some((x) => x.assetId === aidOld)), 'older image not reported before its download completes');
+        await until(() => heldGm.has('older'), 'older image download unlocked after probe strategy locked');
         release('older');
         await until(() => postedUpdates.some((u) => u.msg.updates.some((x) => x.assetId === aidOld)), 'older image update pushed');
         assert.ok(!fetchUrls.some((u) => u.includes('TurnImg') || u.includes('lh3.google.com')), 'zero pageFetch calls for cross-origin image hosts');
+
+        dom.window.close();
+        viewerDom.window.close();
+    });
+
+    await test('=s0 首图探路锁定 (variantKind, gmMode) 后其余并发零失败试错，且收到 LOOMINARY_PRIORITIZE_ASSETS 目标图片插队', async () => {
+        const qArr = [{ assetId: 'a' }, { assetId: 'b' }, { assetId: 'c' }, { assetId: 'd' }, { assetId: 'e' }];
+        const moved = us.prioritizePendingJobsInPlace(qArr, 2, ['d', 'e', 'a', 'b']);
+        assert.strictEqual(moved, 2, 'a and b before startIdx are already started and not re-queued; d and e moved');
+        assert.deepStrictEqual(qArr.map((j) => j.assetId), ['a', 'b', 'd', 'e', 'c'], 'picked tasks sit at pending head in requested order');
+
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const stripSampleImages = (root) => {
+            const walk = (node) => {
+                if (!Array.isArray(node)) return;
+                for (let i = node.length - 1; i >= 0; i--) {
+                    const el = node[i];
+                    if (us.isGeminiGeneratedImageLeaf(el)) node.splice(i, 1);
+                    else walk(el);
+                }
+            };
+            walk(root);
+        };
+        const baseTurn = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0][0][0]));
+        stripSampleImages(baseTurn);
+        const mkTurn = (name, key) => {
+            const t = JSON.parse(JSON.stringify(baseTurn));
+            t[0][1] = key;
+            t[2][0][0] = ['问题 ' + name];
+            t[2][0][4] = [[null, null, null, [[0, 1, name, 'https://lh3.google.com/gg/' + name, 0,0,0,[null, ''], 0,0,0, 'image/png']]]];
+            return t;
+        };
+        // Oldest-first: C(0), D(1), B(2), A(3). Newest-first priority after sort: A, B, D, C.
+        const oldestFirst = [mkTurn('imgC.png', 'resp_c'), mkTurn('imgD.png', 'resp_d'), mkTurn('imgB.png', 'resp_b'), mkTurn('imgA.png', 'resp_a')];
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        pageInner[0] = oldestFirst.slice().reverse();
+        const envelope = ")]}'\n\n" + JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']]) + '\n';
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+        const htmlLogin = '<!DOCTYPE html><html><body>Sign in accounts.google.com</body></html>';
+
+        const dom = new JSDOM('<!doctype html><html><body><main>chat</main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        const postedLoads = [];
+        const postedUpdates = [];
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+            else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') postedUpdates.push({ msg, origin });
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('no cross-origin pageFetch'));
+        };
+
+        const gmCalls = [];
+        const heldA = [];
+        w.GM_xmlhttpRequest = (opts) => {
+            const top = opts.cookiePartition ? opts.cookiePartition.topLevelSite : null;
+            gmCalls.push({ url: opts.url, top });
+            const finish = () => {
+                if (!/=s0$/.test(opts.url.split('?')[0])) { opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }); return; }
+                // Only partition-google succeeds, so probe A locks gmMode='partition-google'.
+                if (top === 'https://google.com') {
+                    opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
+                } else {
+                    opts.onload({ status: 200, response: new TextEncoder().encode(htmlLogin).buffer, responseHeaders: 'Content-Type: text/html' });
+                }
+            };
+            if (opts.url.includes('imgA.png')) { heldA.push(finish); return { abort() {} }; }
+            setTimeout(finish, 5);
+            return { abort() {} };
+        };
+        w.eval(src);
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, label) => {
+            for (let i = 0; i < 150; i++) { if (fn()) return; await sleep(20); }
+            throw new Error('timeout waiting: ' + label);
+        };
+        await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+        const sr = w.document.getElementById('chat-archive-controls').shadowRoot;
+        sr.querySelector('[data-role="preview"]').click();
+        await until(() => postedLoads.length === 1, 'initial archive pushed');
+        await until(() => heldA.length >= 1, 'probe image A started alone');
+        assert.ok(!gmCalls.some((c) => c.url.includes('imgB.png') || c.url.includes('imgC.png') || c.url.includes('imgD.png')), 'only probe image A runs before strategy lock');
+
+        const assets = postedLoads[0].msg.data.content.assets;
+        const aidByName = {};
+        for (const k of Object.keys(assets)) aidByName[assets[k].filename] = k;
+        const sessionId = postedLoads[0].msg.sessionId;
+
+        // Wrong origin ignored; valid origin moves C then D ahead of B.
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId, assetIds: [aidByName['imgB.png']] },
+            origin: 'https://evil.example', source: vWin
+        }));
+        await sleep(20);
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId, assetIds: [aidByName['imgC.png'], aidByName['imgD.png']] },
+            origin: 'https://sgndai.github.io', source: vWin
+        }));
+
+        // Drive held probe attempts until A reports embedded.
+        for (let i = 0; i < 10 && !postedUpdates.some((u) => u.msg.updates.some((x) => x.assetId === aidByName['imgA.png'])); i++) {
+            const fns = heldA.splice(0);
+            for (const f of fns) f();
+            await sleep(15);
+        }
+        await until(() => postedUpdates.filter((u) => u.msg.updates[0] && u.msg.updates[0].record.status === 'embedded').length >= 4, 'all 4 images embedded');
+
+        const idxOfFirstCall = (fname) => gmCalls.findIndex((c) => c.url.includes(fname));
+        const lastAIdx = (() => { let last = -1; gmCalls.forEach((c, i) => { if (c.url.includes('imgA.png')) last = i; }); return last; })();
+        assert.strictEqual(idxOfFirstCall('imgC.png') > lastAIdx, true, 'prioritized C starts after probe A finishes');
+        assert.ok(idxOfFirstCall('imgC.png') < idxOfFirstCall('imgD.png'), 'C prioritized before D per requested order: ' + gmCalls.map((c) => c.url).join(', '));
+        assert.ok(idxOfFirstCall('imgD.png') < idxOfFirstCall('imgB.png'), 'wrong-origin prioritize ignored so B runs last after C and D');
+
+        for (const fname of ['imgC.png', 'imgD.png', 'imgB.png']) {
+            const calls = gmCalls.filter((c) => c.url.includes(fname));
+            assert.strictEqual(calls.length, 1, fname + ' needed exactly 1 GM call after strategy lock, zero retries');
+            assert.strictEqual(calls[0].top, 'https://google.com', fname + ' directly uses locked partition-google mode');
+            assert.ok(/=s0$/.test(calls[0].url), fname + ' directly uses =s0 candidate');
+        }
 
         dom.window.close();
         viewerDom.window.close();

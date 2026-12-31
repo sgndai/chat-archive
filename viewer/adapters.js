@@ -681,10 +681,23 @@
         return '';
     }
 
+    const LH3_FIFE_TAIL_RE = /=(?:s\d+|w\d+|h\d+|c|p|n|k|rj|rw|no|v\d|d)(?:-[a-z0-9_]+)*$/i;
+
+    function toLh3FullResUrl(url) {
+        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return typeof url === 'string' ? url : '';
+        try {
+            const u = new URL(url);
+            const h = u.hostname.toLowerCase();
+            if (h !== 'lh3.google.com' && h !== 'lh3.googleusercontent.com') return url;
+            u.pathname = LH3_FIFE_TAIL_RE.test(u.pathname) ? u.pathname.replace(LH3_FIFE_TAIL_RE, '=s0') : `${u.pathname}=s0`;
+            return u.toString();
+        } catch (_) {
+            return url;
+        }
+    }
+
     function normalizeGeminiLh3Original(url) {
-        if (typeof url !== 'string' || !url.includes('lh3.googleusercontent.com')) return url;
-        const eq = url.lastIndexOf('=');
-        return eq >= 0 ? `${url.slice(0, eq)}=s0` : `${url}=s0`;
+        return toLh3FullResUrl(url);
     }
 
     function getGeminiUserAttachmentMeta(T, originBase = 'https://gemini.google.com') {
@@ -2344,6 +2357,7 @@
         buildGeminiOrderedBlocks,
         formatBytes,
         isImageMime,
+        toLh3FullResUrl,
         normalizeMarks,
         mergeMarks,
         getMarksStorageKey,

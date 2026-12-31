@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.3
+// @version      1.1.4
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -659,10 +659,68 @@
         return segments;
     }
 
+    const LH3_FIFE_TAIL_RE = /=(?:s\d+|w\d+|h\d+|c|p|n|k|rj|rw|no|v\d|d)(?:-[a-z0-9_]+)*$/i;
+
+    function isLh3HostName(hostname) {
+        const h = String(hostname || '').toLowerCase();
+        return h === 'lh3.google.com' || h === 'lh3.googleusercontent.com';
+    }
+
+    function toLh3FullResUrl(url) {
+        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return typeof url === 'string' ? url : '';
+        try {
+            const u = new URL(url);
+            if (!isLh3HostName(u.hostname)) return url;
+            u.pathname = LH3_FIFE_TAIL_RE.test(u.pathname) ? u.pathname.replace(LH3_FIFE_TAIL_RE, '=s0') : `${u.pathname}=s0`;
+            return u.toString();
+        } catch (_) {
+            return url;
+        }
+    }
+
+    function candidateVariantKind(url) {
+        try {
+            const u = new URL(url);
+            const h = u.hostname.toLowerCase();
+            if (isLh3HostName(h)) {
+                const isS0 = /=s0$/i.test(u.pathname);
+                if (/^\/u\/\d+\//i.test(u.pathname)) return isS0 ? 'account-s0' : 'raw-fallback';
+                return isS0 ? 'direct-s0' : 'raw-fallback';
+            }
+            if (h === 'contribution.usercontent.google.com' || h === 'usercontent.google.com') return 'download-alt';
+        } catch (_) {}
+        return 'raw-fallback';
+    }
+
+    function prioritizePendingJobsInPlace(arr, startIdx, assetIds) {
+        if (!Array.isArray(arr) || !Array.isArray(assetIds) || !assetIds.length) return 0;
+        const start = Math.max(0, Math.min(arr.length, Number(startIdx) || 0));
+        if (start >= arr.length) return 0;
+        const ids = [];
+        const seen = new Set();
+        for (const raw of assetIds) {
+            const id = String(raw || '');
+            if (id && !seen.has(id)) { seen.add(id); ids.push(id); }
+        }
+        if (!ids.length) return 0;
+        const rest = arr.slice(start);
+        const byId = new Map();
+        for (const j of rest) if (j && j.assetId && !byId.has(j.assetId)) byId.set(j.assetId, j);
+        const picked = [];
+        const pickedIds = new Set();
+        for (const id of ids) {
+            const j = byId.get(id);
+            if (j && !pickedIds.has(j.assetId)) { picked.push(j); pickedIds.add(j.assetId); }
+        }
+        if (!picked.length) return 0;
+        const remaining = rest.filter((j) => !j || !pickedIds.has(j.assetId));
+        arr.splice(start, arr.length - start, ...picked, ...remaining);
+        return picked.length;
+    }
+
     function normalizeLh3OriginalUrl(url) {
         if (typeof url !== 'string') return '';
-        if (!/^https:\/\/lh3\.googleusercontent\.com\//i.test(url)) return url;
-        return url.replace(/=(?:s\d+|w\d+(?:-h\d+)?(?:-[a-zA-Z0-9_-]+)?|h\d+)$/i, '=s0');
+        return toLh3FullResUrl(url);
     }
 
     function isGeminiGeneratedImageLeaf(node) {
@@ -854,13 +912,6 @@
         return { jobs, pendingAssets, allJobs };
     }
 
-    function lh3S0FallbackVariant(url) {
-        if (typeof url !== 'string' || !/^https:\/\/lh3\.google(?:usercontent)?\.com\//i.test(url)) return '';
-        if (url.includes('?')) return '';
-        if (/=[^=/]+$/.test(url)) return url.replace(/=[^=/]+$/, '=s0');
-        return `${url}=s0`;
-    }
-
     function buildGeminiCandidateUrls(job, env = {}) {
         const originBase = env.originBase || (typeof location !== 'undefined' ? location.origin : 'https://gemini.google.com');
         const pathname = env.pathname !== undefined
@@ -871,44 +922,60 @@
         const acctMatch = String(accountPrefix || '').match(/^\/u\/(\d+)$/i);
         const acctNum = acctMatch ? acctMatch[1] : '';
 
-        const out = [];
-        const push = (u) => {
-            if (typeof u !== 'string') return;
-            let full = u;
+        const accountS0 = [];
+        const directS0 = [];
+        const downloadAlt = [];
+        const rawFallback = [];
+        const seen = new Set();
+        const pushInto = (bucket, rawU) => {
+            if (typeof rawU !== 'string') return;
+            let full = rawU;
             if (full.startsWith('/')) full = `${originBase}${full}`;
-            if (/^https?:\/\//i.test(full) && !out.includes(full)) out.push(full);
-        };
-        const addAccountVariants = (u) => {
-            if (!acctNum || typeof u !== 'string' || !u) return;
-            try {
-                const parsed = new URL(u);
-                if (parsed.hostname.toLowerCase() === 'lh3.google.com' && !/^\/u\/\d+\//i.test(parsed.pathname)) {
-                    push(`https://lh3.google.com/u/${acctNum}${parsed.pathname}${parsed.search}`);
-                }
-                if (parsed.hostname.toLowerCase() === 'contribution.usercontent.google.com' && !parsed.searchParams.has('authuser')) {
-                    parsed.searchParams.set('authuser', acctNum);
-                    push(parsed.toString());
-                }
-            } catch (_) {}
+            if (!/^https?:\/\//i.test(full) || seen.has(full)) return;
+            seen.add(full);
+            bucket.push(full);
         };
 
-        // 1. Live rendered DOM image URL first (most reliable signed/session URL).
-        push(env.domUrl);
-
-        // 2. Multi-account variants for base URLs and raw URLs.
         const basePool = [job.url, job.rawUrl, env.domUrl].filter(Boolean);
-        for (const u of basePool) addAccountVariants(u);
+        for (const u of basePool) {
+            const s0u = toLh3FullResUrl(u);
+            if (s0u && s0u.includes('=s0')) {
+                if (candidateVariantKind(s0u) === 'account-s0') pushInto(accountS0, s0u);
+                else pushInto(directS0, s0u);
+            }
+            if (acctNum) {
+                try {
+                    const parsed = new URL(s0u || u);
+                    if (parsed.hostname.toLowerCase() === 'lh3.google.com' && !/^\/u\/\d+\//i.test(parsed.pathname)) {
+                        pushInto(accountS0, `https://lh3.google.com/u/${acctNum}${parsed.pathname}${parsed.search}`);
+                    }
+                } catch (_) {}
+            }
+        }
+        // Reorder account-s0 ahead of direct-s0 regardless of insertion order.
+        const accountS0Ordered = accountS0.filter((u) => candidateVariantKind(u) === 'account-s0');
+        const directS0Ordered = directS0.filter((u) => candidateVariantKind(u) === 'direct-s0');
 
-        // 3. Raw unmodified A[3] + normalized lh3 variant (+ =s0 fallback variant).
-        push(job.rawUrl);
-        push(normalizeLh3OriginalUrl(job.rawUrl || job.url));
-        push(job.url);
-        push(lh3S0FallbackVariant(job.rawUrl || job.url));
+        for (const u of [job.downloadUrl].filter(Boolean)) {
+            pushInto(downloadAlt, u);
+            if (acctNum) {
+                try {
+                    const parsed = new URL(u.startsWith('/') ? `${originBase}${u}` : u);
+                    if (parsed.hostname.toLowerCase() === 'contribution.usercontent.google.com' && !parsed.searchParams.has('authuser')) {
+                        parsed.searchParams.set('authuser', acctNum);
+                        pushInto(downloadAlt, parsed.toString());
+                    }
+                } catch (_) {}
+            }
+        }
 
-        // 4. Download fallback A[7][1] (plus account variant of it) and relative A[3] resolved.
-        push(job.downloadUrl);
-        addAccountVariants(job.downloadUrl);
-        return out;
+        for (const u of [env.domUrl, job.rawUrl, job.url]) {
+            if (typeof u === 'string' && u && !u.startsWith('/') && !/=s0$/i.test(u.split('?')[0])) pushInto(rawFallback, u);
+            else if (typeof u === 'string' && u.startsWith('/')) {
+                try { if (!/=s0$/i.test(new URL(`${originBase}${u}`).pathname)) pushInto(rawFallback, u); } catch (_) {}
+            }
+        }
+        return [...accountS0Ordered, ...directS0Ordered, ...downloadAlt, ...rawFallback];
     }
 
     function collectGeminiDomImageHints(doc) {
@@ -1569,7 +1636,8 @@
                     'partition-origin': { key: 'partition-origin', cookiePartition: { topLevelSite: location.origin }, headers: baseHeaders }
                 };
                 const baseOrder = ['default', 'partition-google', 'partition-origin'];
-                const pref = ctx && typeof ctx.preferredGmMode === 'string' ? ctx.preferredGmMode : '';
+                const prefRaw = ctx && (ctx.preferredGmMode || (ctx.winningStrategy && ctx.winningStrategy.gmMode));
+                const pref = typeof prefRaw === 'string' ? prefRaw : '';
                 const orderedKeys = byMode[pref] ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder;
                 attempts = orderedKeys.map((k) => byMode[k]);
             } else {
@@ -1744,8 +1812,16 @@
             if (!useGeminiDualChannel) {
                 return downloadUrlToBuffer(job.url, null, ASSET_TIMEOUT_MS, signal);
             }
+            let orderedUrls = urls;
+            if (ctx && ctx.winningStrategy && ctx.winningStrategy.variantKind) {
+                const winKind = ctx.winningStrategy.variantKind;
+                orderedUrls = [
+                    ...urls.filter((u) => candidateVariantKind(u) === winKind),
+                    ...urls.filter((u) => candidateVariantKind(u) !== winKind)
+                ];
+            }
             let lastErr = new Error('无可用下载地址');
-            for (const candidateUrl of urls) {
+            for (const candidateUrl of orderedUrls) {
                 if (signal && signal.aborted) throw makeAbortError();
                 // Channel 1 only for same-origin URLs; cross-origin image hosts go straight to GM.
                 if (isSameOriginResourceUrl(candidateUrl)) {
@@ -1761,8 +1837,12 @@
                 try {
                     const gmRes = await fetchViaGM(candidateUrl, { Referer: `${location.origin}/` }, 12000, signal, ctx);
                     validateDownloadedAssetBytes(gmRes.buffer, gmRes.mimeType, job);
-                    if (ctx && gmRes.gmMode) ctx.preferredGmMode = gmRes.gmMode;
-                    return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || sniffMimeType(gmRes.buffer) || job.mime || '' };
+                    const vKind = candidateVariantKind(candidateUrl);
+                    if (ctx) {
+                        if (gmRes.gmMode) ctx.preferredGmMode = gmRes.gmMode;
+                        if (!ctx.winningStrategy && gmRes.gmMode) ctx.winningStrategy = { variantKind: vKind, gmMode: gmRes.gmMode };
+                    }
+                    return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || sniffMimeType(gmRes.buffer) || job.mime || '', gmMode: gmRes.gmMode || 'default', variantKind: vKind };
                 } catch (err) {
                     if (signal && signal.aborted) throw makeAbortError();
                     lastErr = err;
@@ -2967,7 +3047,8 @@
                     };
 
                     const orderedJobs = prioritizeTwoStageJobs(jobs);
-                    await mapWithConcurrency(orderedJobs, CONCURRENCY, async (job) => {
+                    const qState = { arr: orderedJobs.slice(), idx: 0 };
+                    const processJob = async (job) => {
                         const record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal);
                         if (ctrl.signal.aborted || !record) return;
                         archive.assets[job.assetId] = record;
@@ -2975,7 +3056,27 @@
                         done += 1;
                         enqueueUpdate(job.assetId, record, Boolean(job.isImage || isImageAssetJob(job)));
                         setPanelStatus(`正文已在工作台显示 · 后台下载附件 ${done}/${jobs.length}（可取消）`, false, Math.round(50 + (done / jobs.length) * 50));
-                    }, ctrl.signal);
+                    };
+                    activeTwoStage.prioritize = (assetIds) => prioritizePendingJobsInPlace(qState.arr, qState.idx, assetIds);
+                    activeTwoStage.queueState = qState;
+
+                    // Single-image probe locks (variantKind, gmMode) before releasing all concurrent workers.
+                    const imageCount = qState.arr.reduce((n, j) => n + (j && (j.isImage || isImageAssetJob(j)) ? 1 : 0), 0);
+                    if (!assetCtx.winningStrategy && imageCount > 1) {
+                        const probePos = qState.arr.findIndex((j) => j && (j.isImage || isImageAssetJob(j)));
+                        if (probePos >= qState.idx && probePos >= 0) {
+                            const probeJob = qState.arr.splice(probePos, 1)[0];
+                            await processJob(probeJob);
+                        }
+                    }
+                    const runWorkerLoop = async () => {
+                        while (!ctrl.signal.aborted && qState.idx < qState.arr.length) {
+                            const job = qState.arr[qState.idx++];
+                            await processJob(job);
+                        }
+                    };
+                    const workerCount = Math.min(CONCURRENCY, Math.max(0, qState.arr.length - qState.idx));
+                    await Promise.all(Array.from({ length: workerCount }, () => runWorkerLoop()));
 
                     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
                     if (ctrl.signal.aborted) {
@@ -3043,12 +3144,25 @@
                 s.retrying.delete(assetId);
             }
         }
+        function handlePrioritizeAssetsMessage(event) {
+            const s = activeTwoStage;
+            if (!s || typeof s.prioritize !== 'function' || !event || !event.data || event.data.type !== 'LOOMINARY_PRIORITIZE_ASSETS') return;
+            if (event.origin !== s.targetOrigin) return;
+            if (event.data.sessionId !== s.sessionId) return;
+            if (!Array.isArray(event.data.assetIds)) return;
+            try { s.prioritize(event.data.assetIds); } catch (_) {}
+        }
+
         const openerWinForRetry = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
+        const onTwoStageControlMessage = (event) => {
+            handleRetryAssetMessage(event);
+            handlePrioritizeAssetsMessage(event);
+        };
         if (openerWinForRetry && typeof openerWinForRetry.addEventListener === 'function') {
-            openerWinForRetry.addEventListener('message', (event) => { handleRetryAssetMessage(event); });
+            openerWinForRetry.addEventListener('message', onTwoStageControlMessage);
         }
         if (typeof window !== 'undefined' && window !== openerWinForRetry && typeof window.addEventListener === 'function') {
-            window.addEventListener('message', (event) => { handleRetryAssetMessage(event); });
+            window.addEventListener('message', onTwoStageControlMessage);
         }
 
         function onDownloadClicked() {
@@ -3432,6 +3546,9 @@
             getGeminiCandidateList,
             extractGeminiThinking,
             normalizeLh3OriginalUrl,
+            toLh3FullResUrl,
+            candidateVariantKind,
+            prioritizePendingJobsInPlace,
             isGeminiGeneratedImageLeaf,
             extractGeminiGeneratedImages,
             getGeminiUserAttachmentRefs,

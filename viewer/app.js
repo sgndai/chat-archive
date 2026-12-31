@@ -1235,7 +1235,9 @@
         if (state.viewMode === 'stream') {
             renderStreamView(pane, conv);
         } else {
+            if (streamPrioritizeObserver) { streamPrioritizeObserver.disconnect(); streamPrioritizeObserver = null; }
             pane.appendChild(buildDetailCard(conv, conv.nodesById.get(state.selectedNodeId) || base[0], base));
+            requestPrioritizeForContainer(pane);
         }
     }
 
@@ -2051,6 +2053,115 @@
         return box;
     }
 
+    function toLh3FullResUrl(url) {
+        const A = Adapters();
+        if (A && typeof A.toLh3FullResUrl === 'function') return A.toLh3FullResUrl(url);
+        return typeof url === 'string' ? url : '';
+    }
+
+    function getEmbeddedImageSrc(rec, fallbackMime) {
+        if (!rec || rec.encoding === 'utf8' || !rec.data) return '';
+        const mime = rec.mime_type || fallbackMime || 'image/png';
+        const dataUri = `data:${mime};base64,${rec.data}`;
+        if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return dataUri;
+        if (typeof rec._blobUrl === 'string' && rec._blobUrl) return rec._blobUrl;
+        try {
+            const bin = atob(String(rec.data).replace(/\s+/g, ''));
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const u = URL.createObjectURL(new Blob([bytes], { type: mime }));
+            if (typeof u !== 'string' || !u) return dataUri;
+            Object.defineProperty(rec, '_blobUrl', { value: u, writable: true, configurable: true, enumerable: false });
+            return u;
+        } catch (_) {
+            return dataUri;
+        }
+    }
+
+    function revokeEmbeddedBlobUrl(rec) {
+        if (!rec || typeof rec._blobUrl !== 'string' || !rec._blobUrl) return;
+        const u = rec._blobUrl;
+        try { delete rec._blobUrl; } catch (_) { rec._blobUrl = ''; }
+        try { if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(u); } catch (_) {}
+    }
+
+    function revokeConversationsBlobUrls(convs) {
+        for (const c of convs || []) {
+            if (!c || !c.assets) continue;
+            for (const rec of Object.values(c.assets)) revokeEmbeddedBlobUrl(rec);
+        }
+    }
+
+    let streamPrioritizeObserver = null;
+    let lastPrioritizeKey = '';
+
+    function resolveOpenerTargetOrigin() {
+        if (state.openerOrigin) return state.openerOrigin;
+        if (document.referrer) { try { return new URL(document.referrer).origin; } catch (_) {} }
+        return '';
+    }
+
+    function collectPendingImageIdsInContainer(rootEl) {
+        const conv = currentConv();
+        if (!rootEl || !conv || !rootEl.querySelectorAll) return [];
+        const ids = [];
+        const seen = new Set();
+        const addId = (aid) => {
+            if (!aid || seen.has(aid)) return;
+            const rec = conv.assets ? conv.assets[aid] : null;
+            const b = findBlockForAsset(conv, aid);
+            const isImg = (b && b.type === 'image') || (rec && String(rec.mime_type || '').startsWith('image/'));
+            const st = rec && rec.status ? rec.status : (b && b.status ? b.status : '');
+            if (isImg && st === 'pending') { seen.add(aid); ids.push(aid); }
+        };
+        if (rootEl.matches && rootEl.matches('[data-asset-slot]')) addId(rootEl.dataset.assetSlot);
+        rootEl.querySelectorAll('[data-asset-slot]').forEach((slot) => addId(slot.dataset.assetSlot));
+        rootEl.querySelectorAll('.asset-pending-image[data-pending-asset]').forEach((box) => addId(box.dataset.pendingAsset));
+        return ids;
+    }
+
+    function sendPrioritizeAssetIds(ids) {
+        if (!state.activeSessionId || !Array.isArray(ids)) return false;
+        const clean = [];
+        const seen = new Set();
+        for (const id of ids) { const s = String(id || ''); if (s && !seen.has(s)) { seen.add(s); clean.push(s); } }
+        if (!clean.length) return false;
+        const key = `${state.activeSessionId}:${clean.join(',')}`;
+        if (key === lastPrioritizeKey) return false;
+        const opener = window.opener;
+        if (!opener || opener.closed) return false;
+        const targetOrigin = resolveOpenerTargetOrigin();
+        if (!targetOrigin || targetOrigin === 'null') return false;
+        try {
+            opener.postMessage({ type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId: state.activeSessionId, assetIds: clean }, targetOrigin);
+            lastPrioritizeKey = key;
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function requestPrioritizeForContainer(rootEl) {
+        return sendPrioritizeAssetIds(collectPendingImageIdsInContainer(rootEl));
+    }
+
+    function setupStreamPrioritizeObserver(streamRoot) {
+        if (streamPrioritizeObserver) { streamPrioritizeObserver.disconnect(); streamPrioritizeObserver = null; }
+        if (!streamRoot) return;
+        const IO = root.IntersectionObserver;
+        const items = streamRoot.querySelectorAll('.stream-item');
+        if (typeof IO === 'function') {
+            streamPrioritizeObserver = new IO((entries) => {
+                for (const entry of entries || []) {
+                    if (entry && entry.isIntersecting && entry.target) requestPrioritizeForContainer(entry.target);
+                }
+            }, { root: $('reading-pane') || null, rootMargin: '300px 0px' });
+            items.forEach((it) => streamPrioritizeObserver.observe(it));
+        } else {
+            requestPrioritizeForContainer(streamRoot);
+        }
+    }
+
     function buildMediaBlockInner(conv, b) {
         const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
         const status = b.status || rec?.status || '';
@@ -2066,7 +2177,7 @@
                 box.className = 'media-block';
                 const img = document.createElement('img');
                 img.className = 'msg-image';
-                img.src = rec.encoding === 'utf8' ? rec.data : `data:${rec.mime_type || b.mimeType || 'image/png'};base64,${rec.data}`;
+                img.src = rec.encoding === 'utf8' ? rec.data : getEmbeddedImageSrc(rec, b.mimeType);
                 img.alt = b.filename || 'image';
                 img.setAttribute('loading', 'lazy');
                 img.loading = 'lazy';
@@ -2762,6 +2873,7 @@
             wrap.appendChild(art);
         });
         pane.appendChild(wrap);
+        setupStreamPrioritizeObserver(wrap);
     }
 
     function updateStreamSelection(scrollToSelected) {
@@ -3022,6 +3134,9 @@
                 const span = doc.createElement('span');
                 span.className = entry.display ? 'math-display' : 'math-inline';
                 span.dataset.tex = entry.raw;
+                span.dataset.texInner = String(entry.tex || '').trim();
+                span.classList.add('is-tex-copyable');
+                span.title = '双击复制 LaTeX 源码（Shift + 双击连带 $ 定界符复制）';
                 const katexApi = root.katex;
                 let rendered = false;
                 if (katexApi && typeof katexApi.renderToString === 'function') {
@@ -3151,7 +3266,116 @@
         wrap.appendChild(bodyWrap);
     }
 
-    function hardenRenderedDom(container) {
+    function buildMarkdownFenceBlockInto(wrap, pre, codeEl, codeText, lineCount, mdFenceDepth) {
+        const doc = wrap.ownerDocument || document;
+        const depth = Number.isFinite(mdFenceDepth) ? mdFenceDepth : 0;
+        wrap.classList.add('has-code-bar', 'is-md-fence');
+        wrap.dataset.collapsed = 'false';
+
+        const bodyWrap = doc.createElement('div');
+        bodyWrap.className = 'code-body';
+
+        const previewHost = doc.createElement('div');
+        previewHost.className = 'md-fence-preview md-content';
+        const sourceHost = doc.createElement('div');
+        sourceHost.className = 'md-fence-source-host html-source-host';
+        applyPrismHighlight(pre, codeEl, 'markdown', codeText);
+        markCodeWrapTarget(pre);
+        sourceHost.appendChild(pre);
+        bodyWrap.appendChild(previewHost);
+        bodyWrap.appendChild(sourceHost);
+
+        let mode = depth >= 1 ? 'source' : 'preview';
+        let previewRendered = false;
+        const ensurePreviewRendered = () => {
+            if (previewRendered) return;
+            previewRendered = true;
+            renderMarkdownSafeInto(previewHost, codeText, depth + 1);
+        };
+
+        const bar = doc.createElement('div');
+        bar.className = 'code-block-bar';
+        const barLeft = doc.createElement('span');
+        barLeft.className = 'code-bar-left';
+        const labelEl = doc.createElement('span');
+        labelEl.className = 'code-bar-label';
+        labelEl.textContent = `markdown · ${lineCount} 行`;
+
+        const collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
+            const col = bodyWrap.hidden = !bodyWrap.hidden;
+            wrap.dataset.collapsed = String(col);
+            collapseBtn.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+            collapseBtn.setAttribute('aria-expanded', String(!col));
+        }, 'code-collapse-btn');
+        collapseBtn.setAttribute('aria-expanded', 'true');
+        barLeft.appendChild(collapseBtn);
+        barLeft.appendChild(labelEl);
+        bar.appendChild(barLeft);
+        bar.addEventListener('click', (e) => {
+            if (e.target && e.target.closest && e.target.closest('button, input, a, .md-fence-seg')) return;
+            const col = bodyWrap.hidden = !bodyWrap.hidden;
+            wrap.dataset.collapsed = String(col);
+            collapseBtn.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+            collapseBtn.setAttribute('aria-expanded', String(!col));
+        });
+
+        const actions = doc.createElement('span');
+        actions.className = 'card-icon-actions';
+        const seg = doc.createElement('div');
+        seg.className = 'seg-group md-fence-seg';
+        const segBtns = [];
+        for (const m of [{ key: 'preview', label: '渲染' }, { key: 'source', label: '源码' }]) {
+            const b = doc.createElement('button');
+            b.type = 'button';
+            b.className = 'seg-btn';
+            b.dataset.mdFenceMode = m.key;
+            b.textContent = m.label;
+            b.addEventListener('click', (e) => { e.stopPropagation(); setMode(m.key); });
+            segBtns.push(b);
+            seg.appendChild(b);
+        }
+        seg.addEventListener('click', (e) => e.stopPropagation());
+        wireWheelCycle(seg, {
+            key: 'md-fence-mode',
+            getCount: () => 2,
+            getIndex: () => (mode === 'preview' ? 0 : 1),
+            onStep: (dir, nextIdx, curIdx) => { if (nextIdx !== curIdx) setMode(nextIdx === 1 ? 'source' : 'preview'); }
+        });
+        actions.appendChild(seg);
+
+        const wrapBtn = makeCodeWrapButton('code-bar-wrap-btn');
+        actions.appendChild(wrapBtn);
+        const copyBtn = makeCardIconBtn('复制 Markdown 源码', COPY_BTN_ICON_SVG, () => {
+            copyText(codeText).then(() => showToast('Markdown 源码已复制'));
+        }, 'code-copy-btn');
+        actions.appendChild(copyBtn);
+        bar.appendChild(actions);
+
+        const syncUi = () => {
+            wrap.dataset.previewMode = mode;
+            wrap.dataset.mdMode = mode;
+            previewHost.hidden = mode !== 'preview';
+            sourceHost.hidden = mode !== 'source';
+            wrapBtn.hidden = mode !== 'source';
+            for (const b of segBtns) {
+                const on = b.dataset.mdFenceMode === mode;
+                b.classList.toggle('active', on);
+                b.setAttribute('aria-pressed', String(on));
+            }
+        };
+        function setMode(nextMode) {
+            mode = nextMode === 'preview' ? 'preview' : 'source';
+            if (mode === 'preview') ensurePreviewRendered();
+            syncUi();
+        }
+
+        wrap.appendChild(bar);
+        wrap.appendChild(bodyWrap);
+        if (mode === 'preview') ensurePreviewRendered();
+        syncUi();
+    }
+
+    function hardenRenderedDom(container, mdFenceDepth = 0) {
         const doc = container.ownerDocument || document;
         const conv = currentConv();
         const webByUrl = new Map();
@@ -3177,7 +3401,9 @@
         });
         container.querySelectorAll('img').forEach((img) => {
             const src = img.getAttribute('src') || '';
-            const ok = /^https?:\/\//i.test(src) || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src);
+            let blobOk = false;
+            if (/^blob:/i.test(src)) { try { blobOk = new URL(src).origin === location.origin; } catch (_) { blobOk = false; } }
+            const ok = /^https?:\/\//i.test(src) || /^data:image\/(png|jpe?g|gif|webp|avif|bmp|x-icon);base64,/i.test(src) || blobOk;
             if (!ok) { img.replaceWith(doc.createTextNode(img.getAttribute('alt') || '[外部图片已移除]')); return; }
             img.setAttribute('loading', 'lazy');
             img.loading = 'lazy';
@@ -3213,7 +3439,8 @@
             wrap.appendChild(table);
         });
         container.querySelectorAll('pre').forEach((pre) => {
-            if (pre.closest && pre.closest('.code-wrap')) return;
+            if (pre.__codeHardened) return;
+            pre.__codeHardened = true;
             const codeEl = pre.querySelector('code');
             const langMatch = codeEl && codeEl.className ? /language-([a-zA-Z0-9_+-]+)/.exec(codeEl.className) : null;
             const lang = langMatch ? langMatch[1].toLowerCase() : '';
@@ -3225,6 +3452,10 @@
             wrap.className = 'code-wrap';
             pre.parentNode.insertBefore(wrap, pre);
 
+            if (lang === 'markdown' || lang === 'md') {
+                buildMarkdownFenceBlockInto(wrap, pre, codeEl, codeText, lineCount, mdFenceDepth);
+                return;
+            }
             if (isHtmlCode) {
                 buildCodeBlockBarInto(wrap, pre, codeText, 'HTML', { withHtmlPreview: true, defaultPreview: looksLikeFullHtmlComponent(codeText), lineCount, lang: 'html' });
                 return;
@@ -3243,9 +3474,14 @@
             btn.addEventListener('click', () => { copyText(pre.textContent || '').then(() => showToast('代码已复制')); });
             wrap.appendChild(btn);
         });
+        container.querySelectorAll('code').forEach((c) => {
+            if (c.closest('pre')) return;
+            c.title = '双击复制';
+            c.classList.add('is-copyable-inline');
+        });
     }
 
-    function renderMarkdownSafeInto(container, mdText) {
+    function renderMarkdownSafeInto(container, mdText, mdFenceDepth = 0) {
         container.textContent = '';
         const mathStore = [];
         const salt = Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(2, 9).toUpperCase().padEnd(6, 'Q');
@@ -3258,11 +3494,11 @@
                     USE_PROFILES: { html: true },
                     FORBID_TAGS: ['style', 'form', 'input', 'iframe', 'object', 'embed'],
                     FORBID_ATTR: ['style'],
-                    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|data:image\/(?:png|jpe?g|gif|webp);base64,)/i
+                    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|blob:|data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon);base64,)/i
                 });
                 container.innerHTML = cleanHtml;
                 restoreMathNodes(container, mathStore, salt);
-                hardenRenderedDom(container);
+                hardenRenderedDom(container, mdFenceDepth);
                 return;
             } catch (_) {}
         }
@@ -3375,7 +3611,7 @@
         const conv = currentConv();
         const out = [];
         const addItem = (src, caption, origUrl, page, assetId = '', block = null, allowDup = false) => {
-            if (!src || typeof src !== 'string' || !(isSafeHttpUrl(src) || /^data:image\//i.test(src))) return;
+            if (!src || typeof src !== 'string' || !(isSafeHttpUrl(src) || /^data:image\//i.test(src) || /^blob:/i.test(src))) return;
             if (!allowDup && out.some((it) => it.src === src)) return;
             out.push({ src, caption: caption || '', origUrl: origUrl || src, page: page || '', assetId: assetId || '', block });
         };
@@ -3390,7 +3626,7 @@
                     if (b.type === 'image') {
                         const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
                         const embeddedSrc = rec && rec.data && rec.status !== 'failed' && !b.failed
-                            ? (rec.encoding === 'utf8' ? rec.data : `data:${rec.mime_type || b.mimeType || 'image/png'};base64,${rec.data}`)
+                            ? (rec.encoding === 'utf8' ? rec.data : getEmbeddedImageSrc(rec, b.mimeType))
                             : '';
                         const remote = b.remoteUrl || rec?.remote_url || b.url || '';
                         addItem(embeddedSrc || (isSafeHttpUrl(remote) ? remote : ''), b.filename || '', isSafeHttpUrl(remote) ? remote : '', '', b.assetId || '', b, true);
@@ -3453,11 +3689,28 @@
         if (nextBtn) nextBtn.disabled = lbIndex >= lbItems.length - 1;
         const origLink = $('lightbox-orig-link');
         if (origLink) {
-            const orig = item.origUrl || item.src;
-            if (isSafeHttpUrl(orig) || /^data:image\//i.test(orig)) {
+            const conv = currentConv();
+            const rec = item.assetId && conv && conv.assets ? conv.assets[item.assetId] : null;
+            let orig = '';
+            if (rec && rec.status !== 'failed' && rec.data) {
+                orig = rec.encoding === 'utf8' ? rec.data : getEmbeddedImageSrc(rec, item.mime || rec.mime_type);
+            } else {
+                const remote = isSafeHttpUrl(item.origUrl || '') ? item.origUrl : (item.src || '');
+                if (isSafeHttpUrl(remote)) orig = toLh3FullResUrl(remote);
+            }
+            if (isSafeHttpUrl(orig) || /^data:image\//i.test(orig) || /^blob:/i.test(orig)) {
                 origLink.href = orig;
                 origLink.hidden = false;
             } else origLink.hidden = true;
+        }
+        const nearbyIds = [];
+        for (const idx of [lbIndex, lbIndex - 1, lbIndex + 1]) {
+            const it = lbItems[idx];
+            if (it && it.assetId) nearbyIds.push(it.assetId);
+        }
+        const convN = currentConv();
+        if (nearbyIds.length && convN && convN.assets) {
+            sendPrioritizeAssetIds(nearbyIds.filter((aid) => convN.assets[aid] && convN.assets[aid].status === 'pending'));
         }
         const pageLink = $('lightbox-page-link');
         if (pageLink) {
@@ -3893,6 +4146,8 @@
             const active = currentConv();
             const targets = active ? [active] : state.conversations.filter((c) => c.assets && Object.prototype.hasOwnProperty.call(c.assets, assetId));
             for (const conv of targets) {
+                const prevRec = conv.assets[assetId];
+                if (prevRec && prevRec !== record) revokeEmbeddedBlobUrl(prevRec);
                 conv.assets[assetId] = record;
                 if (conv.rawSource && conv.rawSource.assets) conv.rawSource.assets[assetId] = record;
                 for (const node of conv.nodesById.values()) {
@@ -3990,6 +4245,7 @@
         try {
             const { conversations } = Adapters().parseArchive(input);
             if (!conversations.length) throw new Error('归档中没有可显示的会话');
+            revokeConversationsBlobUrls(state.conversations);
             state.conversations = conversations;
             state.activeConvIndex = 0;
             state.convUi = new Map();
@@ -4026,6 +4282,7 @@
             } catch (e) { errors.push(`${f.name}: ${e.message}`); }
         }
         if (!allConvs.length) { showToast('导入失败：' + (errors[0] || '无有效会话')); return; }
+        revokeConversationsBlobUrls(state.conversations);
         state.conversations = allConvs;
         state.activeConvIndex = 0;
         state.convUi = new Map();
@@ -5275,6 +5532,42 @@
             window.addEventListener('pointermove', onMove, true);
             window.addEventListener('pointerup', onUp, true);
         });
+        const copiedFlashTimers = new WeakMap();
+        const triggerCopiedFlash = (el) => {
+            if (copiedFlashTimers.has(el)) clearTimeout(copiedFlashTimers.get(el));
+            el.classList.remove('is-copied-flash');
+            void el.offsetWidth;
+            el.classList.add('is-copied-flash');
+            copiedFlashTimers.set(el, setTimeout(() => { el.classList.remove('is-copied-flash'); copiedFlashTimers.delete(el); }, 450));
+        };
+        const clearSelectionSafe = () => {
+            try { const s = window.getSelection && window.getSelection(); if (s) { if (s.clear) s.clear(); s.removeAllRanges(); } } catch (_) {}
+        };
+        document.addEventListener('dblclick', (e) => {
+            const t = e.target;
+            if (!t || typeof t.closest !== 'function') return;
+            const mathEl = t.closest('.math-inline, .math-display');
+            if (mathEl) {
+                e.preventDefault();
+                e.stopPropagation();
+                const text = e.shiftKey
+                    ? String(mathEl.dataset.tex || '')
+                    : (mathEl.dataset.texInner !== undefined ? String(mathEl.dataset.texInner) : String(mathEl.dataset.tex || ''));
+                clearSelectionSafe();
+                triggerCopiedFlash(mathEl);
+                copyText(text).then(() => showToast(`已复制 LaTeX：${text.slice(0, 32)}`));
+                return;
+            }
+            const codeEl = t.closest('code');
+            if (!codeEl || (codeEl.closest && codeEl.closest('pre'))) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const text = codeEl.textContent || '';
+            clearSelectionSafe();
+            triggerCopiedFlash(codeEl);
+            copyText(text).then(() => showToast(`已复制：${text.slice(0, 32)}`));
+        });
+
         readingPaneEl.addEventListener('dblclick', (e) => {
             const handle = e.target.closest('.reading-width-handle');
             if (!handle) return;
@@ -5498,6 +5791,7 @@
         openLightbox,
         closeLightbox,
         wireWheelCycle,
+        getEmbeddedImageSrc,
         retryAssetInBackground,
         openLibraryView: showLibraryView,
         showWorkbenchView,

@@ -2407,7 +2407,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.strictEqual(sent[0].msg.type, 'LOOMINARY_RETRY_ASSET');
         assert.strictEqual(sent[0].origin, 'https://gemini.google.com');
         msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-img-fail', updates: [{ assetId: 'asset_img_fail', record: { filename: 'online.png', mime_type: 'image/png', size: 8, encoding: 'base64', data: 'iVBORw0KGgo=', status: 'embedded', error: null, remote_url: remoteImg, message_refs: [] } }] });
-        assert.ok(slot().querySelector('img.msg-image').getAttribute('src').startsWith('data:image/png;base64,'), 'slot replaced with embedded image after inline retry');
+        assert.ok(/^(?:data:image\/png;base64,|blob:)/.test(slot().querySelector('img.msg-image').getAttribute('src')), 'slot replaced with embedded image (blob/data URL) after inline retry');
 
         // Simulate later failed update -> online img again -> trigger img error -> falls back to failed card with 重试内嵌.
         msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-img-fail', updates: [{ assetId: 'asset_img_fail', record: Object.assign({}, failedImgRec) }] });
@@ -2641,7 +2641,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
             origin: 'http://localhost:8070'
         }));
         assert.strictEqual(pSlot().querySelector('.asset-pending-badge'), null, 'badge removed once base64 arrives');
-        assert.ok(pSlot().querySelector('img.msg-image').src.startsWith('data:image/png;base64,'), 'img replaced with embedded base64');
+        assert.ok(/^(?:data:image\/png;base64,|blob:)/.test(pSlot().querySelector('img.msg-image').src), 'img replaced with embedded bytes URL');
         dom.window.close();
     });
 
@@ -2912,6 +2912,186 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.ok(!toolsMd.includes('> 参考来源：'), 'includeTools=true does not append duplicate compact sources summary');
         const stripMd = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, Object.assign({}, opts, { citationMode: 'strip', includeTools: false })).markdown;
         assert.ok(!stripMd.includes('> 参考来源：'), 'citationMode=strip does not append compact sources summary');
+        dom.window.close();
+    });
+
+
+    await test('行内 <code> 双击复制纯文本，公式双击复制 texInner、Shift+双击复制含 $ 原文并闪烁高亮', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        const nativeConv = {
+            title: 'copy-test', current_node: 'n2',
+            mapping: {
+                root: { id: 'root', parent: null, children: ['n1'], message: null },
+                n1: { id: 'n1', parent: 'root', children: ['n2'], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['q'] } } },
+                n2: { id: 'n2', parent: 'n1', children: [], message: { id: 'm2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['占位'] } } }
+            }
+        };
+        assert.strictEqual(app.loadArchiveData(nativeConv, 'c.json'), true);
+        const conv = app._getState().currentConv();
+        const node = conv.nodesById.get('n2');
+        const md = "正文 `alpha-beta` 与 $E = mc^2$ 及 $$a+b=c$$\n\n```js\nconst z = 1;\n```";
+        node.blocks = [{ type: 'text', rawText: md, text: md }];
+        app._getState().state.viewMode = 'detail';
+        app.jumpToNode('n2');
+
+        const body = d.querySelector('.detail-body');
+        const codeEl = [...body.querySelectorAll('code')].find((c) => !c.closest('pre') && c.textContent === 'alpha-beta');
+        assert.ok(codeEl, 'inline code rendered');
+        assert.strictEqual(codeEl.getAttribute('title'), '双击复制');
+        codeEl.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.strictEqual(w.__clipboardWrites[w.__clipboardWrites.length - 1], 'alpha-beta', 'inline code copied exact textContent');
+        assert.ok(codeEl.classList.contains('is-copied-flash'), '.is-copied-flash added on code');
+        assert.ok(d.getElementById('toast').textContent.includes('已复制：alpha-beta'), 'toast shows copied snippet');
+
+        const mathEl = body.querySelector('.math-inline');
+        assert.ok(mathEl && mathEl.dataset.texInner === 'E = mc^2' && mathEl.dataset.tex.includes('E = mc^2'), 'math dataset has texInner and raw tex');
+        assert.ok(mathEl.getAttribute('title').includes('双击复制 LaTeX 源码'), 'math title set');
+        const innerKatex = mathEl.querySelector('.katex') || mathEl;
+        innerKatex.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.strictEqual(w.__clipboardWrites[w.__clipboardWrites.length - 1], 'E = mc^2', 'double-click copies clean texInner without $');
+        assert.ok(mathEl.classList.contains('is-copied-flash'), 'math gets .is-copied-flash');
+        assert.ok(d.getElementById('toast').textContent.startsWith('已复制 LaTeX：'), 'LaTeX toast prefix');
+
+        mathEl.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true, shiftKey: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.strictEqual(w.__clipboardWrites[w.__clipboardWrites.length - 1], mathEl.dataset.tex, 'Shift+double-click copies raw delimited tex');
+        assert.ok(w.__clipboardWrites[w.__clipboardWrites.length - 1].includes('$'), 'copied Shift payload includes $ delimiters');
+
+        const preCode = body.querySelector('pre code');
+        const cntBefore = w.__clipboardWrites.length;
+        preCode.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+        await Promise.resolve();
+        assert.strictEqual(w.__clipboardWrites.length, cntBefore, 'pre > code double-click is NOT intercepted as inline code');
+        dom.window.close();
+    });
+
+    await test('markdown 围栏块默认渲染、点击/滚轮切源码、复制始终拿原始源码、嵌套围栏不递归且默认源码', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        const nativeConv = {
+            title: 'fence-test', current_node: 'n2',
+            mapping: {
+                root: { id: 'root', parent: null, children: ['n1'], message: null },
+                n1: { id: 'n1', parent: 'root', children: ['n2'], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['q'] } } },
+                n2: { id: 'n2', parent: 'n1', children: [], message: { id: 'm2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['占位'] } } }
+            }
+        };
+        assert.strictEqual(app.loadArchiveData(nativeConv, 'f.json'), true);
+        const conv = app._getState().currentConv();
+        const node = conv.nodesById.get('n2');
+        const outerSource = "# 外层大标题\n- 列表项甲\n这里含 `inner-token` 行内代码\n```markdown\n## 内层小标题\n内层文字\n```";
+        const md = "````markdown\n# 外层大标题\n- 列表项甲\n这里含 `inner-token` 行内代码\n```markdown\n## 内层小标题\n内层文字\n```\n````";
+        node.blocks = [{ type: 'text', rawText: md, text: md }];
+        app._getState().state.viewMode = 'detail';
+        app.jumpToNode('n2');
+
+        const wrap = d.querySelector('.detail-body .code-wrap.is-md-fence');
+        assert.ok(wrap, 'markdown fence wrapped in .is-md-fence .code-wrap');
+        assert.ok(wrap.classList.contains('has-code-bar'), 'has .has-code-bar');
+        assert.strictEqual(wrap.dataset.previewMode, 'preview', 'outer fence defaults to preview mode');
+        const prev = wrap.querySelector('.md-fence-preview');
+        assert.strictEqual(prev.hidden, false, 'preview visible by default');
+        assert.ok(prev.querySelector('h1') && prev.querySelector('h1').textContent.includes('外层大标题'), 'preview rendered h1 HTML');
+        assert.ok(prev.querySelector('ul li'), 'preview rendered list item HTML');
+        assert.ok(wrap.querySelector('.code-bar-label').textContent.includes('markdown') && /· \d+ 行/.test(wrap.querySelector('.code-bar-label').textContent), 'label is markdown · N 行');
+
+        const innerWrap = prev.querySelector('.code-wrap.is-md-fence');
+        assert.ok(innerWrap, 'nested markdown fence created');
+        assert.strictEqual(innerWrap.dataset.previewMode, 'source', 'depth>=1 fence defaults to source mode');
+        assert.strictEqual(innerWrap.querySelector('.md-fence-preview').children.length, 0, 'nested preview not rendered by default (no infinite recursion)');
+
+        const copyBtn = wrap.querySelector('.code-block-bar .code-copy-btn');
+        copyBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        const copiedRaw = w.__clipboardWrites[w.__clipboardWrites.length - 1];
+        assert.strictEqual(copiedRaw.replace(/\n$/, ''), outerSource, 'copy button copies raw markdown source (minus pre trailing newline)');
+        assert.ok(!copiedRaw.includes('<h1>') && copiedRaw.includes('```markdown'), 'copied text is raw source with fences, not rendered HTML');
+        assert.strictEqual(d.getElementById('toast').textContent, 'Markdown 源码已复制');
+
+        const seg = wrap.querySelector('.md-fence-seg');
+        seg.querySelector('[data-md-fence-mode="source"]').dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+        assert.strictEqual(wrap.dataset.previewMode, 'source', 'click switched to source mode');
+        assert.strictEqual(wrap.querySelector('.md-fence-preview').hidden, true);
+        const srcPre = [...wrap.querySelectorAll('.md-fence-source-host pre')].find((p) => p.closest('.is-md-fence') === wrap);
+        assert.strictEqual(srcPre.hidden, false);
+        assert.ok(srcPre.classList.contains('code-wrapable'), 'source pre marked with markCodeWrapTarget');
+        assert.strictEqual(srcPre.textContent, copiedRaw, 'source pre holds same raw codeText copied by button');
+        assert.strictEqual(wrap.querySelector('.code-bar-wrap-btn').hidden, false, 'auto-wrap button visible in source mode');
+
+        seg.dispatchEvent(new w.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -120 }));
+        assert.strictEqual(wrap.dataset.previewMode, 'preview', 'wheel up switched back to preview mode');
+        assert.strictEqual(wrap.querySelector('.code-bar-wrap-btn').hidden, true, 'auto-wrap button hidden in preview mode');
+
+        const innerCode = [...prev.querySelectorAll('code')].find((c) => !c.closest('pre') && c.textContent === 'inner-token');
+        assert.ok(innerCode, 'inline code rendered inside md fence preview');
+        innerCode.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.strictEqual(w.__clipboardWrites[w.__clipboardWrites.length - 1], 'inner-token', 'nested preview inline code copied');
+
+        const shortRaw = "```md\n短段落\n```";
+        node.blocks = [{ type: 'text', rawText: shortRaw, text: shortRaw }];
+        app.jumpToNode('n2');
+        assert.ok(d.querySelector('.detail-body .code-wrap.is-md-fence .md-fence-preview p'), 'short md fence also auto-rendered');
+        dom.window.close();
+    });
+
+    await test('切楼层向 opener 发送 LOOMINARY_PRIORITIZE_ASSETS（精确 targetOpenerOrigin），Blob 缓存复用与灯箱原图链接策略', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        const nativeConv = {
+            title: 'prio-test', current_node: 'n3',
+            mapping: {
+                root: { id: 'root', parent: null, children: ['n1'], message: null },
+                n1: { id: 'n1', parent: 'root', children: ['n2'], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['图一'] } } },
+                n2: { id: 'n2', parent: 'n1', children: ['n3'], message: { id: 'm2', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['图二'] } } },
+                n3: { id: 'n3', parent: 'n2', children: [], message: { id: 'm3', author: { role: 'user' }, content: { content_type: 'text', parts: ['尾'] } } }
+            }
+        };
+        assert.strictEqual(app.loadArchiveData(nativeConv, 'p.json', 'sess-prio-live'), true);
+        const st = app._getState().state;
+        const conv = app._getState().currentConv();
+        conv.assets = {
+            p_a: { status: 'pending', mime_type: 'image/png', filename: 'a.png', remote_url: 'https://lh3.google.com/gg/a=s0' },
+            p_b: { status: 'pending', mime_type: 'image/png', filename: 'b.png', remote_url: 'https://lh3.google.com/gg/b=s0' },
+            emb: { status: 'embedded', encoding: 'base64', mime_type: 'image/png', filename: 'e.png', data: 'iVBORw0KGgo=' }
+        };
+        conv.nodesById.get('n1').blocks = [{ type: 'image', assetId: 'p_a', filename: 'a.png', remoteUrl: 'https://lh3.google.com/gg/a=s0', status: 'pending' }];
+        conv.nodesById.get('n2').blocks = [{ type: 'image', assetId: 'p_b', filename: 'b.png', remoteUrl: 'https://lh3.google.com/gg/b=s0', status: 'pending' }];
+        conv.nodesById.get('n3').blocks = [{ type: 'text', text: '无图' }, { type: 'image', assetId: 'emb', filename: 'e.png', remoteUrl: 'https://lh3.google.com/gg/emb=w800', status: 'embedded' }];
+
+        const sent = [];
+        const fakeOpener = { closed: false, postMessage(m, o) { sent.push({ m, o }); } };
+        Object.defineProperty(w, 'opener', { configurable: true, value: fakeOpener });
+        st.openerOrigin = 'https://gemini.google.com';
+        st.viewMode = 'detail';
+        app.jumpToNode('n1');
+        const pMsgs1 = sent.filter((x) => x.m.type === 'LOOMINARY_PRIORITIZE_ASSETS');
+        assert.ok(pMsgs1.length >= 1 && pMsgs1[pMsgs1.length - 1].m.assetIds.includes('p_a'), 'detail render for n1 sent LOOMINARY_PRIORITIZE_ASSETS with p_a');
+        assert.strictEqual(pMsgs1[pMsgs1.length - 1].m.sessionId, 'sess-prio-live');
+        assert.strictEqual(pMsgs1[pMsgs1.length - 1].o, 'https://gemini.google.com', 'exact targetOrigin used (never *)');
+
+        sent.length = 0;
+        app.jumpToNode('n2');
+        const pMsgs2 = sent.filter((x) => x.m.type === 'LOOMINARY_PRIORITIZE_ASSETS');
+        assert.ok(pMsgs2.some((x) => x.m.assetIds.includes('p_b') && !x.m.assetIds.includes('p_a')), 'floor switch to n2 prioritized p_b');
+
+        const embRec = conv.assets.emb;
+        const u1 = app.getEmbeddedImageSrc(embRec, 'image/png');
+        const u2 = app.getEmbeddedImageSrc(embRec, 'image/png');
+        assert.ok(u1 && u1 === u2 && embRec._blobUrl === u1, 'blob URL cached and reused');
+        assert.strictEqual(Object.keys(embRec).includes('_blobUrl'), false, '_blobUrl is non-enumerable');
+
+        app.jumpToNode('n3');
+        app.openLightbox(embRec._blobUrl || 'https://lh3.google.com/gg/emb=w800', { assetId: 'emb', origUrl: 'https://lh3.google.com/gg/emb=w800' });
+        const origLink = d.getElementById('lightbox-orig-link');
+        assert.strictEqual(origLink.getAttribute('href'), embRec._blobUrl, 'lightbox orig link points to local _blobUrl for embedded image');
+        app.closeLightbox();
+        app.openLightbox('https://lh3.google.com/gg/nonemb-token', { origUrl: 'https://lh3.google.com/gg/nonemb-token=w400' });
+        assert.strictEqual(d.getElementById('lightbox-orig-link').getAttribute('href'), 'https://lh3.google.com/gg/nonemb-token=s0', 'lightbox orig link uses toLh3FullResUrl for non-embedded remote');
+        app.closeLightbox();
         dom.window.close();
     });
 
