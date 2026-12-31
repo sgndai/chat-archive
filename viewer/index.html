@@ -117,36 +117,30 @@
                 <select id="conv-selector" class="conv-selector" title="切换会话" hidden></select>
                 <span class="asset-sync-status" id="asset-sync-status" role="status" hidden></span>
                 <div class="topbar-spacer"></div>
-                <div class="copy-split" id="copy-md-split">
-                    <button type="button" class="btn copy-split-main" id="btn-copy-md" title="按当前勾选与导出设置复制 Markdown">
-                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                        <span>复制 Markdown</span>
-                    </button>
-                    <button type="button" class="btn copy-split-toggle" id="btn-copy-md-menu" aria-haspopup="menu" aria-expanded="false" title="无损直复制（不改勾选）">
-                        <span aria-hidden="true">▾</span>
-                    </button>
-                    <div class="copy-menu" id="copy-md-menu" role="menu" hidden>
+                <button type="button" class="btn" id="btn-copy-md" title="按当前勾选与导出设置复制 Markdown">复制 Markdown</button>
+                <button type="button" class="btn" id="btn-download-md" title="下载当前勾选的 Markdown (.md)">下载 Markdown</button>
+                <button type="button" class="btn" id="btn-download-zip" title="下载当前勾选的 Markdown 与内嵌附件 (.zip)">下载 ZIP</button>
+                <button type="button" class="btn" id="btn-download-json" title="另存当前会话归档 JSON (.json)">下载 JSON</button>
+                <div class="download-split" id="download-split">
+                    <button type="button" class="btn" id="btn-download-menu" aria-haspopup="menu" aria-expanded="false" title="按标记无损直出与批量标记管理">标记与管理 <span aria-hidden="true">▾</span></button>
+                    <div class="copy-menu download-menu" id="download-menu" role="menu" hidden>
                         <div class="copy-menu-label" id="copy-menu-scope-label">当前范围标记直出（不改勾选）</div>
                         <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="undeleted" data-mode="copy"><span>复制：全部未删</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
                         <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="starred" data-mode="copy"><span>复制：仅星标</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
                         <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="completed" data-mode="copy"><span>复制：仅已完成</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
-                    </div>
-                </div>
-                <div class="copy-split download-split" id="download-split">
-                    <button type="button" class="btn download-split-toggle" id="btn-download-menu" aria-haspopup="menu" aria-expanded="false" title="下载 Markdown / ZIP / 归档 JSON（含无损直下载）">下载 <span aria-hidden="true">▾</span></button>
-                    <div class="copy-menu download-menu" id="download-menu" role="menu" hidden>
-                        <div class="copy-menu-label">当前勾选（遵循导出设置）</div>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="current" data-dl-format="md">下载 Markdown (.md)</button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="current" data-dl-format="zip">打包 Markdown + 附件 (.zip)</button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="current" data-dl-format="json">另存归档源文件 (.json)</button>
                         <div class="copy-menu-sep" role="separator"></div>
-                        <div class="copy-menu-label">无损直下载（不改勾选）</div>
+                        <div class="copy-menu-label">无损按标记直下载（不改勾选）</div>
                         <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="md"><span>全部未删：下载 .md</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
                         <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="zip"><span>全部未删：下载 .zip</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
                         <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="md"><span>仅星标：下载 .md</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
                         <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="zip"><span>仅星标：下载 .zip</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
                         <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="md"><span>仅已完成：下载 .md</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
                         <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="zip"><span>仅已完成：下载 .zip</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
+                        <div class="copy-menu-sep" role="separator"></div>
+                        <div class="copy-menu-label">当前勾选批量标记管理</div>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="completed"><span>将已选标为 ✓ 已完成</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="starred"><span>将已选标为 ★ 星标</span></button>
+                        <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="deleted"><span>将已选标为 🗑 删除</span></button>
                     </div>
                 </div>
                 <button type="button" class="btn btn-accent" id="btn-open-export">⚙ 导出设置</button>
@@ -274,6 +268,7 @@
                                 <label class="check-row"><input type="checkbox" id="opt-include-tools"><span>包含工具调用与返回</span></label>
                                 <label class="check-row"><input type="checkbox" id="opt-include-text-attachments" checked><span>包含文本附件原文</span></label>
                                 <label class="check-row"><input type="checkbox" id="opt-include-artifact" checked><span>包含 Canvas / Artifact 正文</span></label>
+                                <label class="check-row"><input type="checkbox" id="opt-include-timestamps"><span>包含消息时间</span></label>
                             </section>
 
                             <section class="setting-group sub-group">

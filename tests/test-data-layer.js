@@ -27,7 +27,7 @@ async function test(name, fn) {
 
 function assertSequentialFloorHeadings(md) {
     const nums = [];
-    const re = /^# (\d+)\. (User|AI|过渡)$/gm;
+    const re = /^# (\d+)\. (User|GPT|Gemini|AI|过渡)(?: \[[^\]]+\])?(?: \([^)]+\))?$/gm;
     let m;
     while ((m = re.exec(md))) nums.push({ n: Number(m[1]), role: m[2], start: m.index, end: m.index + m[0].length });
     assert.ok(nums.length > 0, 'has numbered floor headings');
@@ -289,7 +289,7 @@ async function run() {
 
             const concise = MarkdownBuilder.buildMarkdown(conv, MarkdownBuilder.MARKDOWN_PRESETS.concise);
             assert.strictEqual(concise.stats.floors, 2);
-            assert.ok(/^# 1\. User$/m.test(concise.markdown) && /^# 2\. AI$/m.test(concise.markdown) && !/^# 3\./m.test(concise.markdown));
+            assert.ok(/^# 1\. User$/m.test(concise.markdown) && /^# 2\. Gemini$/m.test(concise.markdown) && !/^# 3\./m.test(concise.markdown));
             assert.ok(!concise.markdown.includes('正在分别检索') && !concise.markdown.includes('fflate 库技术评估'), 'concise omits transitional & subagent process');
 
             const reasoning = MarkdownBuilder.buildMarkdown(conv, MarkdownBuilder.MARKDOWN_PRESETS.reasoning);
@@ -563,12 +563,170 @@ async function run() {
         const raw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'chatgpt-archive-sample.json'), 'utf8'));
         const conv = Adapters.parseArchive(raw).conversations[0];
         const md = MarkdownBuilder.buildMarkdown(conv, { includeThinking: true, includeTools: true, includeArtifactContent: false }).markdown;
-        const aiHead = md.indexOf('# 2. AI');
+        const aiHead = md.indexOf('# 2. GPT');
         const procHead = md.indexOf('<summary>思考与子任务过程');
         const bodyHead = md.indexOf('斐波那契通项');
         assert.ok(aiHead > -1 && procHead > aiHead && bodyHead > procHead, `AI header ${aiHead} < process ${procHead} < body ${bodyHead}`);
         const mdOff = MarkdownBuilder.buildMarkdown(conv, { includeThinking: false, includeTools: false, includeArtifactContent: false }).markdown;
         assert.ok(!mdOff.includes('思考与子任务过程'), 'process block omitted when thinking/tools/artifact all disabled');
+    });
+
+    function buildScheduledGeminiArchive() {
+        const convId = 'c_sched_test_01';
+        const S = 1767225600;
+        const makeEv = (t1, t9, us) => {
+            const ev = new Array(18).fill(null);
+            if (t1 !== null || t9 !== null) {
+                ev[12] = new Array(10).fill(null);
+                if (t1 !== null) ev[12][3] = t1;
+                if (t9 !== null) ev[12][9] = t9;
+            }
+            ev[17] = us;
+            return ev;
+        };
+        const makeTurn = ({ rid, prevRid = null, prevCandId = null, candId, userText, body, autoFlag = false, taskSlot, sec, nanos = 0, evs = [] }) => {
+            const cand = new Array(13).fill(null);
+            cand[0] = candId;
+            cand[1] = [body];
+            cand[2] = [];
+            if (taskSlot !== undefined) cand[12] = taskSlot;
+            const T = new Array(14).fill(null);
+            T[0] = [convId, rid];
+            T[1] = prevRid ? [convId, prevRid, prevCandId] : [convId];
+            T[2] = [[userText]];
+            T[3] = new Array(5).fill(null);
+            T[3][0] = [cand];
+            T[3][3] = candId;
+            T[3][4] = evs;
+            T[4] = [sec, nanos];
+            if (autoFlag) T[13] = [true];
+            return { T, candId };
+        };
+        const turns = [
+            makeTurn({
+                rid: 'r_base_task', candId: 'rc_base_task', userText: '请每天定时总结博弈论论文', body: '已为你创建定时任务。',
+                taskSlot: { '96': ['task_abc', 'Summarize game theory papers', null, '每天'] },
+                sec: S - 600, nanos: 123000000
+            }),
+            makeTurn({
+                rid: 'r_auto_1', prevRid: 'r_base_task', prevCandId: 'rc_base_task', candId: 'rc_auto_1', userText: '',
+                body: '第 1 天简报正文Alpha', autoFlag: true,
+                taskSlot: { '96': ['task_abc', 'Summarize game theory papers', 'run_001', '每天'] },
+                sec: S, nanos: 0,
+                evs: [
+                    makeEv('首轮思考步骤A', null, (S + 60) * 1e6),
+                    makeEv('首轮思考步骤B', '首轮思考补充', (S + 162) * 1e6),
+                    makeEv(null, null, 999),
+                    makeEv(null, null, 5e16)
+                ]
+            }),
+            makeTurn({
+                rid: 'r_auto_2', prevRid: 'r_auto_1', prevCandId: 'rc_auto_1', candId: 'rc_auto_2', userText: '',
+                body: '第 2 天简报正文Beta', autoFlag: false,
+                taskSlot: [{ '96': ['task_abc', 'Summarize game theory papers', 'run_002', '每天'] }],
+                sec: S + 86400, nanos: 0,
+                evs: [makeEv('次日思考T3', null, (S + 86400 + 26) * 1e6)]
+            }),
+            makeTurn({
+                rid: 'r_auto_3', prevRid: 'r_auto_2', prevCandId: 'rc_auto_2', candId: 'rc_auto_3', userText: '',
+                body: '第 3 天简报正文Gamma', autoFlag: true,
+                taskSlot: { '96': ['task_abc', '', 'run_003', '每天'] },
+                sec: S + 2 * 86400, nanos: 0, evs: []
+            })
+        ];
+        const archive = {
+            archive_format: 'conversation-archive', schema_version: 1,
+            metadata: { platform: 'gemini', conversation_id: convId, title: '每日博弈论简报' },
+            raw_snapshot: { endpoint: 'batchexecute', payload: [[...turns].reverse().map((t) => t.T)] },
+            assets: {}
+        };
+        return { archive, turns, S };
+    }
+
+    await test('Gemini 定时任务自动触发拆轮：独立成楼、T[3][4] 思考补齐、收发双时间戳与 merge 不误并', () => {
+        const { archive, turns, S } = buildScheduledGeminiArchive();
+        const conv = Adapters.parseArchive(JSON.stringify(archive)).conversations[0];
+
+        assert.strictEqual(Adapters.isGeminiContinuationTurn(turns[1].T), false, 'T[13] + runId auto-run turn not merged as continuation');
+        assert.strictEqual(Adapters.isGeminiContinuationTurn(turns[2].T), false, 'runId-only array-wrapped slot96 turn not merged');
+        const manualMeta = Adapters.extractGeminiScheduledTaskMeta(turns[0].T);
+        assert.strictEqual(manualMeta.isAutoRun, false, 'manual task creation runId=null has isAutoRun=false');
+        assert.strictEqual(manualMeta.runId, null);
+
+        const nonProcPath = Adapters.getActivePathIds(conv, {}).map((id) => conv.nodesById.get(id)).filter((n) => n && !Adapters.PROCESS_KINDS.has(n.kind));
+        assert.strictEqual(nonProcPath.length, 5, '1 manual turn (user+AI) + 3 independent auto-run AI floors');
+        const assistants = nonProcPath.filter((n) => n.kind === 'assistant_message');
+        assert.strictEqual(assistants.length, 4);
+        for (const rid of ['r_auto_1', 'r_auto_2', 'r_auto_3']) assert.strictEqual(conv.nodesById.has('user:' + rid), false, `no userNode for auto-run ${rid}`);
+
+        const [baseAi, auto1, auto2, auto3] = assistants;
+        assert.deepStrictEqual({ taskId: auto1.scheduledTask.taskId, title: auto1.scheduledTask.title, runId: auto1.scheduledTask.runId, frequency: auto1.scheduledTask.frequency, isAutoRun: auto1.scheduledTask.isAutoRun },
+            { taskId: 'task_abc', title: 'Summarize game theory papers', runId: 'run_001', frequency: '每天', isAutoRun: true });
+        assert.strictEqual(auto2.scheduledTask.runId, 'run_002');
+        assert.strictEqual(auto2.scheduledTask.isAutoRun, true);
+        assert.strictEqual(auto3.scheduledTask.isAutoRun, true);
+
+        assert.strictEqual(auto1.sentAt, new Date(S * 1000).toISOString(), 'sentAt from T[4]');
+        assert.strictEqual(auto1.completedAt, new Date((S + 162) * 1000).toISOString(), 'completedAt = max valid ev[17] us (out-of-range ignored)');
+        assert.strictEqual(auto1.timestamp, auto1.completedAt);
+        assert.strictEqual(auto2.sentAt, new Date((S + 86400) * 1000).toISOString());
+        assert.strictEqual(auto2.completedAt, new Date((S + 86400 + 26) * 1000).toISOString());
+        assert.strictEqual(auto3.completedAt, null, 'no step events -> completedAt null');
+        assert.strictEqual(auto3.timestamp, auto3.sentAt, 'falls back timestamp to sentAt');
+        assert.strictEqual(baseAi.completedAt, null);
+        assert.strictEqual(baseAi.timestamp, baseAi.sentAt);
+
+        const thinking1 = (auto1.processNodeIds || []).map((id) => conv.nodesById.get(id)).filter((n) => n && n.kind === 'thinking').map((n) => n.rawText).join('\n');
+        assert.ok(thinking1.includes('首轮思考步骤A') && thinking1.includes('首轮思考补充'), 'T[3][4] ev[12][3] & ev[12][9] thinking captured in single-turn branch');
+        const thinking2 = (auto2.processNodeIds || []).map((id) => conv.nodesById.get(id)).filter((n) => n && n.kind === 'thinking').map((n) => n.rawText).join('\n');
+        assert.ok(thinking2.includes('次日思考T3'), 'second auto-run thinking from T[3][4] captured');
+
+        const mergeMd = MarkdownBuilder.buildMarkdown(conv, { commentaryMode: 'merge', includeThinking: false, includeTools: false, includeArtifactContent: false }).markdown;
+        assert.strictEqual((mergeMd.match(/^# \d+\. /gm) || []).length, 5, 'commentaryMode merge keeps 5 separate floors (no consecutive AI merging)');
+        assert.strictEqual((mergeMd.match(/^# \d+\. Gemini/gm) || []).length, 4);
+        assert.ok(mergeMd.includes('# 3. Gemini [定时任务: Summarize game theory papers]') && mergeMd.includes('# 5. Gemini [定时任务]'), 'scheduled task label & empty-title fallback label present');
+        assert.ok(!mergeMd.includes('【正式回复】'), 'consecutive scheduled replies are not wrapped as thinking/formal merge');
+
+        const thinkMd = MarkdownBuilder.buildMarkdown(conv, { includeThinking: true, includeTools: false }).markdown;
+        assert.ok(thinkMd.includes('首轮思考步骤A') && thinkMd.includes('首轮思考补充') && thinkMd.includes('次日思考T3'), 'thinking steps also render in Markdown export');
+    });
+
+    await test('导出角色名 Gemini/GPT 区分与 includeTimestamps 秒级括号格式开关、ChatGPT update_time 优先', () => {
+        const fmtLocal = (iso) => {
+            const d = new Date(iso);
+            const p = (n) => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+        };
+        assert.strictEqual(MarkdownBuilder.DEFAULT_OPTIONS.includeTimestamps, false);
+
+        const { archive, S } = buildScheduledGeminiArchive();
+        const schedConv = Adapters.parseArchive(JSON.stringify(archive)).conversations[0];
+        const noTs = MarkdownBuilder.buildMarkdown(schedConv, { includeTimestamps: false }).markdown;
+        assert.ok(!/\(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\)/.test(noTs), 'no parenthesized timestamps by default');
+
+        const withTs = MarkdownBuilder.buildMarkdown(schedConv, { includeTimestamps: true }).markdown;
+        assert.ok(withTs.includes(`# 2. Gemini (${fmtLocal(new Date((S - 600) * 1000).toISOString())})`), `Gemini base header with seconds timestamp: ${withTs.slice(0, 400)}`);
+        assert.ok(withTs.includes(`# 3. Gemini [定时任务: Summarize game theory papers] (${fmtLocal(new Date((S + 162) * 1000).toISOString())})`), 'scheduled badge + timestamp combined header');
+
+        const gmSample = Adapters.parseArchive(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8')).conversations[0];
+        const gmMd = MarkdownBuilder.buildMarkdown(gmSample, { includeTimestamps: true }).markdown;
+        assert.ok(/^# 2\. Gemini \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\)$/m.test(gmMd), 'plain Gemini reply uses # n. Gemini (time) without task tag');
+
+        const cgRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'chatgpt-archive-sample.json'), 'utf8'));
+        const cgMod = JSON.parse(JSON.stringify(cgRaw));
+        const msgA = cgMod.raw_snapshot.payload.mapping.a1_main.message;
+        msgA.update_time = msgA.create_time + 120;
+        const cgConv = Adapters.parseArchive(cgMod).conversations[0];
+        const a1 = cgConv.nodesById.get('a1_main');
+        assert.strictEqual(a1.completedAt, new Date(msgA.update_time * 1000).toISOString(), 'ChatGPT completedAt prefers update_time over create_time');
+        assert.strictEqual(a1.timestamp, a1.completedAt);
+        assert.ok(a1.sentAt && Date.parse(a1.sentAt) < Date.parse(a1.completedAt), 'ChatGPT assistant sentAt backfilled from nearest visible user ancestor');
+
+        const cgNoTs = MarkdownBuilder.buildMarkdown(cgConv, { includeTimestamps: false }).markdown;
+        assert.ok(cgNoTs.includes('# 1. User\n') && cgNoTs.includes('# 2. GPT\n') && !cgNoTs.includes('# 2. AI'), 'ChatGPT headers use GPT without timestamps');
+        const cgWithTs = MarkdownBuilder.buildMarkdown(cgConv, { includeTimestamps: true }).markdown;
+        const uNode = cgConv.nodesById.get('u1');
+        assert.ok(cgWithTs.includes(`# 1. User (${fmtLocal(uNode.timestamp)})`) && cgWithTs.includes(`# 2. GPT (${fmtLocal(a1.timestamp)})`), 'ChatGPT headers append local YYYY-MM-DD HH:mm:ss');
     });
 
     console.log(`\nData layer tests: ${passed} passed, ${failed} failed`);

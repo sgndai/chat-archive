@@ -218,7 +218,7 @@ async function main() {
 
         // ============ PART A: Viewer on http://localhost:8070/ ============
         await viewerClient.send('Page.navigate', { url: VIEWER_URL });
-        await waitFor(() => evalJs(viewerClient, `() => Boolean(window.ChatArchive && window.ChatArchive.App && document.getElementById('copy-md-menu'))`), 10000);
+        await waitFor(() => evalJs(viewerClient, `() => Boolean(window.ChatArchive && window.ChatArchive.App && document.getElementById('download-menu'))`), 10000);
 
         const ids = await evalJs(viewerClient, `(() => {
             window.ChatArchive.App.loadArchiveData(${JSON.stringify(sample1RawStr)}, 'canvas1.json');
@@ -368,8 +368,8 @@ async function main() {
         })()`);
         const menuState = await evalJs(viewerClient, `() => ({
             hidden: document.getElementById('download-menu').hidden,
-            starCount: document.querySelector('#copy-md-menu [data-mark-count="starred"]').textContent,
-            compCount: document.querySelector('#copy-md-menu [data-mark-count="completed"]').textContent,
+            starCount: document.querySelector('#download-menu [data-mark-count="starred"]').textContent,
+            compCount: document.querySelector('#download-menu [data-mark-count="completed"]').textContent,
             items: [...document.querySelectorAll('#download-menu .copy-menu-item')].map(b => b.textContent.trim())
         })`);
         console.log('A4 topbar menu state:', menuState);

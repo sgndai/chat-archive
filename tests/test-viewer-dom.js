@@ -29,12 +29,13 @@ const scripts = [
     'app.js'
 ].map((rel) => fs.readFileSync(path.join(VIEWER_DIR, rel), 'utf8'));
 
-function createViewerDom(url) {
+function createViewerDom(url, seedStorage = null) {
     const dom = new JSDOM(html, {
         url,
         runScripts: 'outside-only',
         pretendToBeVisual: true,
         beforeParse(window) {
+            if (seedStorage) for (const [k, v] of Object.entries(seedStorage)) window.localStorage.setItem(k, v);
             window.indexedDB = createMockIndexedDB();
             let blobSeq = 0;
             window.URL.createObjectURL = () => `blob:mock-${++blobSeq}`;
@@ -722,7 +723,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         app.loadArchiveData(JSON.parse(fs.readFileSync(p, 'utf8')), 'swarm.json');
         assert.strictEqual(doc2.querySelectorAll('#msg-list .msg-selectable').length, 2, 'left list has 1 user + 1 AI row');
         assert.ok(!doc2.getElementById('msg-list').textContent.includes('媒体 / 附件消息'), 'no fake media/attachment summary');
-        const aiRow = [...doc2.querySelectorAll('#msg-list .msg-selectable')].find((r) => r.textContent.includes('AI'));
+        const aiRow = [...doc2.querySelectorAll('#msg-list .msg-selectable')].find((r) => r.querySelector('.role-pill')?.textContent === 'Gemini');
         aiRow.click();
         const pd = doc2.querySelector('.detail-card > .stream-process');
         assert.ok(pd && pd.compareDocumentPosition(doc2.querySelector('.detail-body')) & win2.Node.DOCUMENT_POSITION_FOLLOWING, 'stream-process above detail body');
@@ -978,22 +979,22 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.ok(d.querySelector('#info-card-body').contains(d.getElementById('btn-reset-overrides')), '恢复默认 inside collapsible info-card');
         assert.ok(d.querySelector('.left-compact-links').contains(d.getElementById('btn-select-all-visible')) && d.querySelector('.left-compact-links').contains(d.getElementById('btn-select-none-visible')), '全选/清空 compact links inside info-card');
 
-        d.getElementById('btn-copy-md-menu').click();
-        const menu = d.getElementById('copy-md-menu');
+        d.getElementById('btn-download-menu').click();
+        const menu = d.getElementById('download-menu');
         assert.strictEqual(menu.hidden, false);
-        assert.strictEqual(menu.querySelectorAll('.copy-menu-item').length, 3, '3 direct copy items');
-        assert.deepStrictEqual(Array.from(menu.querySelectorAll('.copy-menu-item')).map((b) => b.dataset.markExport), ['undeleted', 'starred', 'completed']);
+        const copyItems = Array.from(menu.querySelectorAll('[data-mark-export]'));
+        assert.strictEqual(copyItems.length, 3, '3 direct copy items');
+        assert.deepStrictEqual(copyItems.map((b) => b.dataset.markExport), ['undeleted', 'starred', 'completed']);
         assert.strictEqual(menu.querySelector('[data-mark-count="starred"]').textContent, '(1)');
         assert.strictEqual(menu.querySelector('[data-mark-count="completed"]').textContent, '(1)');
         assert.match(menu.querySelector('[data-mark-count="undeleted"]').textContent, /^\(\d+\)$/);
+        assert.strictEqual(d.getElementById('btn-copy-md-menu'), null, 'legacy copy split button removed');
+        assert.strictEqual(d.getElementById('copy-md-menu'), null, 'legacy copy menu removed');
 
-        d.getElementById('btn-download-menu').click();
-        const dlMenu = d.getElementById('download-menu');
-        assert.strictEqual(dlMenu.hidden, false, 'download menu opens');
-        assert.strictEqual(menu.hidden, true, 'opening download menu closes copy menu');
-        assert.ok(dlMenu.querySelectorAll('[data-dl-export="current"]').length === 3);
-        assert.ok(dlMenu.querySelector('[data-dl-export="undeleted"][data-dl-format="md"]') && dlMenu.querySelector('[data-dl-export="starred"][data-dl-format="zip"]') && dlMenu.querySelector('[data-dl-export="completed"][data-dl-format="zip"]'), 'all 3 marks have md and zip direct downloads');
-        dlMenu.hidden = true;
+        assert.ok(menu.querySelectorAll('[data-dl-export="current"]').length === 0, 'current download items moved to topbar');
+        assert.strictEqual(menu.querySelectorAll('[data-dl-export]').length, 6, '6 marked direct download items');
+        assert.ok(menu.querySelector('[data-dl-export="undeleted"][data-dl-format="md"]') && menu.querySelector('[data-dl-export="starred"][data-dl-format="zip"]') && menu.querySelector('[data-dl-export="completed"][data-dl-format="zip"]'), 'all 3 marks have md and zip direct downloads');
+        menu.hidden = true;
 
         app.openExportModal();
         assert.strictEqual(d.querySelectorAll('[data-modal-mark-export]').length, 0, 'modal has no direct-mark-export group');
@@ -1005,7 +1006,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         app.closeExportModal();
 
         // undeleted copy via real menu click
-        d.getElementById('btn-copy-md-menu').click();
+        d.getElementById('btn-download-menu').click();
         menu.querySelector('[data-mark-export="undeleted"][data-mode="copy"]').click();
         await sleep(30);
         const copiedUndeleted = w.__clipboardWrites[w.__clipboardWrites.length - 1] || '';
@@ -1448,9 +1449,9 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
 
         // undeleted count = nonCommentary count minus the 1 deleted node
         const expectedUndeleted = nonCommentary.length - 1;
-        d.getElementById('btn-copy-md-menu').click();
-        assert.strictEqual(d.querySelector('#copy-md-menu [data-mark-count="undeleted"]').textContent, `(${expectedUndeleted})`, `undeleted count ${expectedUndeleted}`);
-        d.querySelector('#copy-md-menu [data-mark-export="undeleted"][data-mode="copy"]').click();
+        d.getElementById('btn-download-menu').click();
+        assert.strictEqual(d.querySelector('#download-menu [data-mark-count="undeleted"]').textContent, `(${expectedUndeleted})`, `undeleted count ${expectedUndeleted}`);
+        d.querySelector('#download-menu [data-mark-export="undeleted"][data-mode="copy"]').click();
         await sleep(20);
         const md = w.__clipboardWrites[w.__clipboardWrites.length - 1] || '';
         assert.ok(md.length > 50, 'undeleted markdown copied despite all manualOverrides=false');
@@ -1803,6 +1804,383 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         await app.refreshLibrary();
         assert.ok(app.getLibraryMetas().some((m) => m.title === 'ZIP拆分一') && app.getLibraryMetas().some((m) => m.title === 'ZIP拆分二'), 'ZIP split conversations present in library');
 
+        dom.window.close();
+    });
+
+    await test('Batch1 UI：Gemini/GPT 胶囊、定时徽章与耗时悬停、紧凑行 ⏰ 时间、包含消息时间开关联动持久化且不动预设高亮', async () => {
+        const domB = createViewerDom('http://localhost:8070/');
+        const w = domB.window, doc = w.document, app = w.ChatArchive.App;
+        const S = 1767225600;
+        const cand = new Array(13).fill(null);
+        cand[0] = 'rc_ui_auto1'; cand[1] = ['UI 定时简报正文内容测试']; cand[12] = { '96': ['t_ui', 'Summarize game theory papers', 'run_ui_1', '每天'] };
+        const ev = new Array(18).fill(null); ev[12] = new Array(10).fill(null); ev[12][3] = 'UI 思考步骤'; ev[17] = (S + 162) * 1e6;
+        const T = new Array(14).fill(null);
+        T[0] = ['c_ui_sched', 'r_ui_auto1']; T[1] = ['c_ui_sched'];
+        T[2] = [['']]; T[3] = new Array(5).fill(null); T[3][0] = [cand]; T[3][3] = 'rc_ui_auto1'; T[3][4] = [ev];
+        T[4] = [S, 0]; T[13] = [true];
+        const arch = { archive_format: 'conversation-archive', metadata: { platform: 'gemini', conversation_id: 'c_ui_sched', title: 'UI定时测试' }, raw_snapshot: { payload: [[[T]]] }, assets: {} };
+        assert.ok(app.loadArchiveData(JSON.stringify(arch), 'sched.json'));
+
+        const detail = doc.querySelector('.detail-card');
+        assert.ok(detail, 'detail card rendered');
+        assert.strictEqual(detail.querySelector('.role-pill').textContent, 'Gemini');
+        const badge = detail.querySelector('.scheduled-task-badge');
+        assert.ok(badge && badge.textContent.includes('⏰ Summarize game theory papers · 每天'), 'scheduled badge text');
+        const timeEl = detail.querySelector('.detail-time');
+        assert.ok(timeEl && /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(timeEl.textContent) && timeEl.textContent.includes('耗时 2m42s'), `time & duration: ${timeEl && timeEl.textContent}`);
+        assert.ok(timeEl.title.includes('发送/触发：') && timeEl.title.includes('→ 完成：'), 'hover title shows sent -> completed');
+
+        const schedRow = [...doc.querySelectorAll('#msg-list .msg-row-compact')].find((r) => r.dataset.nodeId.includes('r_ui_auto1'));
+        assert.ok(schedRow && schedRow.querySelector('.role-pill').textContent === 'Gemini');
+        const rt = schedRow.querySelector('.row-time.is-scheduled');
+        assert.ok(rt && rt.textContent.startsWith('⏰ ') && /\d{2}-\d{2} \d{2}:\d{2}/.test(rt.textContent) && /\d{2}:\d{2}:\d{2}$/.test(rt.title), 'compact row ⏰ short time + full seconds hover');
+
+        app.switchViewMode('stream');
+        await sleep(80);
+        assert.ok(doc.querySelector('.stream-item .scheduled-task-badge'), 'stream item header also renders scheduled badge');
+
+        const tsCb = doc.getElementById('opt-include-timestamps');
+        assert.ok(tsCb && tsCb.checked === false, 'timestamp checkbox present and unchecked by default');
+        app.openExportModal();
+        const activePresetBefore = doc.querySelector('#md-preset-group .seg-btn.active')?.dataset.mdPreset;
+        tsCb.checked = true;
+        tsCb.dispatchEvent(new w.Event('change', { bubbles: true }));
+        assert.strictEqual(app._getState().state.settings.includeTimestamps, true);
+        assert.strictEqual(JSON.parse(w.localStorage.getItem('chatArchive.exportSettings.v2')).includeTimestamps, true, 'persisted to exportSettings.v2');
+        assert.strictEqual(doc.querySelector('#md-preset-group .seg-btn.active')?.dataset.mdPreset, activePresetBefore, 'preset highlight unchanged by timestamp toggle');
+
+        openExportSource(w, doc);
+        const previewMd = doc.getElementById('export-preview-source').value;
+        assert.ok(/^# \d+\. Gemini.*\(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\)/m.test(previewMd), `preview markdown contains timestamp suffix: ${previewMd.slice(0, 200)}`);
+
+        app.loadArchiveData(JSON.parse(JSON.stringify(loadFixture('chatgpt-archive-sample.json'))), 'cg.json');
+        app.switchViewMode('detail');
+        await sleep(50);
+        assert.strictEqual(doc.querySelector('.detail-card .role-pill')?.textContent, 'GPT', 'ChatGPT detail pill is GPT');
+        domB.window.close();
+    });
+
+    await test('Batch2-1 单条详情左栏滚轮切条：上下移动、边界钳制、节流累积、Alt+滚轮与 stream 原生滚动', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, doc = w.document, app = w.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        app.switchViewMode('detail');
+        const listEl = doc.getElementById('msg-list');
+        const rows = [...listEl.querySelectorAll('.msg-selectable')];
+        assert.ok(rows.length >= 4, 'enough rows for wheel navigation');
+        app._getState().state.selectedNodeId = rows[0].dataset.nodeId;
+        rows[0].querySelector('.row-summary').click();
+        const sel = () => app._getState().state.selectedNodeId;
+
+        const wheel = (opts) => { const ev = new w.WheelEvent('wheel', Object.assign({ bubbles: true, cancelable: true }, opts)); listEl.dispatchEvent(ev); return ev; };
+        const evDown = wheel({ deltaY: 120 });
+        assert.strictEqual(evDown.defaultPrevented, true, 'detail wheel is preventDefault');
+        assert.strictEqual(sel(), rows[1].dataset.nodeId, 'wheel down steps to next item');
+
+        for (let i = 0; i < rows.length + 2; i++) wheel({ deltaY: 120 });
+        assert.strictEqual(sel(), rows[rows.length - 1].dataset.nodeId, 'clamped at last row, never out of bounds');
+
+        wheel({ deltaY: -120 });
+        assert.strictEqual(sel(), rows[rows.length - 2].dataset.nodeId, 'wheel up steps back');
+
+        const altEv = wheel({ deltaY: 120, altKey: true });
+        assert.strictEqual(altEv.defaultPrevented, false, 'Alt+wheel not intercepted');
+        assert.strictEqual(sel(), rows[rows.length - 2].dataset.nodeId, 'Alt+wheel keeps selection');
+
+        // Trackpad micro deltas accumulate to >=36 and respect ~45ms minimum interval
+        app._getState().state.selectedNodeId = rows[0].dataset.nodeId;
+        rows[0].click();
+        await sleep(50);
+        wheel({ deltaY: 12 }); wheel({ deltaY: 12 });
+        assert.strictEqual(sel(), rows[0].dataset.nodeId, 'accum below 36 does not step');
+        wheel({ deltaY: 12 });
+        assert.strictEqual(sel(), rows[1].dataset.nodeId, 'accum >=36 steps once');
+        wheel({ deltaY: 12 }); wheel({ deltaY: 12 }); wheel({ deltaY: 12 });
+        assert.strictEqual(sel(), rows[1].dataset.nodeId, 'rapid trackpad burst within 45ms throttled without fly-jump');
+        await sleep(55);
+        wheel({ deltaY: 12 }); wheel({ deltaY: 12 }); wheel({ deltaY: 12 });
+        assert.strictEqual(sel(), rows[2].dataset.nodeId, 'after interval trackpad can step again');
+
+        doc.querySelector('#view-mode-toggle [data-view-mode="stream"]').click();
+        assert.strictEqual(app._getState().state.viewMode, 'stream');
+        const streamEv = wheel({ deltaY: 120 });
+        assert.strictEqual(streamEv.defaultPrevented, false, 'stream mode wheel native scroll');
+        assert.strictEqual(sel(), rows[2].dataset.nodeId, 'stream mode wheel does not change selectedNodeId');
+        dom.window.close();
+    });
+
+    await test('Batch2-2 按住拖动连片勾选/取消、防漏行、边缘吞 click、Shift 区间选、避让控件与 Ctrl+A', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, doc = w.document, app = w.ChatArchive.App;
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        const listEl = doc.getElementById('msg-list');
+        const getRows = () => [...listEl.querySelectorAll('.msg-selectable')];
+        const pe = (target, type, extra = {}) => target.dispatchEvent(new w.MouseEvent(type, Object.assign({ bubbles: true, cancelable: true, button: 0 }, extra)));
+
+        // Mode A: start on row0 checkbox, jump directly to row2 (skip row1 target) -> all rows 0..2 swept
+        const selBefore = app._getState().state.selectedNodeId;
+        pe(getRows()[0].querySelector('input.row-check'), 'pointerdown', { clientX: 8, clientY: 20 });
+        assert.ok(listEl.classList.contains('is-drag-selecting'), 'drag mode class applied during drag');
+        pe(getRows()[2].querySelector('.row-summary'), 'pointermove', { clientX: 20, clientY: 60 });
+        pe(w, 'pointerup', { clientX: 20, clientY: 60 });
+        assert.ok(!listEl.classList.contains('is-drag-selecting'), 'drag class removed on pointerup');
+        const rowsA = getRows();
+        assert.strictEqual(rowsA[0].querySelector('input.row-check').checked, false);
+        assert.strictEqual(rowsA[1].querySelector('input.row-check').checked, false, 'skipped middle row also unchecked (interval fill)');
+        assert.strictEqual(rowsA[2].querySelector('input.row-check').checked, false);
+        // Release click swallowed synchronously
+        rowsA[2].querySelector('.row-summary').dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+        assert.strictEqual(app._getState().state.selectedNodeId, selBefore, 'drag release click swallowed without changing preview');
+        await sleep(10);
+
+        // Mode A single click (no movement) toggles once and is not reverted by click
+        pe(rowsA[0].querySelector('input.row-check'), 'pointerdown', { clientY: 20 });
+        pe(w, 'pointerup', { clientY: 20 });
+        getRows()[0].querySelector('input.row-check').dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+        assert.strictEqual(getRows()[0].querySelector('input.row-check').checked, true, 'single checkbox press-release toggles once');
+        await sleep(10);
+
+        // Mode B: press on summary, drag vertically >6px across rows to sweep, then plain small press preserves click select
+        const startChecked = getRows()[3].querySelector('input.row-check').checked;
+        pe(getRows()[3].querySelector('.row-summary'), 'pointerdown', { clientX: 60, clientY: 10 });
+        assert.strictEqual(app._getState().state.selectedNodeId, selBefore, 'not yet moved -> no sweep yet');
+        pe(getRows()[5].querySelector('.row-summary'), 'pointermove', { clientX: 60, clientY: 40 });
+        assert.strictEqual(getRows()[3].querySelector('input.row-check').checked, !startChecked, 'Mode B upgraded to sweep with !isChecked(start)');
+        assert.strictEqual(getRows()[4].querySelector('input.row-check').checked, !startChecked);
+        assert.strictEqual(getRows()[5].querySelector('input.row-check').checked, !startChecked);
+        pe(w, 'pointerup', { clientX: 60, clientY: 40 });
+        getRows()[5].querySelector('.row-summary').dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+        assert.strictEqual(app._getState().state.selectedNodeId, selBefore, 'Mode B release click swallowed');
+        await sleep(10);
+
+        // Plain small press on row summary + click -> normal selectNode behavior preserved
+        const row3Summary = getRows()[3].querySelector('.row-summary');
+        pe(row3Summary, 'pointerdown', { clientX: 60, clientY: 100 });
+        pe(row3Summary, 'pointermove', { clientX: 60, clientY: 103 });
+        pe(w, 'pointerup', { clientX: 60, clientY: 103 });
+        row3Summary.click();
+        assert.strictEqual(app._getState().state.selectedNodeId, getRows()[3].dataset.nodeId, 'normal row click selects node after non-drag press');
+
+        // Avoid interactive controls (comfortable .mark-btn)
+        doc.querySelector('#density-toggle [data-density="comfortable"]').click();
+        const markBtn = doc.querySelector('#msg-list .msg-card-comfortable .mark-btn');
+        const beforeAvoidChecks = getRows().map((r) => r.querySelector('input.row-check').checked);
+        pe(markBtn, 'pointerdown', { clientY: 10 });
+        pe(getRows()[4], 'pointermove', { clientY: 50 });
+        pe(w, 'pointerup', { clientY: 50 });
+        assert.ok(!listEl.classList.contains('is-drag-selecting') && getRows().every((r, i) => r.querySelector('input.row-check').checked === beforeAvoidChecks[i]), 'mark button press never starts drag sweep');
+        doc.querySelector('#density-toggle [data-density="compact"]').click();
+
+        // Shift+click checkbox range: single click row0 sets anchor, Shift+click row2 covers 0..2
+        doc.getElementById('btn-reset-overrides').click(); // deterministic baseline: non-commentary rows checked
+        const cb0 = getRows()[0].querySelector('input.row-check');
+        cb0.click(); // toggles row0 true->false via change handler and sets lastCheckAnchorId = row0
+        assert.strictEqual(cb0.checked, false, 'anchor checkbox clicked to unchecked');
+        assert.strictEqual(getRows()[3].querySelector('input.row-check').checked, true, 'row3 checked before Shift');
+        const cb3 = getRows()[3].querySelector('input.row-check');
+        cb3.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+        await sleep(5); // allow post-cancel activation DOM sync
+        for (let i = 0; i <= 3; i++) assert.strictEqual(getRows()[i].querySelector('input.row-check').checked, false, 'Shift+checkbox click range 0..3 all unchecked');
+        assert.strictEqual(getRows()[4].querySelector('input.row-check').checked, true, 'row4 outside Shift range untouched');
+
+        // Shift+click on list row: applies range from anchor to clicked row without jumping preview
+        const selBeforeShiftRow = app._getState().state.selectedNodeId;
+        getRows()[4].querySelector('.row-summary').dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+        assert.strictEqual(app._getState().state.selectedNodeId, selBeforeShiftRow, 'Shift+click row does not change preview selection');
+        assert.strictEqual(getRows()[4].querySelector('input.row-check').checked, false, 'Shift+click row applies range from anchor to clicked row');
+
+        // Ctrl+A inside left-col selects all and prevents browser blue-highlight default
+        const caEv = new w.KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true });
+        listEl.dispatchEvent(caEv);
+        assert.strictEqual(caEv.defaultPrevented, true, 'Ctrl+A in left-col preventDefault');
+        assert.ok(getRows().every((r) => r.querySelector('input.row-check').checked), 'Ctrl+A checks all visible rows');
+        const searchInput = doc.getElementById('msg-search');
+        const caInputEv = new w.KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true });
+        searchInput.dispatchEvent(caInputEv);
+        assert.strictEqual(caInputEv.defaultPrevented, false, 'Ctrl+A inside input not hijacked');
+        dom.window.close();
+    });
+
+    await test('Batch2-3 清空记忆与挑勾快照、全选/恢复默认恢复默认勾选、viewMode/scope/markFilter/总库筛选跨重载保持', async () => {
+        const cgPayload = loadFixture('chatgpt-archive-sample.json').raw_snapshot.payload;
+        const mkNative = (cid, title) => { const c = JSON.parse(JSON.stringify(cgPayload)); c.conversation_id = cid; c.title = title; return c; };
+        const nA = mkNative('conv_mem_A', '记忆会话A'), nB = mkNative('conv_mem_B', '记忆会话B'), nC = mkNative('conv_mem_C', '记忆会话C');
+
+        const dom1 = createViewerDom('http://localhost:8070/');
+        const w1 = dom1.window, d1 = w1.document, a1 = w1.ChatArchive.App;
+        a1.loadArchiveData(JSON.stringify([nA, nB]), 'two.json');
+        const summary = (doc) => doc.getElementById('checked-summary').textContent;
+        assert.ok(summary(d1).startsWith('已选 ') && !summary(d1).startsWith('已选 0 /'), 'initial default non-zero checked');
+
+        d1.getElementById('btn-select-none-visible').click();
+        assert.strictEqual(w1.localStorage.getItem('chatArchive.defaultSelectionMode'), 'none');
+        assert.ok(summary(d1).startsWith('已选 0 /'), 'after 清空 summary is 0/N');
+        const rows1 = [...d1.querySelectorAll('#msg-list .msg-selectable')];
+        rows1[0].querySelector('input.row-check').click();
+        rows1[2].querySelector('input.row-check').click(); // tick 2 explicit rows (skip commentary row1)
+        assert.ok(summary(d1).startsWith('已选 2 /'), 'manual picks give 2 checked, got: ' + summary(d1));
+        assert.strictEqual(w1.localStorage.getItem('chatArchive.defaultSelectionMode'), 'none', 'manual picks keep defaultSelectionMode none');
+
+        const sel = d1.getElementById('conv-selector');
+        sel.value = '1'; sel.dispatchEvent(new w1.Event('change', { bubbles: true }));
+        assert.ok(summary(d1).startsWith('已选 0 /'), 'switching to unseen conv B defaults to 0/N');
+        sel.value = '0'; sel.dispatchEvent(new w1.Event('change', { bubbles: true }));
+        assert.ok(summary(d1).startsWith('已选 2 /'), 'switching back to conv A restores 2 picks');
+
+        // Cross-window reload with shared localStorage snapshot
+        const seed = {};
+        for (let i = 0; i < w1.localStorage.length; i++) { const k = w1.localStorage.key(i); seed[k] = w1.localStorage.getItem(k); }
+        const dom2 = createViewerDom('http://localhost:8070/', seed);
+        const w2 = dom2.window, d2 = w2.document, a2 = w2.ChatArchive.App;
+        a2.loadArchiveData(JSON.stringify([nA, nB]), 'two.json');
+        assert.ok(summary(d2).startsWith('已选 2 /'), 'after full reload conv A restores 2 checked from convSelections snapshot');
+        a2.loadArchiveData(JSON.stringify(nC), 'c.json');
+        assert.ok(summary(d2).startsWith('已选 0 /'), 'brand-new conv C after reload defaults to 0/N');
+
+        d2.getElementById('btn-select-all-visible').click();
+        assert.strictEqual(w2.localStorage.getItem('chatArchive.defaultSelectionMode'), 'all');
+        a2.loadArchiveData(JSON.stringify(nC), 'c2.json');
+        assert.ok(!summary(d2).startsWith('已选 0 /'), 'new conv defaults back to checked after 全选');
+
+        a2.loadArchiveData(JSON.stringify([nA]), 'a.json');
+        d2.getElementById('btn-reset-overrides').click();
+        const savedMap = JSON.parse(w2.localStorage.getItem('chatArchive.convSelections.v1') || '{}');
+        assert.ok(!Object.prototype.hasOwnProperty.call(savedMap, 'conv_mem_A'), '恢复默认 clears persisted convSelections entry for conv A');
+        const uiA = a2._getState().getConvUi(a2._getState().currentConv());
+        assert.strictEqual(uiA.defaultChecked, true);
+        assert.strictEqual(Object.values(uiA.manualOverrides).filter((v) => v === true).length, 0, 'manualOverrides no true residues after 恢复默认');
+        dom2.window.close();
+
+        // View/branch/mark/library filter persistence across reload
+        const dom3 = createViewerDom('http://localhost:8070/');
+        const w3 = dom3.window, d3 = w3.document, a3 = w3.ChatArchive.App;
+        a3.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        d3.querySelector('#view-mode-toggle [data-view-mode="stream"]').click();
+        d3.querySelector('#branch-scope-toggle [data-scope="all"]').click();
+        d3.querySelector('#mark-filter-toggle [data-mark-filter="undeleted"]').click();
+        d3.getElementById('lib-filter-platform').value = 'gemini';
+        d3.getElementById('lib-filter-platform').dispatchEvent(new w3.Event('change', { bubbles: true }));
+        d3.getElementById('lib-filter-time').value = '30d';
+        d3.getElementById('lib-filter-time').dispatchEvent(new w3.Event('change', { bubbles: true }));
+        d3.getElementById('lib-filter-status').value = 'completed';
+        d3.getElementById('lib-filter-status').dispatchEvent(new w3.Event('change', { bubbles: true }));
+        d3.getElementById('lib-filter-sort').value = 'turnCount';
+        d3.getElementById('lib-filter-sort').dispatchEvent(new w3.Event('change', { bubbles: true }));
+        d3.getElementById('lib-btn-starred').click();
+        d3.getElementById('lib-filter-keyword').value = '临时关键词勿存';
+        d3.getElementById('lib-filter-keyword').dispatchEvent(new w3.Event('input', { bubbles: true }));
+        const libSaved = JSON.parse(w3.localStorage.getItem('chatArchive.libraryFilters.v1'));
+        assert.deepStrictEqual(libSaved, { platform: 'gemini', timeRange: '30d', status: 'completed', sortBy: 'turnCount', starredOnly: true }, 'library filters persisted without keyword');
+
+        const seed3 = {};
+        for (let i = 0; i < w3.localStorage.length; i++) { const k = w3.localStorage.key(i); seed3[k] = w3.localStorage.getItem(k); }
+        dom3.window.close();
+
+        const dom4 = createViewerDom('http://localhost:8070/', seed3);
+        const d4 = dom4.window.document, a4 = dom4.window.ChatArchive.App;
+        assert.strictEqual(a4._getState().state.viewMode, 'stream', 'viewMode restored on init');
+        assert.ok(d4.querySelector('#view-mode-toggle [data-view-mode="stream"]').classList.contains('active'), 'view-mode-toggle active class synced');
+        a4.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        const ui4 = a4._getState().getConvUi(a4._getState().currentConv());
+        assert.strictEqual(ui4.scope, 'all');
+        assert.strictEqual(ui4.markFilter, 'undeleted');
+        assert.ok(d4.querySelector('#branch-scope-toggle [data-scope="all"]').classList.contains('active'));
+        assert.ok(d4.querySelector('#mark-filter-toggle [data-mark-filter="undeleted"]').classList.contains('active'));
+        assert.strictEqual(d4.getElementById('lib-filter-platform').value, 'gemini');
+        assert.strictEqual(d4.getElementById('lib-filter-time').value, '30d');
+        assert.strictEqual(d4.getElementById('lib-filter-status').value, 'completed');
+        assert.strictEqual(d4.getElementById('lib-filter-sort').value, 'turnCount');
+        assert.strictEqual(d4.getElementById('lib-btn-starred').getAttribute('aria-pressed'), 'true');
+        assert.ok(d4.getElementById('lib-btn-starred').classList.contains('active'));
+        assert.strictEqual(d4.getElementById('lib-filter-keyword').value, '', 'keyword not restored');
+
+        // Library 重置筛选 also persists defaults
+        d4.getElementById('lib-btn-reset-filters').click();
+        const libAfterReset = JSON.parse(dom4.window.localStorage.getItem('chatArchive.libraryFilters.v1'));
+        assert.strictEqual(libAfterReset.platform, 'all');
+        assert.strictEqual(libAfterReset.starredOnly, false);
+        dom4.window.close();
+    });
+
+    await test('Batch3 顶栏 4 个独立一键导出按钮 + 标记与管理下拉菜单（三组内容、批量标记与关闭行为）', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+        const downloads = [];
+        w.HTMLAnchorElement.prototype.click = function () { downloads.push(this.download || ''); };
+        const origZip = w.JSZip;
+        w.JSZip = JSZipNode;
+
+        const btnIds = ['btn-copy-md', 'btn-download-md', 'btn-download-zip', 'btn-download-json'];
+        const expectedLabels = ['复制 Markdown', '下载 Markdown', '下载 ZIP', '下载 JSON'];
+        btnIds.forEach((id, i) => {
+            const b = d.getElementById(id);
+            assert.ok(b && b.tagName === 'BUTTON' && b.classList.contains('btn'), `${id} is standalone .btn`);
+            assert.ok(b.textContent.trim() === expectedLabels[i], `${id} text = ${expectedLabels[i]}`);
+            assert.strictEqual(b.closest('#download-menu'), null, `${id} not nested in menu`);
+        });
+        assert.strictEqual(d.getElementById('btn-copy-md-menu'), null);
+
+        d.getElementById('btn-copy-md').click();
+        await sleep(30);
+        assert.ok((w.__clipboardWrites[w.__clipboardWrites.length - 1] || '').includes('斐波那契'), 'btn-copy-md directly copies markdown');
+
+        d.getElementById('btn-download-md').click();
+        await sleep(30);
+        assert.ok(downloads[downloads.length - 1] && downloads[downloads.length - 1].endsWith('.md'), 'btn-download-md directly downloads .md');
+
+        d.getElementById('btn-download-zip').click();
+        for (let i = 0; i < 40 && !(downloads[downloads.length - 1] || '').endsWith('.zip'); i++) await sleep(50);
+        assert.ok(downloads[downloads.length - 1].endsWith('.zip'), 'btn-download-zip directly downloads .zip');
+
+        d.getElementById('btn-download-json').click();
+        await sleep(30);
+        assert.ok(downloads[downloads.length - 1].endsWith('.json'), 'btn-download-json directly downloads .json');
+
+        // Menu content groups & close behaviors
+        d.getElementById('btn-download-menu').click();
+        const menu = d.getElementById('download-menu');
+        assert.strictEqual(menu.hidden, false);
+        assert.ok(menu.querySelector('#copy-menu-scope-label'), 'scope label retained');
+        assert.strictEqual(menu.querySelectorAll('[data-mark-export][data-mode="copy"]').length, 3, 'group 1: 3 mark copy items');
+        assert.strictEqual(menu.querySelectorAll('[data-dl-export]').length, 6, 'group 2: 6 mark download items');
+        assert.strictEqual(menu.querySelectorAll('[data-dl-export="current"]').length, 0, 'no legacy current items');
+        assert.strictEqual(menu.querySelectorAll('[data-batch-mark]').length, 3, 'group 3: 3 batch mark items');
+        assert.strictEqual(menu.querySelectorAll('.copy-menu-sep').length, 2, 'two group separators');
+        d.body.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        assert.strictEqual(menu.hidden, true, 'Escape closes menu');
+
+        d.getElementById('btn-download-menu').click();
+        assert.strictEqual(menu.hidden, false);
+        d.getElementById('conv-title-text').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+        assert.strictEqual(menu.hidden, true, 'outside click closes menu');
+
+        // Batch mark management on currently checked items only
+        const conv = app._getState().currentConv();
+        const ui = app._getState().getConvUi(conv);
+        const candidates = w.ChatArchive.MarkdownBuilder.getCandidateMessageNodes(conv, { scope: ui.scope, branchSelection: ui.branchSelection });
+        const nonComm = candidates.filter((n) => n.kind !== 'commentary' && !n.isCommentary);
+        const targets = [nonComm[0], nonComm[2]];
+        for (const n of candidates) ui.manualOverrides[n.id] = false;
+        for (const t of targets) ui.manualOverrides[t.id] = true;
+
+        d.getElementById('btn-download-menu').click();
+        menu.querySelector('[data-batch-mark="starred"]').click();
+        assert.strictEqual(menu.hidden, true, 'batch mark closes menu');
+        assert.ok(targets.every((t) => conv.marks.messages[t.id] && conv.marks.messages[t.id].starred === true), '2 checked items starred');
+        const starredInStore = Object.keys(w.localStorage).filter((k) => k.startsWith('chatArchive.marks.')).map((k) => w.localStorage.getItem(k)).join('|');
+        assert.ok(targets.every((t) => starredInStore.includes(t.id)), 'batch marks persisted to localStorage');
+
+        d.getElementById('btn-download-menu').click();
+        menu.querySelector('[data-batch-mark="completed"]').click();
+        assert.ok(targets.every((t) => conv.marks.messages[t.id].completed === true), 'checked items marked completed');
+
+        d.getElementById('btn-download-menu').click();
+        menu.querySelector('[data-batch-mark="deleted"]').click();
+        assert.ok(targets.every((t) => conv.marks.messages[t.id].deleted === true && ui.manualOverrides[t.id] === false), 'batch delete sets mark and unchecks override consistent with single mark');
+
+        w.JSZip = origZip;
         dom.window.close();
     });
 

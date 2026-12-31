@@ -152,13 +152,13 @@ async function run() {
             })()`);
         }
         assert.ok(presetResults.concise.stats.includes('当前 2 条'), 'concise summary 2 floors');
-        assert.ok(presetResults.concise.md.includes('# 1. User') && presetResults.concise.md.includes('# 2. AI') && !presetResults.concise.md.includes('正在分别检索'), 'concise body clean');
+        assert.ok(presetResults.concise.md.includes('# 1. User') && presetResults.concise.md.includes('# 2. Gemini') && !presetResults.concise.md.includes('正在分别检索'), 'concise body clean');
         assert.ok(presetResults.reasoning.md.includes('fflate 库技术评估') && !presetResults.reasoning.md.includes('Browsing fflate GitHub README'), 'reasoning preset summary without full trace');
         assert.ok(presetResults.debug.md.includes('Browsing fflate GitHub README'), 'debug preset includes full trace');
         await shot(pageClient, 'v4-02-swarm-export-presets.png');
 
         // Compact JSON via 另存 .json real download
-        await evalJs(pageClient, `() => { document.querySelector('#download-menu [data-dl-export="current"][data-dl-format="json"]').click(); return true; }`);
+        await evalJs(pageClient, `() => { document.getElementById('btn-download-json').click(); return true; }`);
         const savedJsonPath = await waitFor(() => {
             const files = fs.readdirSync(DL_DIR).filter((f) => f.endsWith('.json') && !f.endsWith('.crdownload'));
             return files.length ? path.join(DL_DIR, files[0]) : null;
@@ -220,7 +220,7 @@ async function run() {
         assert.ok(attView.preview.includes('](attachments/'), 'embedded attachments linked relatively');
 
         // Trigger ZIP download in real Chrome
-        await evalJs(pageClient, `() => { document.querySelector('#download-menu [data-dl-export="current"][data-dl-format="zip"]').click(); return true; }`);
+        await evalJs(pageClient, `() => { document.getElementById('btn-download-zip').click(); return true; }`);
         const zipPath = await waitFor(() => {
             const files = fs.readdirSync(DL_DIR).filter((f) => f.endsWith('.zip') && !f.endsWith('.crdownload'));
             return files.length ? path.join(DL_DIR, files[0]) : null;

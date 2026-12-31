@@ -388,6 +388,151 @@ async function run() {
         assert.ok(fs.existsSync(path.join(rootDir, 'viewer/.nojekyll')), 'viewer/.nojekyll present');
     });
 
+    await test('buildCleanDebugDomSnapshot：安全脱水 DOM（白名单属性、侧边栏/样式/svg 剔除、公式折叠、Base64 与邮箱脱敏、零 innerHTML）', () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const html = `<!doctype html><html><body>
+            <aside>侧边栏外内容</aside>
+            <bard-sidenav-content>
+                <bard-sidenav>内嵌侧栏</bard-sidenav>
+                <nav>导航栏</nav>
+                <style>.secret-css{color:red}</style>
+                <script>window.__secret=1</script>
+                <noscript>ns</noscript>
+                <svg><circle r="4"/></svg>
+                <link rel="stylesheet" href="https://x/font.css"><meta name="x" content="y">
+                <iframe src="https://evil.example"></iframe><canvas></canvas>
+                <div id="chat-archive-controls">面板</div>
+                <div data-gv-timeline="1">时间轴</div><div data-marker-index="3">标记</div>
+                <!-- hidden-comment-should-go -->
+                <div id="turn-1" role="article" data-message-author-role="model" data-testid="msg-1" class="obf-class-ng-xyz" style="display:none" jslog="999" _ngcontent-a-b="1" data-custom-junk="drop">回复正文</div>
+                <span data-math="E = mc^2" class="katex math-cls"><span>拆字甲</span><span>拆字乙</span></span>
+                <span class="katex"><span class="katex-html">字形span</span><annotation encoding="application/x-tex">\\frac{a}{b}</annotation></span>
+                <img src="data:image/png;base64,QUJDREVGRw==" alt="base64图" class="img-cls">
+                <img src="blob:https://gemini.google.com/abcdef-1234" alt="blob图">
+                <button type="button" aria-label="张三的账号 zhangsan.test+1@example.com 个人资料" class="avatar-cls">账号</button>
+                <a href="/app/123" class="link-cls">链接</a>
+            </bard-sidenav-content>
+        </body></html>`;
+        const dom = new JSDOM(html, { url: 'https://gemini.google.com/app/123' });
+        const out = us.buildCleanDebugDomSnapshot(dom.window.document, 'gemini', 'https://gemini.google.com/app/123');
+        dom.window.close();
+
+        assert.ok(out.startsWith('<!-- clean-dom platform=gemini exported='), 'header metadata comment first');
+        assert.strictEqual((out.match(/<!--/g) || []).length, 1, 'all original HTML comments stripped, only header comment remains');
+        assert.strictEqual(us.buildCleanDebugDomSnapshot.toString().includes('innerHTML'), false, 'function source never touches innerHTML');
+        for (const gone of ['<style', '<script', '<noscript', '<svg', '<link', '<meta', '<iframe', '<canvas', 'chat-archive-controls', 'data-gv-timeline', 'data-marker-index', '内嵌侧栏', '导航栏', '侧边栏外内容', 'obf-class-ng-xyz', 'style="display:none"', 'jslog', '_ngcontent', 'data-custom-junk', 'class="katex', '拆字', '字形span', 'base64', 'QUJDREVGRw', 'blob:https', 'zhangsan.test+1@example.com', 'href="https://evil.example"']) {
+            assert.ok(!out.includes(gone), `snapshot must not contain ${gone}`);
+        }
+        for (const keep of ['<bard-sidenav-content', 'id="turn-1"', 'data-message-author-role="model"', 'data-testid="msg-1"', '$E = mc^2$', '$\\frac{a}{b}$', 'src="data:stripped"', '[redacted-email]', 'aria-label=', 'href="/app/123"']) {
+            assert.ok(out.includes(keep), `snapshot should contain ${keep}`);
+        }
+
+        const cgDom = new JSDOM('<body><main>ChatGPT主区</main><footer>页脚外内容</footer></body>', { url: 'https://chatgpt.com/c/abc' });
+        const cgOut = us.buildCleanDebugDomSnapshot(cgDom.window.document, 'chatgpt', 'https://chatgpt.com/c/abc');
+        cgDom.window.close();
+        assert.ok(cgOut.includes('ChatGPT主区') && !cgOut.includes('页脚外内容') && cgOut.includes('platform=chatgpt'), 'ChatGPT root prefers main');
+    });
+
+    await test('油猴面板「仅预览文字」forceIncludeAssets:false 不篡改 includeAssets 偏好，两分支均生效且等待放行时隐藏', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const samplePath = path.resolve(__dirname, '..', '..', 'gemini_Canvas 格式测试_2026-12-28.json');
+        const sampleRaw = JSON.parse(fs.readFileSync(fs.existsSync(samplePath) ? samplePath : path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = sampleRaw.raw_snapshot.payload[0];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+
+        const dom = new JSDOM('<!doctype html><html><body><main>mock</main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        const postedLoads = [];
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => {
+                    try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {}
+                }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') {
+                postedLoads.push({ msg, origin });
+            }
+        };
+        let openReturnsNull = false;
+        w.open = () => (openReturnsNull ? null : vWin);
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.GM_xmlhttpRequest = () => ({ abort() {} });
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        };
+        w.eval(src);
+
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, label) => {
+            for (let i = 0; i < 80; i++) { if (fn()) return; await sleep(50); }
+            throw new Error('timeout waiting: ' + label);
+        };
+        await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+        const sr = w.document.getElementById('chat-archive-controls').shadowRoot;
+        const previewTextBtn = sr.querySelector('[data-role="preview-text-only"]');
+        const mainPreviewBtn = sr.querySelector('[data-role="preview"]');
+        const includeCb = sr.querySelector('[data-role="include-assets"]');
+        assert.ok(previewTextBtn && previewTextBtn.textContent === '仅预览文字', 'preview-text-only button present with label');
+        assert.ok(sr.querySelector('[data-role="download-clean-dom"]'), 'download-clean-dom button present in panel');
+        assert.ok(sr.querySelector('[data-role="advanced-details"] [data-role="download-clean-dom"]'), 'download-clean-dom inside advanced-details');
+
+        const urlInput = sr.querySelector('[data-role="viewer-url"]');
+        urlInput.value = 'https://sgndai.github.io/chat-archive/';
+        urlInput.dispatchEvent(new w.Event('change', { bubbles: true }));
+        includeCb.checked = true;
+        includeCb.dispatchEvent(new w.Event('change', { bubbles: true }));
+        assert.strictEqual(w.localStorage.getItem('chatArchive.includeAssets'), 'true');
+
+        // Branch 1: normal two-stage popup flow with forceIncludeAssets:false
+        previewTextBtn.click();
+        assert.strictEqual(previewTextBtn.disabled, true, 'preview-text-only disabled while collecting');
+        await until(() => postedLoads.length === 1, 'first push (text-only)');
+        await until(() => !previewTextBtn.disabled && previewTextBtn.hidden === false, 'collect idle after text-only');
+        const firstData = postedLoads[0].msg.data;
+        const firstAssets = Object.values(firstData.content.assets || {});
+        assert.strictEqual(firstAssets.filter((a) => a.status === 'pending').length, 0, 'text-only push carries zero pending asset jobs');
+        assert.ok(!firstData.deferredAssets, 'text-only push not deferredAssets');
+        assert.ok(postedLoads[0].origin === 'https://sgndai.github.io', 'push targetOrigin derived from viewer URL origin');
+        assert.strictEqual(includeCb.checked, true, 'checkbox UI still checked after text-only');
+        assert.strictEqual(w.localStorage.getItem('chatArchive.includeAssets'), 'true', 'localStorage includeAssets untouched');
+
+        // Control: main preview respects includeAssets=true (still enabled); abort Phase-2 downloads right after push
+        mainPreviewBtn.click();
+        await until(() => postedLoads.length === 2, 'second push (main preview)');
+        const secondData = postedLoads[1].msg.data;
+        const secondPending = Object.values(secondData.content.assets || {}).filter((a) => a.status === 'pending');
+        assert.ok(secondPending.length > 0 || secondData.deferredAssets, 'main preview still downloads/queues assets when include-assets checked');
+        sr.querySelector('[data-role="cancel"]').click();
+        await until(() => !previewTextBtn.disabled && mainPreviewBtn.textContent === '预览与拆解', 'idle after cancelling main preview phase-2');
+
+        // Branch 2: popup-blocked fallback buildCurrentArchive with forceIncludeAssets:false, pendingReadyArchive hides text-only
+        openReturnsNull = true;
+        previewTextBtn.click();
+        await until(() => sr.querySelector('[data-role="status"]').textContent.includes('采集已完成'), 'popup-blocked fallback collected');
+        assert.strictEqual(previewTextBtn.hidden, true, 'preview-text-only hidden while pendingReadyArchive waits');
+        assert.strictEqual(previewTextBtn.disabled, true, 'preview-text-only disabled while pendingReadyArchive waits');
+        assert.strictEqual(mainPreviewBtn.textContent, '打开工作台查看');
+
+        openReturnsNull = false;
+        mainPreviewBtn.click(); // releases cached pendingReadyArchive to viewer
+        await until(() => postedLoads.length === 3, 'third push (cached pendingReadyArchive)');
+        const cachedAssets = Object.values(postedLoads[2].msg.data.content.assets || {});
+        assert.strictEqual(cachedAssets.filter((a) => a.status === 'pending').length, 0, 'popup-blocked fallback archive also had no pending assets (used effectiveIncludeAssets=false)');
+        assert.strictEqual(w.localStorage.getItem('chatArchive.includeAssets'), 'true', 'includeAssets still true after both branches');
+        assert.strictEqual(includeCb.checked, true);
+
+        dom.window.close();
+        viewerDom.window.close();
+    });
+
     console.log(`\nUserscript tests: ${passed} passed, ${failed} failed`);
     if (failed) process.exitCode = 1;
 }

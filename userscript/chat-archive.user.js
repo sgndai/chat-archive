@@ -787,6 +787,71 @@
         throw lastErr;
     }
 
+    function buildCleanDebugDomSnapshot(doc, platform, urlStr) {
+        const docRef = doc || (typeof document !== 'undefined' ? document : null);
+        if (!docRef) return '';
+        const plat = platform || 'other';
+        const rootEl = plat === 'chatgpt'
+            ? (docRef.querySelector('main') || docRef.body)
+            : (docRef.querySelector('bard-sidenav-content') || docRef.querySelector('main') || docRef.body);
+        if (!rootEl) return '';
+        const clone = rootEl.cloneNode(true);
+
+        clone.querySelectorAll('style, script, noscript, svg, link, meta, iframe, canvas, bard-sidenav, side-navigation-v2, nav, #chat-archive-controls, [data-gv-timeline], [data-marker-index]').forEach((el) => el.remove());
+
+        const walker = docRef.createTreeWalker(clone, 128);
+        const comments = [];
+        while (walker.nextNode()) comments.push(walker.currentNode);
+        for (const c of comments) if (c.parentNode) c.parentNode.removeChild(c);
+
+        for (const el of Array.from(clone.querySelectorAll('[data-math]'))) {
+            el.textContent = '$' + (el.getAttribute('data-math') || '') + '$';
+        }
+        for (const el of Array.from(clone.querySelectorAll('.katex'))) {
+            if (el.hasAttribute('data-math')) continue;
+            let tex = '';
+            for (const a of Array.from(el.querySelectorAll('annotation'))) {
+                if ((a.getAttribute('encoding') || '').toLowerCase().includes('x-tex')) { tex = String(a.textContent || '').trim(); break; }
+            }
+            if (tex) el.textContent = '$' + tex + '$';
+        }
+
+        const KEEP = new Set(['id', 'role', 'href', 'type', 'name', 'aria-label', 'aria-expanded', 'aria-pressed', 'aria-selected', 'aria-haspopup', 'data-test-id', 'data-testid', 'data-turn-status', 'data-math', 'data-message-author-role', 'data-message-id']);
+        const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+        for (const el of [clone, ...Array.from(clone.querySelectorAll('*'))]) {
+            if (!el || el.nodeType !== 1) continue;
+            const tag = String(el.tagName || '').toLowerCase();
+            for (const attr of Array.from(el.attributes || [])) {
+                if (!KEEP.has(attr.name) && !(tag === 'img' && attr.name === 'src')) el.removeAttribute(attr.name);
+            }
+            if (tag === 'img' && el.hasAttribute('src')) {
+                const src = el.getAttribute('src') || '';
+                if (/^(data|blob):/i.test(src)) el.setAttribute('src', 'data:stripped');
+            }
+            for (const attr of Array.from(el.attributes || [])) {
+                const cleaned = attr.value.replace(EMAIL_RE, '[redacted-email]');
+                if (cleaned !== attr.value) el.setAttribute(attr.name, cleaned);
+            }
+        }
+
+        const escText = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const escAttr = (s) => escText(s).replace(/"/g, '&quot;');
+        const VOID = new Set(['area', 'base', 'br', 'col', 'hr', 'img', 'input', 'source', 'wbr']);
+        const ser = (node) => {
+            if (node.nodeType === 3) return escText(node.nodeValue);
+            if (node.nodeType !== 1) return '';
+            const tag = String(node.tagName || '').toLowerCase();
+            let attrs = '';
+            for (const a of Array.from(node.attributes || [])) attrs += ' ' + a.name + '="' + escAttr(a.value) + '"';
+            if (VOID.has(tag)) return '<' + tag + attrs + '>';
+            let body = '';
+            for (const ch of Array.from(node.childNodes || [])) body += ser(ch);
+            return '<' + tag + attrs + '>' + body + '</' + tag + '>';
+        };
+        const compact = ser(clone).replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n');
+        return `<!-- clean-dom platform=${plat} exported=${new Date().toISOString()} -->\n` + compact;
+    }
+
     function resolveHostTheme({ colorSchemes = [], classNames = '', bgColors = [], prefersColorScheme = '' } = {}) {
         for (const cs of colorSchemes) {
             const tokens = String(cs || '').trim().toLowerCase().split(/\s+/);
@@ -1929,6 +1994,7 @@
         function syncCollectButtons() {
             if (!activeShadowRoot || !activeHost) return;
             const previewBtn = activeShadowRoot.querySelector('[data-role="preview"]');
+            const previewTextBtn = activeShadowRoot.querySelector('[data-role="preview-text-only"]');
             const downloadBtn = activeShadowRoot.querySelector('[data-role="download"]');
             const cancelBtn = activeShadowRoot.querySelector('[data-role="cancel"]');
             if (!previewBtn || !downloadBtn || !cancelBtn) return;
@@ -1938,6 +2004,7 @@
             if (busy) {
                 previewBtn.disabled = true;
                 downloadBtn.disabled = true;
+                if (previewTextBtn) { previewTextBtn.hidden = false; previewTextBtn.disabled = true; }
                 previewBtn.textContent = '正在本页采集…';
                 previewBtn.classList.remove('ca-ready-btn');
                 cancelBtn.hidden = false;
@@ -1946,6 +2013,7 @@
             previewBtn.disabled = false;
             downloadBtn.disabled = false;
             cancelBtn.hidden = true;
+            if (previewTextBtn) { previewTextBtn.hidden = Boolean(pendingReadyArchive); previewTextBtn.disabled = Boolean(pendingReadyArchive); }
             if (pendingReadyArchive) {
                 previewBtn.textContent = '打开工作台查看';
                 previewBtn.classList.add('ca-ready-btn');
@@ -2031,8 +2099,9 @@
             return `${plat}_${title}_${new Date().toISOString().slice(0, 10)}.json`;
         }
 
-        function onPreviewClicked() {
+        function onPreviewClicked(opts = {}) {
             if (collectAbortCtrl) return;
+            const effectiveIncludeAssets = typeof opts.forceIncludeAssets === 'boolean' ? opts.forceIncludeAssets : Boolean(State.includeAssets);
             const target = resolveViewerTarget();
             if (target.error) { setPanelStatus(target.error, true); return; }
             const openerWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -2074,7 +2143,7 @@
                 (async () => {
                     try {
                         const archive = await buildCurrentArchive(
-                            { includeAssets: State.includeAssets, signal: ctrl.signal },
+                            { includeAssets: effectiveIncludeAssets, signal: ctrl.signal },
                             (text, pct) => setPanelStatus(text, false, pct)
                         );
                         if (ctrl.signal.aborted) throw makeAbortError();
@@ -2094,7 +2163,7 @@
             (async () => {
                 let flushTimer = null;
                 try {
-                    const includeAssets = Boolean(State.includeAssets);
+                    const includeAssets = effectiveIncludeAssets;
                     const { archive, jobs, ctx: chatCtx } = State.platform === 'gemini'
                         ? await collectGeminiTextArchive({ includeAssets, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct))
                         : await collectChatGPTTextArchive({ includeAssets, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct));
@@ -2267,6 +2336,7 @@
             safeSetInnerHTML(panel, `
                 <div class="ca-title"><span>Chat Archive</span><span class="ca-platform"></span></div>
                 <button type="button" class="ca-main-btn ca-btn-primary" data-role="preview">预览与拆解</button>
+                <button type="button" class="ca-main-btn ca-btn-secondary" data-role="preview-text-only" title="仅拉取对话文字快速打开工作台，不下载图片与生成附件">仅预览文字</button>
                 <button type="button" class="ca-main-btn ca-btn-secondary" data-role="download">下载 JSON</button>
                 <button type="button" class="ca-main-btn ca-btn-cancel" data-role="cancel" hidden>取消采集</button>
                 <label class="ca-row"><span>含附件/图片</span><input type="checkbox" data-role="include-assets"></label>
@@ -2283,6 +2353,8 @@
                             <input type="text" class="ca-input" data-role="workspace-id" placeholder="输入 ChatGPT-Account-Id" spellcheck="false">
                         </div>
                     </div>
+                    <button type="button" class="ca-main-btn ca-btn-secondary" data-role="download-clean-dom" style="font-size:11.5px;padding:6px 8px;margin-top:8px;margin-bottom:2px;">下载精简排障 DOM (.txt)</button>
+                    <small style="display:block;font-weight:400;opacity:0.82;line-height:1.35;color:var(--ca-muted)">仅提取主对话区结构，剔除字体/样式/侧边栏与账号信息</small>
                 </details>
             `);
             wrapEl.appendChild(panel);
@@ -2340,6 +2412,21 @@
 
             syncCollectButtons();
             q('[data-role="preview"]').addEventListener('click', () => onPreviewClicked());
+            q('[data-role="preview-text-only"]').addEventListener('click', () => onPreviewClicked({ forceIncludeAssets: false }));
+            q('[data-role="download-clean-dom"]').addEventListener('click', () => {
+                try {
+                    const content = buildCleanDebugDomSnapshot(document, State.platform, location.href);
+                    const m = String(location.href || '').match(/\/(?:app|c)\/([a-zA-Z0-9_-]+)/);
+                    const cid = m ? m[1] : '';
+                    const plat = String(State.platform || 'other').replace(/[^a-z]/gi, '') || 'other';
+                    const filename = `${plat}_clean_dom_${cid || Date.now()}.txt`;
+                    Utils.downloadBlob(new Blob([content], { type: 'text/plain;charset=utf-8' }), filename);
+                    const kb = (new Blob([content]).size / 1024).toFixed(1);
+                    setPanelStatus(`已下载精简排障 DOM（${filename}，约 ${kb} KB）`, false, 100);
+                } catch (err) {
+                    setPanelStatus('导出精简 DOM 失败：' + (err && err.message ? err.message : String(err)), true);
+                }
+            });
             q('[data-role="cancel"]').addEventListener('click', () => {
                 if (collectAbortCtrl) {
                     try { collectAbortCtrl.abort(); } catch (_) {}
@@ -2496,7 +2583,8 @@
             isAbortError,
             sleepAbortable,
             runWithTimeoutRetry,
-            resolveHostTheme
+            resolveHostTheme,
+            buildCleanDebugDomSnapshot
         };
     }
 })();

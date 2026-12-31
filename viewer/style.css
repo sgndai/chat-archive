@@ -101,7 +101,9 @@ button { cursor: pointer; }
     display: inline-flex; align-items: center; justify-content: center;
     background: var(--accent-soft); color: var(--accent);
 }
-.topbar-actions { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.topbar-actions { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; flex-wrap: nowrap; }
+.topbar-actions .btn { white-space: nowrap; flex-shrink: 0; padding: 0 10px; font-size: 12.5px; }
+.topbar-actions .btn-icon { padding: 0; width: 34px; }
 .topbar-spacer { flex: 1; }
 .topbar-view-toggle { flex-shrink: 0; }
 .topbar-view-toggle .seg-btn { flex: 0 0 auto; height: 27px; padding: 0 12px; }
@@ -296,6 +298,22 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; width: 14
     font-size: 12.5px; color: var(--text-body);
 }
 .msg-row-compact.selected .row-summary { color: var(--text-main); }
+.row-check-hit {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 22px; min-height: 22px; padding: 3px 4px; margin: -3px -3px;
+    border-radius: 4px; cursor: pointer; flex-shrink: 0; align-self: center;
+}
+.row-check-hit:hover { background: var(--bg-card); }
+.msg-list.is-drag-selecting, .msg-list.is-drag-selecting * { user-select: none; }
+.msg-list.is-drag-selecting .row-summary { user-select: none; }
+.row-time { font-size: 11px; color: var(--text-muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.row-time.is-scheduled { color: var(--text-body); }
+.scheduled-task-badge {
+    display: inline-flex; align-items: center; height: 20px; padding: 0 8px;
+    border-radius: 10px; font-size: 11px; color: var(--text-body);
+    background: var(--bg-card); border: 1px solid var(--border);
+    white-space: nowrap; max-width: 340px; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+}
 
 .row-steps {
     font-size: 10.5px; color: var(--text-muted); flex-shrink: 0;
@@ -587,14 +605,8 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; width: 14
     max-width: min(780px, 90vw); text-align: center;
 }
 
-/* Compact split copy button + marked direct export menu */
-.copy-split { position: relative; display: inline-flex; align-items: stretch; flex-shrink: 0; }
-.copy-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
-.copy-split-toggle {
-    border-left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;
-    width: 26px; padding: 0; font-size: 12px; color: var(--text-muted);
-}
-.copy-split-toggle:hover, .copy-split-toggle[aria-expanded="true"] { color: var(--text-main); background: var(--bg-card-hover); }
+/* Marked direct export & management dropdown menu */
+#download-split > #btn-download-menu[aria-expanded="true"] { color: var(--text-main); background: var(--bg-card-hover); }
 .copy-menu {
     position: absolute; top: calc(100% + 6px); right: 0; z-index: 1300;
     min-width: 248px; padding: 5px;

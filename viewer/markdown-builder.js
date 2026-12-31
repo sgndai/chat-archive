@@ -23,7 +23,9 @@
         includeTools: false,
         includeTextAttachments: true,
         includeArtifactContent: true,
+        includeTimestamps: false,
         manualOverrides: null,        // { [nodeId]: boolean }
+        defaultChecked: true,
         selectedNodeIds: null,        // optional explicit array/Set of node ids
         exactSelectedNodes: false,    // bypass manualOverrides/isNodeChecked for explicit selectedNodeIds
         branchSelection: null
@@ -58,7 +60,7 @@
             return overrides[node.id];
         }
         if (node.kind === 'commentary' && opts.commentaryMode === 'omit') return false;
-        return true;
+        return opts.defaultChecked !== false;
     }
 
     function isExportableMessageNode(node) {
@@ -485,10 +487,21 @@
         return value;
     }
 
-    function roleLabelForNode(node) {
+    function roleLabelForNode(node, conv) {
         if (node.kind === 'commentary' || node.isCommentary) return '过渡';
         if (node.role === 'user' || node.kind === 'user_message') return 'User';
-        return 'AI';
+        if (conv?.platform === 'gemini') return 'Gemini';
+        if (conv?.platform === 'chatgpt') return 'GPT';
+        const author = node.authorName && String(node.authorName).trim();
+        return author && author !== 'assistant' ? author : 'AI';
+    }
+
+    function formatExportTime(iso) {
+        if (!iso) return null;
+        const d = new Date(iso);
+        if (!Number.isFinite(d.getTime())) return null;
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     }
 
     function buildMarkdown(conversation, options) {
@@ -504,7 +517,15 @@
             const rendered = renderNodeBody(conversation, node, opts, attPlan.pathByBlock, (p) => itemPaths.add(p));
             const body = stripTrailingSeparators(rendered.body);
             if (!ContentNormalizer.isMeaningfulMarkdown(body)) continue;
-            items.push({ node, role: roleLabelForNode(node), body, isCommentary: Boolean(node.kind === 'commentary' || node.isCommentary), usedPaths: itemPaths });
+            items.push({
+                node,
+                role: roleLabelForNode(node, conversation),
+                body,
+                timestamp: node.timestamp || null,
+                scheduledTask: node.scheduledTask || null,
+                isCommentary: Boolean(node.kind === 'commentary' || node.isCommentary),
+                usedPaths: itemPaths
+            });
         }
         const keptPaths = new Set();
         for (const item of items) for (const p of item.usedPaths) keptPaths.add(p);
@@ -520,30 +541,51 @@
         if (opts.commentaryMode === 'merge') {
             for (let i = 0; i < items.length;) {
                 if (!items[i].isCommentary && items[i].role === 'User') {
-                    floors.push({ role: 'User', body: items[i].body });
+                    floors.push({ role: 'User', body: items[i].body, timestamp: items[i].timestamp, scheduledTask: items[i].scheduledTask });
                     i++;
                     continue;
                 }
                 const group = [];
-                while (i < items.length && items[i].role !== 'User') { group.push(items[i]); i++; }
+                while (i < items.length && items[i].role !== 'User') {
+                    const it = items[i];
+                    group.push(it);
+                    i++;
+                    if (!it.isCommentary) break;
+                }
+                const lastItem = group[group.length - 1];
                 if (group.length === 1) {
-                    floors.push({ role: group[0].role, body: group[0].body });
+                    floors.push({ role: lastItem.role, body: lastItem.body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask });
                 } else {
-                    const progress = group.slice(0, -1).map((g) => stripTrailingSeparators(g.body)).filter(Boolean);
-                    const formal = group[group.length - 1].body;
-                    const body = progress.length
-                        ? `【Thinking】\n\n${progress.join('\n\n').trim()}\n\n【正式回复】\n\n${formal}`
-                        : formal;
-                    floors.push({ role: 'AI', body });
+                    const lastIsFormal = !lastItem.isCommentary;
+                    const progress = (lastIsFormal ? group.slice(0, -1) : group).map((g) => stripTrailingSeparators(g.body)).filter(Boolean);
+                    if (lastIsFormal) {
+                        const body = progress.length
+                            ? `【Thinking】\n\n${progress.join('\n\n').trim()}\n\n【正式回复】\n\n${lastItem.body}`
+                            : lastItem.body;
+                        floors.push({ role: lastItem.role, body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask });
+                    } else {
+                        floors.push({ role: lastItem.role, body: progress.join('\n\n'), timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask });
+                    }
                 }
             }
         } else {
-            for (const item of items) floors.push({ role: item.role, body: item.body });
+            for (const item of items) floors.push({ role: item.role, body: item.body, timestamp: item.timestamp, scheduledTask: item.scheduledTask });
         }
 
         const title = String(conversation.title || '对话导出').replace(/\s+/g, ' ').trim();
         const header = title && opts.includeTitle !== false ? `# ${title}\n\n` : '';
-        const renderedFloors = floors.map((f, idx) => `# ${idx + 1}. ${f.role}\n\n${f.body.trim()}`);
+        const renderedFloors = floors.map((f, idx) => {
+            let head = `# ${idx + 1}. ${f.role}`;
+            if (f.scheduledTask && f.scheduledTask.isAutoRun) {
+                const t = String(f.scheduledTask.title || '').trim();
+                head += t ? ` [定时任务: ${t}]` : ' [定时任务]';
+            }
+            if (opts.includeTimestamps === true) {
+                const ts = formatExportTime(f.timestamp);
+                if (ts) head += ` (${ts})`;
+            }
+            return `${head}\n\n${f.body.trim()}`;
+        });
         const markdown = (header + renderedFloors.join('\n\n')).trimEnd() + '\n';
 
         return {

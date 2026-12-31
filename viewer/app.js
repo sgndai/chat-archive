@@ -12,7 +12,13 @@
         readingWidth: 'chatArchive.readingWidth',
         readingFullWidth: 'chatArchive.readingFullWidth',
         settings: 'chatArchive.exportSettings.v2',
-        artifactNames: 'chatArchive.artifactNames.v1'
+        artifactNames: 'chatArchive.artifactNames.v1',
+        defaultSelectionMode: 'chatArchive.defaultSelectionMode',
+        convSelections: 'chatArchive.convSelections.v1',
+        viewMode: 'chatArchive.viewMode',
+        branchScope: 'chatArchive.branchScope',
+        markFilter: 'chatArchive.markFilter',
+        libraryFilters: 'chatArchive.libraryFilters.v1'
     };
 
     const DEFAULT_READING_WIDTH = 960;
@@ -28,6 +34,7 @@
         selectedNodeId: null,
         searchQuery: '',
         density: 'compact',
+        defaultSelectionMode: 'all',
         leftWidth: 380,
         viewMode: 'detail',
         infoCollapsed: false,
@@ -46,6 +53,7 @@
             includeTools: false,
             includeTextAttachments: true,
             includeArtifactContent: true,
+            includeTimestamps: false,
             artifactNamingRule: 'original',
             confirmDownloadName: true,
             codeWrap: true
@@ -60,6 +68,9 @@
     }
     function lsSet(key, value) {
         try { if (window.localStorage) window.localStorage.setItem(key, value); } catch (_) {}
+    }
+    function lsGetJson(key, fallback) {
+        try { const raw = lsGet(key); if (!raw) return fallback; const v = JSON.parse(raw); return v && typeof v === 'object' && !Array.isArray(v) ? v : fallback; } catch (_) { return fallback; }
     }
 
     function clampLeftWidth(w) {
@@ -182,16 +193,46 @@
 
     function currentConv() { return state.conversations[state.activeConvIndex] || null; }
 
+    function readConvSelectionSnapshots() { return lsGetJson(LS_KEYS.convSelections, {}); }
+
+    function persistSelectionSnapshot(conv) {
+        if (!conv) return;
+        const ui = getConvUi(conv);
+        const all = readConvSelectionSnapshots();
+        all[conv.id] = {
+            defaultChecked: ui.defaultChecked !== false,
+            overrides: Object.assign({}, ui.manualOverrides),
+            updatedAt: Date.now()
+        };
+        const keys = Object.keys(all).sort((a, b) => ((all[b] && all[b].updatedAt) || 0) - ((all[a] && all[a].updatedAt) || 0));
+        const trimmed = {};
+        for (const k of keys.slice(0, 100)) trimmed[k] = all[k];
+        lsSet(LS_KEYS.convSelections, JSON.stringify(trimmed));
+    }
+
+    function clearSelectionSnapshot(convId) {
+        if (!convId) return;
+        const all = readConvSelectionSnapshots();
+        if (Object.prototype.hasOwnProperty.call(all, convId)) {
+            delete all[convId];
+            lsSet(LS_KEYS.convSelections, JSON.stringify(all));
+        }
+    }
+
     function getConvUi(conv) {
         if (!conv) return null;
         if (!state.convUi.has(conv.id)) {
+            const savedSel = readConvSelectionSnapshots()[conv.id];
+            const scopeSaved = lsGet(LS_KEYS.branchScope);
+            const mfSaved = lsGet(LS_KEYS.markFilter);
             state.convUi.set(conv.id, {
                 branchSelection: Adapters().initBranchSelection(conv),
-                scope: 'current',
+                scope: scopeSaved === 'all' ? 'all' : 'current',
                 detailTab: 'content',
                 contentSource: 'clean',
-                manualOverrides: seedManualOverrides(conv, {}),
-                markFilter: 'all',
+                defaultChecked: savedSel && typeof savedSel.defaultChecked === 'boolean' ? savedSel.defaultChecked : state.defaultSelectionMode !== 'none',
+                manualOverrides: seedManualOverrides(conv, savedSel && savedSel.overrides && typeof savedSel.overrides === 'object' ? savedSel.overrides : {}),
+                markFilter: ['all', 'starred', 'completed', 'undeleted'].includes(mfSaved) ? mfSaved : 'all',
                 expandedStreamProcess: new Set(),
                 artifactNames: loadConvArtifactNames(conv)
             });
@@ -369,13 +410,52 @@
         if (!iso) return '';
         const d = new Date(iso);
         if (!Number.isFinite(d.getTime())) return '';
-        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
     }
 
-    function roleLabel(node) {
+    function formatDurationCompact(ms) {
+        const sec = Math.round(ms / 1000);
+        if (sec < 60) return `${sec}s`;
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        return s ? `${m}m${s}s` : `${m}m`;
+    }
+
+    function makeScheduledTaskBadge(node) {
+        const st = node && node.scheduledTask;
+        if (!st || !st.isAutoRun) return null;
+        const el = document.createElement('span');
+        el.className = 'scheduled-task-badge';
+        const title = String(st.title || '').trim();
+        const freq = typeof st.frequency === 'string' ? st.frequency.trim() : '';
+        el.textContent = `⏰ ${title || '定时任务'}${freq ? ' · ' + freq : ''}`;
+        el.title = `定时任务自动触发${st.taskId ? ' · taskId: ' + st.taskId : ''}${st.runId ? ' · runId: ' + st.runId : ''}`;
+        return el;
+    }
+
+    function makeNodeTimeSpan(node, prefixText = '') {
+        const timeStr = formatFullTime(node.timestamp);
+        if (!timeStr) return null;
+        const el = document.createElement('span');
+        el.className = 'detail-time';
+        let durPart = '';
+        if (node.sentAt && node.completedAt) {
+            const sMs = Date.parse(node.sentAt), cMs = Date.parse(node.completedAt);
+            if (Number.isFinite(sMs) && Number.isFinite(cMs) && cMs - sMs >= 1000) durPart = ` · 耗时 ${formatDurationCompact(cMs - sMs)}`;
+        }
+        el.textContent = `${prefixText}${timeStr}${durPart}`;
+        const sStr = formatFullTime(node.sentAt), cStr = formatFullTime(node.completedAt);
+        el.title = sStr && cStr ? `发送/触发：${sStr} → 完成：${cStr}` : timeStr;
+        return el;
+    }
+
+    function roleLabel(node, conv = currentConv()) {
         if (node.kind === 'commentary' || node.isCommentary) return '过渡';
         if (node.role === 'user' || node.kind === 'user_message') return 'User';
-        return 'AI';
+        if (conv?.platform === 'gemini') return 'Gemini';
+        if (conv?.platform === 'chatgpt') return 'GPT';
+        const author = node.authorName && String(node.authorName).trim();
+        return author && author !== 'assistant' ? author : 'AI';
     }
 
     function rolePillClass(node) {
@@ -438,12 +518,19 @@
         return Object.assign({}, state.settings, {
             scope: ui.scope,
             manualOverrides: ui.manualOverrides,
+            defaultChecked: ui.defaultChecked !== false,
             branchSelection: ui.branchSelection
         });
     }
 
+    function isNodeCheckedForConv(conv, node) {
+        if (!conv || !node) return false;
+        const ui = getConvUi(conv);
+        return Builder().isNodeChecked(node, Object.assign({}, state.settings, { manualOverrides: ui.manualOverrides, defaultChecked: ui.defaultChecked !== false }));
+    }
+
     function isChecked(node) {
-        return Builder().isNodeChecked(node, { manualOverrides: getConvUi(currentConv()).manualOverrides, ...state.settings });
+        return isNodeCheckedForConv(currentConv(), node);
     }
 
     function setNodeChecked(conv, node, checked) {
@@ -452,10 +539,23 @@
         return false;
     }
 
+    function syncDetailCheckDom() {
+        const pane = $('reading-pane');
+        const cb = pane && pane.querySelector('.detail-check');
+        if (cb && currentConv()) {
+            const node = state.selectedNodeId ? currentConv().nodesById.get(state.selectedNodeId) : null;
+            if (node) cb.checked = isChecked(node);
+        }
+    }
+
     function handleNodeCheckboxChange(conv, node, checked) {
+        if (!conv || !node) return;
+        lastCheckAnchorId = node.id;
         setNodeChecked(conv, node, checked);
         updateCheckedSummary();
+        syncDetailCheckDom();
         refreshOpenExportPreview();
+        persistSelectionSnapshot(conv);
     }
 
     function getBaseLeftItems(conv) {
@@ -530,17 +630,73 @@
 
     // ----- DOM builders for controls -----
 
-    function makeCheckbox(checked, onChange, labelText) {
+    function makeCheckbox(checked, onChange, labelText, onShiftClick = null) {
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.checked = checked;
-        cb.addEventListener('click', (e) => e.stopPropagation());
+        cb.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (e.shiftKey && typeof onShiftClick === 'function') {
+                e.preventDefault();
+                onShiftClick();
+            }
+        });
         cb.addEventListener('change', (e) => {
             e.stopPropagation();
             onChange(cb.checked);
         });
         void labelText;
         return cb;
+    }
+
+    let lastCheckAnchorId = null;
+
+    function makeRowCheckboxWrap(conv, node) {
+        const wrap = document.createElement('span');
+        wrap.className = 'row-check-hit';
+        const cb = makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v), '', () => applyShiftRangeToNode(conv, node.id));
+        cb.className = 'row-check';
+        wrap.appendChild(cb);
+        return wrap;
+    }
+
+    function applyShiftRangeToNode(conv, nodeId) {
+        const listEl = $('msg-list');
+        if (!listEl || !conv) return;
+        const rows = Array.from(listEl.querySelectorAll('.msg-selectable'));
+        const ids = rows.map((r) => r.dataset.nodeId);
+        const ci = ids.indexOf(nodeId);
+        if (ci < 0) return;
+        const curNode = conv.nodesById.get(nodeId);
+        const targetChecked = !isNodeCheckedForConv(conv, curNode);
+        const ai = lastCheckAnchorId ? ids.indexOf(lastCheckAnchorId) : -1;
+        if (ai < 0) {
+            setNodeChecked(conv, curNode, targetChecked);
+            rows[ci].querySelectorAll('input.row-check').forEach((cb) => { cb.checked = targetChecked; });
+            lastCheckAnchorId = nodeId;
+        } else {
+            const lo = Math.min(ai, ci), hi = Math.max(ai, ci);
+            for (let i = lo; i <= hi; i++) {
+                const n = conv.nodesById.get(ids[i]);
+                if (!n) continue;
+                setNodeChecked(conv, n, targetChecked);
+                rows[i].querySelectorAll('input.row-check').forEach((cb) => { cb.checked = targetChecked; });
+            }
+        }
+        const syncAllRowDomChecked = () => {
+            for (const r of listEl.querySelectorAll('.msg-selectable')) {
+                const n = conv.nodesById.get(r.dataset.nodeId);
+                if (!n) continue;
+                const v = isNodeCheckedForConv(conv, n);
+                r.querySelectorAll('input.row-check').forEach((cb) => { cb.checked = v; });
+            }
+        };
+        syncAllRowDomChecked();
+        setTimeout(syncAllRowDomChecked, 0);
+        updateCheckedSummary();
+        syncDetailCheckDom();
+        refreshOpenExportPreview();
+        persistSelectionSnapshot(conv);
     }
 
     function makeBranchSwitcher(conv, node) {
@@ -625,8 +781,7 @@
         row.setAttribute('role', 'option');
         row.setAttribute('aria-selected', String(node.id === state.selectedNodeId));
 
-        row.appendChild(makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v)));
-        row.querySelector('input').className = 'row-check';
+        row.appendChild(makeRowCheckboxWrap(conv, node));
 
         const num = document.createElement('span');
         num.className = 'row-num';
@@ -635,14 +790,24 @@
 
         const pill = document.createElement('span');
         pill.className = 'role-pill ' + rolePillClass(node);
-        pill.textContent = roleLabel(node);
+        pill.textContent = roleLabel(node, conv);
         row.appendChild(pill);
 
         const summary = document.createElement('span');
         summary.className = 'row-summary';
         summary.textContent = summaryOf(conv, node) || '（媒体 / 附件消息）';
-        summary.title = summary.textContent;
+        const fullT = formatFullTime(node.timestamp);
+        summary.title = fullT ? `${summary.textContent}（${fullT}）` : summary.textContent;
         row.appendChild(summary);
+
+        const shortT = formatShortTime(node.timestamp);
+        if (shortT) {
+            const rt = document.createElement('span');
+            rt.className = 'row-time' + (node.scheduledTask?.isAutoRun ? ' is-scheduled' : '');
+            rt.textContent = (node.scheduledTask?.isAutoRun ? '⏰ ' : '') + shortT;
+            rt.title = fullT;
+            row.appendChild(rt);
+        }
 
         const stepCount = Array.isArray(node.processNodeIds) ? node.processNodeIds.length : 0;
         if (stepCount > 0) {
@@ -659,7 +824,10 @@
         const bs = makeBranchSwitcher(conv, node);
         if (bs) row.appendChild(bs);
 
-        row.addEventListener('click', () => selectNode(node.id));
+        row.addEventListener('click', (e) => {
+            if (e.shiftKey) { e.preventDefault(); applyShiftRangeToNode(conv, node.id); return; }
+            selectNode(node.id);
+        });
         return row;
     }
 
@@ -672,9 +840,7 @@
 
         const head = document.createElement('div');
         head.className = 'comf-head';
-        const cb = makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v));
-        cb.className = 'row-check';
-        head.appendChild(cb);
+        head.appendChild(makeRowCheckboxWrap(conv, node));
 
         const pill = document.createElement('span');
         pill.className = 'role-pill ' + rolePillClass(node);
@@ -715,7 +881,10 @@
         excerpt.textContent = summaryOf(conv, node) || '（媒体 / 附件消息）';
         card.appendChild(excerpt);
 
-        card.addEventListener('click', () => selectNode(node.id));
+        card.addEventListener('click', (e) => {
+            if (e.shiftKey) { e.preventDefault(); applyShiftRangeToNode(conv, node.id); return; }
+            selectNode(node.id);
+        });
         return card;
     }
 
@@ -864,13 +1033,10 @@
             numSpan.textContent = '#' + seq;
             meta.appendChild(numSpan);
         }
-        const timeStr = formatFullTime(node.timestamp);
-        if (timeStr) {
-            const t = document.createElement('span');
-            t.className = 'detail-time';
-            t.textContent = timeStr;
-            meta.appendChild(t);
-        }
+        const schedBadge = makeScheduledTaskBadge(node);
+        if (schedBadge) meta.appendChild(schedBadge);
+        const timeSpan = makeNodeTimeSpan(node);
+        if (timeSpan) meta.appendChild(timeSpan);
         const mSlug = node.modelSlug || conv.modelSlug;
         if (mSlug) {
             const m = document.createElement('span');
@@ -2036,10 +2202,11 @@
             pill.textContent = roleLabel(node);
             head.appendChild(pill);
 
-            const t = document.createElement('span');
-            t.className = 'detail-time';
-            t.textContent = `#${idx + 1}${formatShortTime(node.timestamp) ? ' · ' + formatShortTime(node.timestamp) : ''}`;
-            head.appendChild(t);
+            const schedBadge = makeScheduledTaskBadge(node);
+            if (schedBadge) head.appendChild(schedBadge);
+            const prefix = formatFullTime(node.timestamp) ? `#${idx + 1} · ` : `#${idx + 1}`;
+            const timeSpan = makeNodeTimeSpan(node, prefix);
+            if (timeSpan) head.appendChild(timeSpan);
 
             const bs = makeBranchSwitcher(conv, node);
             if (bs) head.appendChild(bs);
@@ -2132,6 +2299,7 @@
 
     function switchViewMode(nextMode, explicitAnchorId) {
         const mode = nextMode === 'stream' ? 'stream' : 'detail';
+        lsSet(LS_KEYS.viewMode, mode);
         if (mode === state.viewMode) return;
         const conv = currentConv();
         const pane = $('reading-pane');
@@ -2734,6 +2902,7 @@
         $('opt-include-tools').checked = Boolean(state.settings.includeTools);
         $('opt-include-text-attachments').checked = Boolean(state.settings.includeTextAttachments);
         $('opt-include-artifact').checked = Boolean(state.settings.includeArtifactContent);
+        if ($('opt-include-timestamps')) $('opt-include-timestamps').checked = Boolean(state.settings.includeTimestamps);
         if ($('artifact-naming-rule')) $('artifact-naming-rule').value = state.settings.artifactNamingRule || 'original';
         if ($('opt-confirm-download-name')) $('opt-confirm-download-name').checked = Boolean(state.settings.confirmDownloadName);
         syncMdPresetButtons();
@@ -2968,12 +3137,6 @@
         }
     }
 
-    function closeCopyMarkMenu() {
-        const menu = $('copy-md-menu'), btn = $('btn-copy-md-menu');
-        if (menu) menu.hidden = true;
-        if (btn) btn.setAttribute('aria-expanded', 'false');
-    }
-
     function closeDownloadMenu() {
         const menu = $('download-menu'), btn = $('btn-download-menu');
         if (menu) menu.hidden = true;
@@ -2992,6 +3155,32 @@
         });
         const plan = Builder().buildExportPlan(conv, opts);
         return { ids, plan };
+    }
+
+    function batchMarkCheckedNodes(type) {
+        if (!['starred', 'completed', 'deleted'].includes(type)) return false;
+        const conv = currentConv();
+        if (!conv) { showToast('请先打开归档'); return false; }
+        const nodes = getBaseLeftItems(conv).filter((n) => isChecked(n));
+        if (!nodes.length) { showToast('当前没有已勾选的消息'); return false; }
+        const ui = getConvUi(conv);
+        const marks = ensureConvMarks(conv);
+        for (const node of nodes) {
+            const cur = Object.assign({ starred: false, completed: false, deleted: false }, marks.messages[node.id] || {});
+            cur[type] = true;
+            marks.messages[node.id] = cur;
+            if (type === 'deleted') ui.manualOverrides[node.id] = false;
+        }
+        persistConvMarks(conv);
+        renderLeftList({ keepListScroll: true });
+        renderReadingPane();
+        renderLeftHeader(conv);
+        refreshMarkExportCounts();
+        refreshOpenExportPreview();
+        if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
+        const label = type === 'starred' ? '★ 星标' : type === 'completed' ? '✓ 已完成' : '🗑 删除';
+        showToast(`已将 ${nodes.length} 条已选消息标为 ${label}`);
+        return true;
     }
 
     async function runMarkExport(markType, mode) {
@@ -3612,16 +3801,326 @@
         return true;
     }
 
+    function selectAllVisibleNodes() {
+        const conv = currentConv();
+        if (!conv) return;
+        state.defaultSelectionMode = 'all';
+        lsSet(LS_KEYS.defaultSelectionMode, 'all');
+        getConvUi(conv).defaultChecked = true;
+        for (const n of getFilteredLeftItems(conv).filtered) setNodeChecked(conv, n, true);
+        renderLeftList({ keepListScroll: true });
+        updateCheckedSummary();
+        syncDetailCheckDom();
+        renderReadingPane();
+        renderExportPreview();
+        persistSelectionSnapshot(conv);
+    }
+
+    const wheelStepState = { accum: 0, dir: 0, lastTs: 0, lastStepTs: 0 };
+    const dragState = {
+        tracking: false, active: false, conv: null,
+        startNodeId: null, startRowEl: null, startIdx: -1, lastSweptIdx: -1,
+        targetChecked: true, startX: 0, startY: 0,
+        suppressClick: false, autoRaf: 0, autoDir: 0, lastClientX: 0, lastClientY: 0
+    };
+
+    function wireListGestures() {
+        const listEl = $('msg-list');
+        if (!listEl) return;
+        const rows = () => Array.from(listEl.querySelectorAll('.msg-selectable'));
+        const setRowDomChecked = (rowEl, val) => {
+            if (!rowEl || !rowEl.querySelectorAll) return;
+            rowEl.querySelectorAll('input.row-check').forEach((cb) => { cb.checked = Boolean(val); });
+        };
+        const rowIndex = (rowEl) => rows().indexOf(rowEl);
+
+        const applyIndexRange = (fromIdx, toIdx) => {
+            const all = rows();
+            const conv = dragState.conv;
+            if (!conv || !all.length) return;
+            const lo = Math.max(0, Math.min(fromIdx, toIdx));
+            const hi = Math.min(all.length - 1, Math.max(fromIdx, toIdx));
+            for (let i = lo; i <= hi; i++) {
+                const node = conv.nodesById.get(all[i].dataset.nodeId);
+                if (!node) continue;
+                setNodeChecked(conv, node, dragState.targetChecked);
+                setRowDomChecked(all[i], dragState.targetChecked);
+            }
+        };
+
+        const findRowFromEvent = (e) => {
+            let r = e.target && e.target.closest ? e.target.closest('.msg-selectable') : null;
+            if (r && listEl.contains(r)) return r;
+            if (typeof document.elementFromPoint === 'function' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+                try {
+                    const el = document.elementFromPoint(e.clientX, e.clientY);
+                    r = el && el.closest ? el.closest('.msg-selectable') : null;
+                    if (r && listEl.contains(r)) return r;
+                } catch (_) {}
+            }
+            const all = rows();
+            for (const row of all) {
+                const b = row.getBoundingClientRect();
+                if (b.height > 0 && e.clientY >= b.top && e.clientY <= b.bottom) return row;
+            }
+            return null;
+        };
+
+        const sweepToRow = (rowEl) => {
+            if (!rowEl) return;
+            const curIdx = rowIndex(rowEl);
+            if (curIdx < 0) return;
+            const from = dragState.lastSweptIdx >= 0 ? dragState.lastSweptIdx : curIdx;
+            applyIndexRange(from, curIdx);
+            dragState.lastSweptIdx = curIdx;
+            updateCheckedSummary();
+        };
+
+        const findRowNearClientY = (y) => {
+            const rect = listEl.getBoundingClientRect();
+            if (typeof document.elementFromPoint === 'function' && rect.width > 0) {
+                try {
+                    const x = Math.min(Math.max((rect.left || 0) + 10, dragState.lastClientX), (rect.right || rect.width) - 10);
+                    const el = document.elementFromPoint(x, y);
+                    const r = el && el.closest ? el.closest('.msg-selectable') : null;
+                    if (r && listEl.contains(r)) return r;
+                } catch (_) {}
+            }
+            const all = rows();
+            for (const row of all) {
+                const b = row.getBoundingClientRect();
+                if (b.height > 0 && y >= b.top && y <= b.bottom) return row;
+            }
+            return all.length ? (dragState.autoDir < 0 ? all[0] : all[all.length - 1]) : null;
+        };
+
+        const stopAutoScroll = () => {
+            dragState.autoDir = 0;
+            if (dragState.autoRaf && typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(dragState.autoRaf);
+            dragState.autoRaf = 0;
+        };
+
+        const maybeUpdateAutoScroll = (e) => {
+            const rect = listEl.getBoundingClientRect();
+            if (!rect || (rect.bottom - rect.top) < 10) { stopAutoScroll(); return; }
+            const EDGE = 28;
+            let dir = 0;
+            if (e.clientY - rect.top < EDGE) dir = -1;
+            else if (rect.bottom - e.clientY < EDGE) dir = 1;
+            dragState.autoDir = dir;
+            if (!dir || dragState.autoRaf || typeof window.requestAnimationFrame !== 'function') return;
+            const tick = () => {
+                if (!dragState.active || !dragState.autoDir) { dragState.autoRaf = 0; return; }
+                listEl.scrollTop = Math.max(0, listEl.scrollTop + dragState.autoDir * 14);
+                const edgeRow = findRowNearClientY(dragState.lastClientY);
+                if (edgeRow) sweepToRow(edgeRow);
+                dragState.autoRaf = window.requestAnimationFrame(tick);
+            };
+            dragState.autoRaf = window.requestAnimationFrame(tick);
+        };
+
+        listEl.addEventListener('wheel', (e) => {
+            if (state.viewMode !== 'detail') return;
+            if (e.deltaY === 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            e.preventDefault();
+            const conv = currentConv();
+            if (!conv) return;
+            const { filtered } = getFilteredLeftItems(conv);
+            if (!filtered.length) return;
+            const dir = e.deltaY > 0 ? 1 : -1;
+            const absDy = Math.abs(e.deltaY);
+            const now = Date.now();
+            if (now - wheelStepState.lastTs > 180 || (wheelStepState.dir && wheelStepState.dir !== dir)) wheelStepState.accum = 0;
+            wheelStepState.dir = dir;
+            wheelStepState.lastTs = now;
+            let stepped = false;
+            if (absDy >= 50 || (e.deltaMode === 1 && absDy >= 3)) {
+                wheelStepState.accum = 0;
+                wheelStepState.lastStepTs = now;
+                stepped = true;
+            } else {
+                wheelStepState.accum += absDy;
+                if (wheelStepState.accum >= 36 && (now - wheelStepState.lastStepTs >= 45)) {
+                    wheelStepState.accum = 0;
+                    wheelStepState.lastStepTs = now;
+                    stepped = true;
+                }
+            }
+            if (!stepped) return;
+            let idx = filtered.findIndex((n) => n.id === state.selectedNodeId);
+            if (idx < 0) idx = dir > 0 ? -1 : 0;
+            const nextIdx = Math.max(0, Math.min(filtered.length - 1, idx + dir));
+            if (nextIdx !== idx) selectNode(filtered[nextIdx].id, { scrollLeft: true });
+        }, { passive: false });
+
+        listEl.addEventListener('pointerdown', (e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+            const rowEl = e.target && e.target.closest ? e.target.closest('.msg-selectable') : null;
+            if (!rowEl || !listEl.contains(rowEl)) return;
+            const conv = currentConv();
+            if (!conv) return;
+            const node = conv.nodesById.get(rowEl.dataset.nodeId);
+            if (!node) return;
+            const idx = rowIndex(rowEl);
+            dragState.conv = conv;
+            dragState.startNodeId = node.id;
+            dragState.startRowEl = rowEl;
+            dragState.startIdx = idx;
+            dragState.lastSweptIdx = idx;
+            dragState.startX = e.clientX || 0;
+            dragState.startY = e.clientY || 0;
+            dragState.lastClientX = dragState.startX;
+            dragState.lastClientY = dragState.startY;
+
+            if (e.target.closest('.row-check, .row-check-hit')) {
+                e.preventDefault();
+                e.stopPropagation();
+                dragState.targetChecked = !isNodeCheckedForConv(conv, node);
+                dragState.active = true;
+                dragState.tracking = false;
+                dragState.suppressClick = true;
+                lastCheckAnchorId = node.id;
+                listEl.classList.add('is-drag-selecting');
+                setNodeChecked(conv, node, dragState.targetChecked);
+                setRowDomChecked(rowEl, dragState.targetChecked);
+                updateCheckedSummary();
+                syncDetailCheckDom();
+                refreshOpenExportPreview();
+                return;
+            }
+
+            if (e.target.closest('button, a, input, select, textarea, .row-branch, .mark-btn')) return;
+            dragState.tracking = true;
+            dragState.active = false;
+            dragState.suppressClick = false;
+        });
+
+        window.addEventListener('pointermove', (e) => {
+            if (!dragState.tracking && !dragState.active) return;
+            dragState.lastClientX = e.clientX || 0;
+            dragState.lastClientY = e.clientY || 0;
+            if (dragState.tracking && !dragState.active) {
+                const curRow = findRowFromEvent(e);
+                const crossed = Math.abs(dragState.lastClientY - dragState.startY) > 6 && curRow && curRow !== dragState.startRowEl;
+                if (crossed) {
+                    const conv = dragState.conv;
+                    const startNode = conv && conv.nodesById.get(dragState.startNodeId);
+                    if (!conv || !startNode) { dragState.tracking = false; return; }
+                    dragState.targetChecked = !isNodeCheckedForConv(conv, startNode);
+                    dragState.active = true;
+                    dragState.tracking = false;
+                    dragState.suppressClick = true;
+                    lastCheckAnchorId = dragState.startNodeId;
+                    listEl.classList.add('is-drag-selecting');
+                    applyIndexRange(dragState.startIdx, rowIndex(curRow));
+                    dragState.lastSweptIdx = rowIndex(curRow);
+                    updateCheckedSummary();
+                    syncDetailCheckDom();
+                    refreshOpenExportPreview();
+                }
+                return;
+            }
+            if (dragState.active) {
+                e.preventDefault();
+                sweepToRow(findRowFromEvent(e));
+                maybeUpdateAutoScroll(e);
+            }
+        });
+
+        const finishDrag = () => {
+            if (!dragState.tracking && !dragState.active) return;
+            const conv = dragState.conv;
+            const wasActive = dragState.active;
+            dragState.tracking = false;
+            dragState.active = false;
+            stopAutoScroll();
+            listEl.classList.remove('is-drag-selecting');
+            if (wasActive) {
+                if (conv) {
+                    persistSelectionSnapshot(conv);
+                    updateCheckedSummary();
+                    syncDetailCheckDom();
+                    refreshOpenExportPreview();
+                }
+                dragState.suppressClick = true;
+                setTimeout(() => { dragState.suppressClick = false; }, 0);
+            } else {
+                dragState.suppressClick = false;
+            }
+        };
+        window.addEventListener('pointerup', finishDrag);
+        window.addEventListener('pointercancel', finishDrag);
+
+        listEl.addEventListener('click', (e) => {
+            if (dragState.suppressClick) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                dragState.suppressClick = false;
+            }
+        }, true);
+
+        document.addEventListener('keydown', (e) => {
+            if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+            if (e.key !== 'a' && e.key !== 'A') return;
+            const t = e.target;
+            if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]')) return;
+            let modalOpen = false;
+            document.querySelectorAll('.modal-backdrop').forEach((m) => { if (!m.hidden) modalOpen = true; });
+            if (modalOpen) return;
+            if ($('workbench-shell') && $('workbench-shell').hidden) return;
+            const leftCol = $('left-col');
+            if (!leftCol) return;
+            const inLeft = (t && leftCol.contains(t)) || (document.activeElement && leftCol.contains(document.activeElement));
+            if (!inLeft) return;
+            e.preventDefault();
+            selectAllVisibleNodes();
+        });
+    }
+
+    function persistLibraryFilters() {
+        const data = {
+            platform: $('lib-filter-platform') ? $('lib-filter-platform').value : 'all',
+            timeRange: $('lib-filter-time') ? $('lib-filter-time').value : 'all',
+            status: $('lib-filter-status') ? $('lib-filter-status').value : 'all',
+            sortBy: $('lib-filter-sort') ? $('lib-filter-sort').value : 'updatedAt',
+            starredOnly: Boolean(libStarredOnly)
+        };
+        lsSet(LS_KEYS.libraryFilters, JSON.stringify(data));
+    }
+
+    function restoreLibraryFilters() {
+        const saved = lsGetJson(LS_KEYS.libraryFilters, null);
+        if (!saved) return;
+        const applySel = (id, val) => {
+            const el = $(id);
+            if (el && typeof val === 'string' && Array.from(el.options || []).some((o) => o.value === val)) el.value = val;
+        };
+        applySel('lib-filter-platform', saved.platform);
+        applySel('lib-filter-time', saved.timeRange);
+        applySel('lib-filter-status', saved.status);
+        applySel('lib-filter-sort', saved.sortBy);
+        libStarredOnly = Boolean(saved.starredOnly);
+        const starredBtn = $('lib-btn-starred');
+        if (starredBtn) {
+            starredBtn.classList.toggle('active', libStarredOnly);
+            starredBtn.setAttribute('aria-pressed', String(libStarredOnly));
+        }
+    }
+
     function wireLibraryEvents() {
+        restoreLibraryFilters();
         $('btn-back-library').addEventListener('click', () => { showLibraryView(); });
 
         $('lib-btn-starred').addEventListener('click', () => {
             libStarredOnly = !libStarredOnly;
+            persistLibraryFilters();
             renderLibraryView();
         });
         $('lib-filter-keyword').addEventListener('input', () => renderLibraryView());
         for (const id of ['lib-filter-platform', 'lib-filter-time', 'lib-filter-status', 'lib-filter-sort']) {
-            $(id).addEventListener('change', () => renderLibraryView());
+            $(id).addEventListener('change', () => { persistLibraryFilters(); renderLibraryView(); });
         }
         $('lib-btn-reset-filters').addEventListener('click', () => {
             $('lib-filter-keyword').value = '';
@@ -3630,6 +4129,7 @@
             $('lib-filter-status').value = 'all';
             $('lib-filter-sort').value = 'updatedAt';
             libStarredOnly = false;
+            persistLibraryFilters();
             renderLibraryView();
         });
 
@@ -3750,6 +4250,8 @@
             }
         } catch (_) {}
         state.density = lsGet(LS_KEYS.density) === 'comfortable' ? 'comfortable' : 'compact';
+        state.defaultSelectionMode = lsGet(LS_KEYS.defaultSelectionMode) === 'none' ? 'none' : 'all';
+        state.viewMode = lsGet(LS_KEYS.viewMode) === 'stream' ? 'stream' : 'detail';
         state.infoCollapsed = lsGet(LS_KEYS.infoCollapsed) === '1' || lsGet(LS_KEYS.infoCollapsed) === 'true';
         const savedRW = Number(lsGet(LS_KEYS.readingWidth));
         if (Number.isFinite(savedRW) && savedRW >= MIN_READING_WIDTH) state.readingWidth = savedRW;
@@ -3789,15 +4291,12 @@
             applyTheme(cur === 'dark' ? 'light' : 'dark', true);
         });
 
-        $('btn-copy-md').addEventListener('click', copyMarkdown);
-        $('btn-copy-md-menu').addEventListener('click', (e) => {
-            e.stopPropagation();
-            const menu = $('copy-md-menu');
-            const nextHidden = !menu.hidden;
-            menu.hidden = nextHidden;
-            $('btn-copy-md-menu').setAttribute('aria-expanded', String(!nextHidden));
-            if (!nextHidden) { closeDownloadMenu(); refreshMarkExportCounts(); }
+        $('btn-copy-md').addEventListener('click', () => { copyMarkdown(); });
+        if ($('btn-download-md')) $('btn-download-md').addEventListener('click', () => { downloadMarkdown(); });
+        if ($('btn-download-zip')) $('btn-download-zip').addEventListener('click', async () => {
+            try { await downloadExportZip(); } catch (err) { showToast(`导出 ZIP 失败：${err.message || err}`); }
         });
+        if ($('btn-download-json')) $('btn-download-json').addEventListener('click', () => { downloadCurrentJson(); });
         if ($('btn-download-menu')) {
             $('btn-download-menu').addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -3805,20 +4304,18 @@
                 const nextHidden = !menu.hidden;
                 menu.hidden = nextHidden;
                 $('btn-download-menu').setAttribute('aria-expanded', String(!nextHidden));
-                if (!nextHidden) { closeCopyMarkMenu(); refreshMarkExportCounts(); }
+                if (!nextHidden) refreshMarkExportCounts();
             });
         }
         document.addEventListener('click', (e) => {
-            const split = $('copy-md-split');
-            if (split && !split.contains(e.target)) closeCopyMarkMenu();
             const dSplit = $('download-split');
             if (dSplit && !dSplit.contains(e.target)) closeDownloadMenu();
         });
-        document.querySelectorAll('#copy-md-menu .copy-menu-item').forEach((btn) => {
+        document.querySelectorAll('#download-menu [data-mark-export]').forEach((btn) => {
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const mt = btn.dataset.markExport, mode = btn.dataset.mode || 'copy';
-                closeCopyMarkMenu();
+                closeDownloadMenu();
                 runMarkExport(mt, mode);
             });
         });
@@ -3830,8 +4327,17 @@
                 runDownloadMenuItem(exportKind, format);
             });
         });
+        document.querySelectorAll('#download-menu [data-batch-mark]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const type = btn.dataset.batchMark;
+                closeDownloadMenu();
+                batchMarkCheckedNodes(type);
+            });
+        });
         $('btn-open-export').addEventListener('click', openExportModal);
         wireLibraryEvents();
+        wireListGestures();
         $('btn-close-export').addEventListener('click', closeExportModal);
         $('export-modal').addEventListener('click', (e) => { if (e.target === $('export-modal')) closeExportModal(); });
 
@@ -3902,7 +4408,8 @@
             ['opt-include-thinking', 'includeThinking'],
             ['opt-include-tools', 'includeTools'],
             ['opt-include-text-attachments', 'includeTextAttachments'],
-            ['opt-include-artifact', 'includeArtifactContent']
+            ['opt-include-artifact', 'includeArtifactContent'],
+            ['opt-include-timestamps', 'includeTimestamps']
         ];
         for (const [id, key] of toggleMap) {
             $(id).addEventListener('change', (e) => {
@@ -3913,26 +4420,34 @@
             });
         }
 
-        $('btn-select-all-visible').addEventListener('click', () => {
-            const conv = currentConv();
-            if (!conv) return;
-            for (const n of getFilteredLeftItems(conv).filtered) setNodeChecked(conv, n, true);
-            renderLeftList({ keepListScroll: true });
-            renderReadingPane();
-            renderExportPreview();
-        });
+        $('btn-select-all-visible').addEventListener('click', selectAllVisibleNodes);
         $('btn-select-none-visible').addEventListener('click', () => {
             const conv = currentConv();
             if (!conv) return;
-            for (const n of getFilteredLeftItems(conv).filtered) setNodeChecked(conv, n, false);
+            state.defaultSelectionMode = 'none';
+            lsSet(LS_KEYS.defaultSelectionMode, 'none');
+            const ui = getConvUi(conv);
+            const hasFilter = Boolean(state.searchQuery.trim()) || (ui.markFilter && ui.markFilter !== 'all');
+            if (!hasFilter) {
+                ui.defaultChecked = false;
+                ui.manualOverrides = seedManualOverrides(conv, {});
+            } else {
+                for (const n of getFilteredLeftItems(conv).filtered) setNodeChecked(conv, n, false);
+            }
             renderLeftList({ keepListScroll: true });
             renderReadingPane();
             renderExportPreview();
+            persistSelectionSnapshot(conv);
         });
         $('btn-reset-overrides').addEventListener('click', () => {
             const conv = currentConv();
             if (!conv) return;
-            getConvUi(conv).manualOverrides = seedManualOverrides(conv, {});
+            state.defaultSelectionMode = 'all';
+            lsSet(LS_KEYS.defaultSelectionMode, 'all');
+            const ui = getConvUi(conv);
+            ui.defaultChecked = true;
+            ui.manualOverrides = seedManualOverrides(conv, {});
+            clearSelectionSnapshot(conv.id);
             renderLeftList({ keepListScroll: true });
             renderReadingPane();
             renderExportPreview();
@@ -3962,6 +4477,7 @@
             const conv = currentConv();
             if (!conv) return;
             getConvUi(conv).scope = btn.dataset.scope === 'all' ? 'all' : 'current';
+            lsSet(LS_KEYS.branchScope, getConvUi(conv).scope);
             renderLeftHeader(conv);
             renderLeftList({ keepListScroll: true });
             updateCheckedSummary();
@@ -3984,6 +4500,7 @@
             if (!conv) return;
             const val = btn.dataset.markFilter;
             getConvUi(conv).markFilter = ['all', 'starred', 'completed', 'undeleted'].includes(val) ? val : 'all';
+            lsSet(LS_KEYS.markFilter, getConvUi(conv).markFilter);
             renderLeftHeader(conv);
             renderLeftList({ keepListScroll: true });
         });
@@ -4125,7 +4642,6 @@
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
                 if ($('name-confirm-modal') && !$('name-confirm-modal').hidden) { settleNameConfirm(null); return; }
-                if ($('copy-md-menu') && !$('copy-md-menu').hidden) { closeCopyMarkMenu(); return; }
                 if ($('download-menu') && !$('download-menu').hidden) { closeDownloadMenu(); return; }
                 if (!$('lightbox').hidden) { closeLightbox(); return; }
                 if (!$('raw-modal').hidden) { $('raw-modal').hidden = true; return; }

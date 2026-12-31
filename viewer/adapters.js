@@ -569,6 +569,10 @@
             if (!convModelSlug && typeof meta.model_slug === 'string' && meta.model_slug) convModelSlug = meta.model_slug;
             const createTime = msg?.create_time;
             const timestamp = Number.isFinite(createTime) ? safeIsoTimestampFromParts(createTime, 0) : null;
+            const createIso = safeIsoTimestampFromParts(msg?.create_time, 0);
+            const completedIso = safeIsoTimestampFromParts(msg?.update_time ?? msg?.create_time, 0);
+            const isUserNode = cls.role === 'user';
+            const isAssistantNode = cls.role === 'assistant';
             nodesById.set(nodeId, {
                 id: nodeId,
                 nativeId: msg?.id || nodeId,
@@ -584,7 +588,9 @@
                 channel: cls.channel,
                 recipient: cls.recipient,
                 contentType: cls.contentType,
-                timestamp,
+                sentAt: isUserNode ? createIso : null,
+                completedAt: isAssistantNode ? completedIso : null,
+                timestamp: isUserNode ? createIso : (isAssistantNode ? (completedIso || timestamp) : timestamp),
                 isHidden: cls.isHidden,
                 rawText: extractChatGPTPartsText(msg?.content),
                 fallbackMarkdown: typeof meta.model_dil_v2?.fallbackMarkdown === 'string' ? meta.model_dil_v2.fallbackMarkdown : '',
@@ -626,6 +632,21 @@
             rawSource: extraMeta.rawSource !== undefined ? extraMeta.rawSource : rawConv
         };
         finalizeConversationFields(conv);
+        for (const node of nodesById.values()) {
+            if (node.role !== 'assistant' || node.sentAt) continue;
+            let pid = node.parentId;
+            const guard = new Set();
+            while (pid && nodesById.has(pid) && !guard.has(pid)) {
+                guard.add(pid);
+                const anc = nodesById.get(pid);
+                if (!anc.isHidden && (anc.role === 'user' || anc.kind === 'user_message')) {
+                    const aSent = anc.sentAt || anc.timestamp;
+                    if (aSent && (!node.completedAt || Date.parse(aSent) < Date.parse(node.completedAt))) node.sentAt = aSent;
+                    break;
+                }
+                pid = anc.parentId;
+            }
+        }
         conv.conversationId = rawConv.conversation_id || conv.structuralRootIds[0] || conv.id;
         conv.marks = resolveInitialMarks(conv.platform, conv.conversationId, extraMeta.marks || rawConv.marks);
 
@@ -721,7 +742,43 @@
         return blocks;
     }
 
+    function extractGeminiScheduledTaskMeta(T, cand = null) {
+        const cands = cand ? [cand] : getGeminiCandidateList(T);
+        let slot96 = null;
+        for (const c of cands) {
+            const c12 = c && c[12];
+            const objs = Array.isArray(c12) ? c12 : (isObject(c12) ? [c12] : []);
+            for (const obj of objs) {
+                if (isObject(obj) && Array.isArray(obj['96'])) { slot96 = obj['96']; break; }
+            }
+            if (slot96) break;
+        }
+        const flagAuto = Boolean(Array.isArray(T?.[13]) && T[13][0] === true);
+        const runId = slot96 && typeof slot96[2] === 'string' && slot96[2].trim() !== '' ? slot96[2].trim() : null;
+        return {
+            taskId: slot96 && (typeof slot96[0] === 'string' || typeof slot96[0] === 'number') ? String(slot96[0]) : '',
+            title: slot96 && typeof slot96[1] === 'string' ? slot96[1].trim() : '',
+            runId,
+            frequency: slot96 && typeof slot96[3] === 'string' ? slot96[3] : '',
+            isAutoRun: flagAuto || Boolean(runId)
+        };
+    }
+
+    function extractGeminiCompletedAtIso(T) {
+        const evs = Array.isArray(T?.[3]?.[4]) ? T[3][4] : [];
+        let maxUs = 0;
+        for (const ev of evs) {
+            if (!Array.isArray(ev)) continue;
+            const us = typeof ev[17] === 'number' ? ev[17] : Number(ev[17]);
+            if (Number.isFinite(us) && us >= 1e15 && us <= 2e16 && us > maxUs) maxUs = us;
+        }
+        return maxUs > 0 ? new Date(Math.round(maxUs / 1000)).toISOString() : null;
+    }
+
     function isGeminiContinuationTurn(T, hasAssetRecords = false) {
+        const schedMeta = extractGeminiScheduledTaskMeta(T);
+        const flagToolCont = T?.[2]?.[18] === true || (Array.isArray(T?.[2]?.[16]) && T[2][16][0] === true);
+        if (schedMeta.runId || (schedMeta.isAutoRun && !flagToolCont)) return false;
         if (getGeminiUserText(T).trim()) return false;
         if (hasAssetRecords) return false;
         if (getGeminiUserAttachmentMeta(T).length > 0) return false;
@@ -1880,6 +1937,14 @@
             const baseInfo = baseEntry.info;
             const baseRespId = baseInfo.responseId;
             const baseTimestamp = safeIsoTimestampFromParts(baseTurn?.[4]?.[0], baseTurn?.[4]?.[1]);
+            const schedMeta = extractGeminiScheduledTaskMeta(baseTurn);
+            let maxCompletedMs = -Infinity;
+            for (const e of entries) {
+                const iso = extractGeminiCompletedAtIso(e.T);
+                if (iso) { const ms = Date.parse(iso); if (ms > maxCompletedMs) maxCompletedMs = ms; }
+            }
+            const groupCompletedAt = Number.isFinite(maxCompletedMs) ? new Date(maxCompletedMs).toISOString() : null;
+            const scheduledTaskField = (schedMeta.isAutoRun || schedMeta.taskId || schedMeta.title || schedMeta.runId) ? schedMeta : null;
             let turnModelSlug = null;
             for (const e of entries) {
                 const s = typeof e.T?.[3]?.[31] === 'string' ? e.T[3][31] : '';
@@ -1915,6 +1980,8 @@
                     channel: null,
                     recipient: null,
                     contentType: 'text',
+                    sentAt: baseTimestamp,
+                    completedAt: null,
                     timestamp: baseTimestamp,
                     isHidden: false,
                     rawText: userText,
@@ -1935,7 +2002,7 @@
             if (group.contTurns.length === 0) {
                 const { validCandidates, activeCandidateId } = baseInfo;
                 for (const item of validCandidates) {
-                    const { candidateId, text, thinkingSegs, orderedBlocks } = item;
+                    const { candidateId, text, orderedBlocks } = item;
                     const assistantNodeId = `cand:${baseRespId}:${candidateId}`;
 
                     const assistantBlocks = orderedBlocks.slice();
@@ -1947,7 +2014,9 @@
                         parentId: null, visibleParentId: null, childIds: [],
                         role: 'assistant', kind: 'assistant_message', isCommentary: false,
                         modelSlug: effectiveModel, authorName: 'Gemini', channel: null, recipient: null,
-                        contentType: 'text', timestamp: baseTimestamp, isHidden: false,
+                        contentType: 'text', sentAt: baseTimestamp, completedAt: groupCompletedAt,
+                        timestamp: groupCompletedAt || baseTimestamp, isHidden: false,
+                        scheduledTask: scheduledTaskField,
                         rawText: text, rawSourceText: item.rawCandidateText, fallbackMarkdown: '', metadataRef: null,
                         blocks: assistantBlocks,
                         assetIds: assistantBlocks.filter((b) => b.assetId).map((b) => b.assetId),
@@ -1955,16 +2024,17 @@
                     };
 
                     const chainNodes = [];
-                    if (thinkingSegs.length) {
+                    const tProc = extractGeminiTurnProcess(baseTurn, item.cand);
+                    const thinkingTexts = tProc.thinkingTexts;
+                    if (thinkingTexts.length) {
                         const procNodeId = `proc:${baseRespId}:${candidateId}`;
                         chainNodes.push(makeProcNode({
                             id: procNodeId, responseId: baseRespId, candidateId, kind: 'thinking',
                             authorName: 'Gemini Thinking', timestamp: baseTimestamp,
-                            rawText: thinkingSegs.join('\n\n'),
-                            blocks: thinkingSegs.map((t) => ({ type: 'thinking', text: t })), rawRef: item.cand
+                            rawText: thinkingTexts.join('\n\n'),
+                            blocks: thinkingTexts.map((t) => ({ type: 'thinking', text: t })), rawRef: item.cand
                         }));
                     }
-                    const tProc = extractGeminiTurnProcess(baseTurn, null);
                     const toolBlocks = tProc.toolCalls.map((c) => ({ type: 'tool_call', name: c.name, input: c.input }));
                     if (toolBlocks.length || tProc.subagents.length) {
                         for (const s of tProc.subagents) toolBlocks.push({ type: 'subagent', ...s });
@@ -2045,6 +2115,7 @@
                 }
 
                 const mainTimestamp = safeIsoTimestampFromParts(mainEntry.T?.[4]?.[0], mainEntry.T?.[4]?.[1]) || baseTimestamp;
+                const mergedCompletedAt = groupCompletedAt || mainTimestamp;
                 const chainNodes = [];
                 if (allThinking.length) {
                     chainNodes.push(makeProcNode({
@@ -2074,7 +2145,8 @@
                     parentId: null, visibleParentId: null, childIds: [],
                     role: 'assistant', kind: 'assistant_message', isCommentary: false,
                     modelSlug: effectiveModel, authorName: 'Gemini', channel: null, recipient: null,
-                    contentType: 'text', timestamp: mainTimestamp, isHidden: false,
+                    contentType: 'text', sentAt: baseTimestamp, completedAt: mergedCompletedAt,
+                    timestamp: mergedCompletedAt, scheduledTask: scheduledTaskField, isHidden: false,
                     rawText: mainText, rawSourceText: mainCandItem ? mainCandItem.rawCandidateText : '', fallbackMarkdown: '', metadataRef: null,
                     blocks: assistantBlocks,
                     assetIds: assistantBlocks.filter((b) => b.assetId).map((b) => b.assetId),
@@ -2258,6 +2330,7 @@
         collectGeminiTurnsFromPages,
         getGeminiUserAttachmentMeta,
         isGeminiContinuationTurn,
+        extractGeminiScheduledTaskMeta,
         extractGeminiTurnProcess,
         extractGeminiThinking,
         extractGeminiGeneratedImages,
