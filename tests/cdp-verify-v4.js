@@ -146,12 +146,18 @@ async function run() {
         }`);
         const presetResults = {};
         for (const key of ['concise', 'reasoning', 'debug']) {
+            const wantThinking = key !== 'concise';
+            const wantTools = key === 'debug';
             presetResults[key] = await evalJs(pageClient, `(() => {
-                document.querySelector('#md-preset-group [data-md-preset="${key}"]').click();
+                const t = document.getElementById('opt-include-thinking');
+                const tools = document.getElementById('opt-include-tools');
+                t.checked = ${wantThinking}; tools.checked = ${wantTools};
+                t.dispatchEvent(new Event('change', { bubbles: true }));
+                tools.dispatchEvent(new Event('change', { bubbles: true }));
                 return { stats: document.getElementById('export-source-summary').textContent, md: document.getElementById('export-preview-source').value };
             })()`);
         }
-        assert.ok(presetResults.concise.stats.includes('当前 2 条'), 'concise summary 2 floors');
+        assert.ok(presetResults.concise.stats.includes('已勾选 2 条'), 'concise summary 2 floors');
         assert.ok(presetResults.concise.md.includes('# 1. User') && presetResults.concise.md.includes('# 2. Gemini') && !presetResults.concise.md.includes('正在分别检索'), 'concise body clean');
         assert.ok(presetResults.reasoning.md.includes('fflate 库技术评估') && !presetResults.reasoning.md.includes('Browsing fflate GitHub README'), 'reasoning preset summary without full trace');
         assert.ok(presetResults.debug.md.includes('Browsing fflate GitHub README'), 'debug preset includes full trace');
@@ -211,7 +217,9 @@ async function run() {
         const attView = await evalJs(pageClient, `(() => {
             window.ChatArchive.App.loadArchiveData(${JSON.stringify(attArchive)}, 'att-synth.json');
             window.ChatArchive.App.openExportModal();
-            document.querySelector('#md-preset-group [data-md-preset="concise"]').click();
+            const tCb = document.getElementById('opt-include-thinking'), tlCb = document.getElementById('opt-include-tools');
+            if (tCb.checked) { tCb.checked = false; tCb.dispatchEvent(new Event('change', { bubbles: true })); }
+            if (tlCb.checked) { tlCb.checked = false; tlCb.dispatchEvent(new Event('change', { bubbles: true })); }
             document.getElementById('export-source-details').open = true; document.getElementById('export-source-details').dispatchEvent(new Event('toggle')); return { summary: document.getElementById('checked-summary').textContent, stats: document.getElementById('export-source-summary').textContent, preview: document.getElementById('export-preview-source').value, userRowCount: document.querySelectorAll('#msg-list .msg-selectable').length };
         })()`);
         console.log('Attachment floor counts & preview:', { summary: attView.summary, stats: attView.stats, userRowCount: attView.userRowCount });

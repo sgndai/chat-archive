@@ -447,7 +447,7 @@ async function main() {
             const v = await evalJs(viewerClient, `(() => {
                 const app = window.ChatArchive.App;
                 if (!app || !app._getState().state.conversations.length) return null;
-                const pending = document.querySelectorAll('[data-asset-slot] .asset-pending').length;
+                const pending = document.querySelectorAll('[data-asset-slot] .asset-pending-image, [data-asset-slot] .asset-pending').length;
                 const st = app._getState().state;
                 return { pending, activeSessionId: st.activeSessionId, viewMode: st.viewMode, slotTotal: document.querySelectorAll('[data-asset-slot]').length, convTitle: document.getElementById('conv-title-input').value };
             })()`);
@@ -506,7 +506,7 @@ async function main() {
             return st.includes('全部完成');
         }, 15000);
         await waitFor(async () => {
-            return evalJs(viewerClient, `() => document.querySelectorAll('[data-asset-slot] .asset-pending').length === 0`);
+            return evalJs(viewerClient, `() => document.querySelectorAll('[data-asset-slot] .asset-pending-image, [data-asset-slot] .asset-pending').length === 0`);
         }, 10000);
         await sleep(300);
         await shot(viewerClient, 'v5-02-two-stage-assets-synced.png');
@@ -567,7 +567,7 @@ async function main() {
         await waitFor(async () => {
             return evalJs(viewerClient, `() => {
                 const conv = window.ChatArchive.App._getState().currentConv();
-                return conv && document.querySelectorAll('[data-asset-slot] .asset-pending').length >= 3;
+                return conv && document.querySelectorAll('[data-asset-slot] .asset-pending-image, [data-asset-slot] .asset-pending').length >= 3;
             }`);
         }, 20000);
         const reuseCheck = await evalJs(viewerClient, `() => ({ bootToken: window.__bootToken })`);

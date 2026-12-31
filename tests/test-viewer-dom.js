@@ -223,7 +223,7 @@ async function run() {
         assert.ok(doc.querySelector('.detail-card'), 'detail restored');
     });
 
-    await test('导出设置弹窗：设置项实时更新纯文本源码核对、底部 details 默认收起、无嵌套滚动与横向溢出', () => {
+    await test('导出设置弹窗：全平铺零预设零折叠零推荐评语、新大白话文案与示例、设置项实时更新源码预览', () => {
         const app = win.ChatArchive.App;
         app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
         app.openExportModal();
@@ -233,12 +233,25 @@ async function run() {
         assert.strictEqual(doc.getElementById('btn-open-export').textContent.trim(), 'Markdown 设置');
         assert.ok(doc.getElementById('export-dialog-title').querySelector('svg') && doc.getElementById('btn-open-export').querySelector('svg'), 'export settings buttons use inline SVG icons');
         assert.strictEqual(doc.querySelector('.export-rule-note').textContent.trim(), '以下选项仅决定「复制 / 下载 Markdown（含 ZIP 内 Markdown）」时写入哪些内容，不影响主页面阅读展示与 JSON 完整备份');
-        const adv = doc.querySelector('.export-advanced-details');
-        assert.ok(adv && adv.open === false && adv.querySelector('summary').textContent === '特殊格式兼容选项（一般无需改动）' && adv.querySelector('input[name="opt-dil"]'), 'DIL radios collapsed inside default-closed advanced details');
-        assert.deepStrictEqual(Array.from(doc.querySelectorAll('#md-preset-group [data-md-preset]')).map((b) => b.textContent), ['只要对话正文', '正文 + AI 思考过程', '正文 + 思考 + 搜索/工具记录'], 'preset labels plain language with data-md-preset kept');
-        assert.ok(doc.querySelector('.export-two-col') && doc.querySelectorAll('.export-two-col input[name="opt-commentary"]').length === 3 && doc.querySelectorAll('.export-two-col input[name="opt-citation"]').length === 2, 'commentary and citation radios in two-column layout');
-        assert.ok(doc.getElementById('opt-include-thinking').parentElement.textContent.includes('附带 AI 的思考过程'));
-        assert.ok(doc.getElementById('opt-confirm-download-name').parentElement.textContent.includes('每次下载文件前弹出输入框确认或修改文件名'));
+        assert.strictEqual(doc.querySelector('.export-advanced-details'), null, 'no collapsed export-advanced-details');
+        assert.strictEqual(doc.getElementById('md-preset-group'), null, 'md-preset-group removed');
+        assert.strictEqual(doc.querySelectorAll('[data-md-preset]').length, 0, 'no data-md-preset buttons in DOM');
+        const settingsText = doc.querySelector('.export-settings').textContent;
+        for (const banned of ['（推荐）', '（默认）', '（一般无需改动）']) assert.ok(!settingsText.includes(banned), `no banned label: ${banned}`);
+        assert.strictEqual(doc.querySelectorAll('input[name="opt-dil"]').length, 2, 'DIL radios present flat');
+        assert.strictEqual(doc.querySelector('input[name="opt-dil"]').closest('details'), null, 'DIL radios not inside any details');
+        const twoCols = doc.querySelectorAll('.export-settings > .export-two-col');
+        assert.strictEqual(twoCols.length, 2, 'two two-column rows');
+        assert.ok(twoCols[0].querySelector('input[name="opt-citation"]') && twoCols[0].querySelector('input[name="opt-commentary"]'), 'row 1: citation links left + commentary right');
+        assert.ok(twoCols[1].querySelector('input[name="opt-dil"]') && twoCols[1].querySelector('#artifact-naming-rule') && twoCols[1].querySelector('#opt-confirm-download-name'), 'row 2: DIL left + naming right');
+        assert.ok(twoCols[0].querySelectorAll('.sub-group')[0].querySelector('h4').textContent.includes('网页参考来源链接'), 'citation column on left');
+        assert.ok(twoCols[0].querySelectorAll('.sub-group')[1].querySelector('h4').textContent.includes('ChatGPT 检索前过渡短句'), 'commentary column on right');
+        assert.ok(doc.getElementById('opt-include-thinking').parentElement.textContent.includes('附带 AI 思考过程') && doc.getElementById('opt-include-thinking').parentElement.textContent.includes('<details><summary>思考与子任务过程</summary>…</details>'), 'thinking checkbox label and literal example');
+        assert.ok(doc.getElementById('opt-include-tools').parentElement.textContent.includes('附带网页搜索词、代码执行与工具返回全文'));
+        assert.ok(doc.getElementById('opt-confirm-download-name').parentElement.textContent.includes('下载文件前先弹窗输入文件名'));
+        assert.ok(doc.querySelector('#artifact-naming-rule option[value="original"]').textContent.includes('使用卡片原始文件名（例：index.html）'));
+        assert.strictEqual(doc.querySelector('input[name="opt-citation"][value="links"]').checked, true, 'citation links radio default checked');
+        assert.strictEqual(doc.getElementById('opt-confirm-download-name').checked, false, 'confirmDownloadName default unchecked');
         doc.getElementById('export-source-details').open = false;
         app.openExportModal();
         assert.strictEqual(doc.getElementById('export-source-details').open, false, 'source details stays collapsed until user expands');
@@ -629,31 +642,29 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         win2.localStorage.removeItem('chatArchive.readingFullWidth');
     });
 
-    await test('导出三档预设按钮联动、另存紧凑 JSON 与 ZIP 附件导出命名消重闭环', async () => {
+    await test('App.applyMarkdownPreset 方法兼容联动复选框、另存紧凑 JSON 与 ZIP 附件导出命名消重闭环', async () => {
         const app = win2.ChatArchive.App;
         win2.localStorage.clear();
         app.setExportOptions({ confirmDownloadName: false, commentaryMode: 'omit', includeThinking: false, includeTools: false });
         app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
         app.openExportModal();
         openExportSource(win2, doc2);
-        const presetBtns = () => [...doc2.querySelectorAll('#md-preset-group [data-md-preset]')];
-        assert.strictEqual(presetBtns().filter((b) => b.classList.contains('active')).map((b) => b.dataset.mdPreset).join(''), 'concise', 'default preset is concise');
+        assert.strictEqual(doc2.getElementById('md-preset-group'), null, 'preset button group removed from DOM');
 
-        doc2.querySelector('[data-md-preset="reasoning"]').click();
+        assert.strictEqual(app.applyMarkdownPreset('reasoning'), true);
         assert.strictEqual(doc2.getElementById('opt-include-thinking').checked, true);
         assert.strictEqual(doc2.getElementById('opt-include-tools').checked, false);
         assert.ok(doc2.getElementById('export-preview-source').value.includes('思考与子任务过程'), 'reasoning preset preview includes process');
-        assert.strictEqual(presetBtns().find((b) => b.dataset.mdPreset === 'reasoning').classList.contains('active'), true);
 
-        doc2.querySelector('[data-md-preset="debug"]').click();
+        assert.strictEqual(app.applyMarkdownPreset('debug'), true);
         assert.strictEqual(doc2.getElementById('opt-include-thinking').checked && doc2.getElementById('opt-include-tools').checked, true);
 
-        // Manual toggle moves active preset state consistently (debug -> uncheck tools -> reasoning)
         const toolCb = doc2.getElementById('opt-include-tools');
         toolCb.checked = false;
         toolCb.dispatchEvent(new win2.Event('change', { bubbles: true }));
-        assert.strictEqual(doc2.querySelector('[data-md-preset="reasoning"]').classList.contains('active'), true, 'reasoning highlighted after manual tools uncheck');
-        doc2.querySelector('[data-md-preset="concise"]').click();
+        assert.strictEqual(app._getState().state.settings.includeTools, false, 'manual checkbox change updates includeTools');
+        assert.strictEqual(app._getState().state.settings.includeThinking, true, 'includeThinking unchanged by manual tools toggle');
+        app.applyMarkdownPreset('concise');
         app.closeExportModal();
 
         // Compact JSON save has zero pretty-print newlines and small size on deeply nested arrays
@@ -1009,7 +1020,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.strictEqual(d.getElementById('btn-modal-copy'), null, 'modal copy button removed');
         assert.strictEqual(d.getElementById('btn-modal-save-json'), null, 'modal save json button removed');
         assert.strictEqual(d.getElementById('export-stats'), null, 'old export-stats removed');
-        assert.ok(d.querySelector('.export-body .filter-rules-group') && d.querySelector('.export-body .naming-settings-group'), 'modal has filter rules and naming settings groups');
+        assert.ok(d.querySelector('.export-body .filter-rules-group') && d.querySelector('.export-body .naming-sub-group #artifact-naming-rule'), 'modal has flat export content group and naming select');
         assert.ok(d.querySelector('#left-col #btn-select-starred') === null || d.querySelector('#export-modal #btn-select-starred') === null, 'modal contains no quick-select grid');
         app.closeExportModal();
 
@@ -1094,7 +1105,10 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
 
         showDetailNode(w, app, npPre[0].id);
         const slot1 = d.querySelector('[data-asset-slot="asset_p1"]');
-        assert.ok(slot1 && slot1.querySelector('.asset-pending'), 'pending placeholder rendered for asset_p1');
+        assert.ok(slot1 && slot1.querySelector('.asset-pending-image'), 'pending image compact placeholder rendered for asset_p1');
+        assert.ok(slot1.querySelector('.asset-pending-badge') && slot1.querySelector('.asset-pending-badge').textContent === '离线转存中…', 'pending badge 离线转存中… shown');
+        assert.ok(slot1.querySelector('.asset-pending-image img.msg-image'), 'pending image renders remote <img> inside compact placeholder');
+        assert.ok(slot1.closest('.msg-image-gallery'), 'pending image lives inside msg-image-gallery');
         // Put an unrelated sibling sentinel inside the same container next to slot1 to verify it is never replaced
         const sentinel = d.createElement('span');
         sentinel.className = 'sentinel-marker';
@@ -1105,7 +1119,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
 
         // Wrong session update must be ignored
         msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'wrong-session', updates: [{ assetId: 'asset_p1', record: Object.assign({}, archive.assets.asset_p1, { status: 'embedded', data: 'iVBORw0KGgo=' }) }] });
-        assert.ok(slot1.querySelector('.asset-pending'), 'wrong sessionId ignored');
+        assert.ok(slot1.querySelector('.asset-pending-image'), 'wrong sessionId ignored');
 
         // Correct partial update for asset_p1 only
         msg({
@@ -1117,7 +1131,8 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.strictEqual(slot1After, slot1, 'same media-slot wrapper node preserved (not re-created)');
         assert.strictEqual(slot1.previousSibling, sentinel, 'adjacent DOM sibling reference identical');
         assert.ok(slot1.querySelector('img.msg-image'), 'pending placeholder replaced by embedded <img>');
-        assert.strictEqual(slot1.querySelector('.asset-pending'), null);
+        assert.strictEqual(slot1.querySelector('.asset-pending-image'), null);
+        assert.strictEqual(slot1.querySelector('.asset-pending-badge'), null);
         assert.strictEqual(pane.scrollTop, 77, 'scrollTop untouched by slot patch');
         assert.strictEqual(conv.assets.asset_p2.status, 'pending', 'asset_p2 record still pending');
         assert.strictEqual(JSON.stringify(ui.manualOverrides), ovSnap, 'manualOverrides untouched by incremental update');
@@ -1132,7 +1147,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         const streamSlot1 = d.querySelector('[data-asset-slot="asset_p1"]');
         const streamSlot2 = d.querySelector('[data-asset-slot="asset_p2"]');
         assert.ok(streamSlot1 && streamSlot1.querySelector('img.msg-image'), 'stream re-render keeps asset_p1 embedded image');
-        assert.ok(streamSlot2 && streamSlot2.querySelector('.asset-pending'), 'asset_p2 still pending in stream view');
+        assert.ok(streamSlot2 && streamSlot2.querySelector('.asset-pending-image'), 'asset_p2 still pending in stream view');
 
         // Complete asset_p2 (failed fallback) and LOOMINARY_ASSETS_DONE
         msg({
@@ -1140,7 +1155,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
             updates: [{ assetId: 'asset_p2', record: Object.assign({}, archive.assets.asset_p2, { status: 'failed', error: '403' }) }],
             progress: { done: 2, total: 2 }
         });
-        assert.strictEqual(streamSlot2.querySelector('.asset-pending'), null, 'asset_p2 placeholder replaced after failed/final update');
+        assert.strictEqual(streamSlot2.querySelector('.asset-pending-image'), null, 'asset_p2 placeholder replaced after failed/final update');
         msg({ type: 'LOOMINARY_ASSETS_DONE', sessionId: 'sess-two', stats: { failed: 0, total: 2 } });
         const syncChip = d.getElementById('asset-sync-status');
         assert.strictEqual(syncChip.hidden, false);
@@ -1850,12 +1865,12 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         const tsCb = doc.getElementById('opt-include-timestamps');
         assert.ok(tsCb && tsCb.checked === false, 'timestamp checkbox present and unchecked by default');
         app.openExportModal();
-        const activePresetBefore = doc.querySelector('#md-preset-group .seg-btn.active')?.dataset.mdPreset;
+        const thinkingBefore = app._getState().state.settings.includeThinking;
         tsCb.checked = true;
         tsCb.dispatchEvent(new w.Event('change', { bubbles: true }));
         assert.strictEqual(app._getState().state.settings.includeTimestamps, true);
         assert.strictEqual(JSON.parse(w.localStorage.getItem('chatArchive.exportSettings.v2')).includeTimestamps, true, 'persisted to exportSettings.v2');
-        assert.strictEqual(doc.querySelector('#md-preset-group .seg-btn.active')?.dataset.mdPreset, activePresetBefore, 'preset highlight unchanged by timestamp toggle');
+        assert.strictEqual(app._getState().state.settings.includeThinking, thinkingBefore, 'includeThinking unchanged by timestamp toggle');
 
         openExportSource(w, doc);
         const previewMd = doc.getElementById('export-preview-source').value;
@@ -2192,7 +2207,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         dom.window.close();
     });
 
-    await test('前端视觉减噪-1 详情头三区聚类：无 detail-source-bar、source-switch 切换渲染/原文、JSON 按钮打开 #raw-modal', async () => {
+    await test('前端视觉减噪-1 详情与阅读流统一 .detail-view-seg：渲染/原文/JSON 内联切换、JSON 直接内联渲染不弹 #raw-modal 且可复制', async () => {
         const dom = createViewerDom('http://localhost:8070/');
         const w = dom.window, d = w.document, app = w.ChatArchive.App;
         assert.strictEqual(app.loadArchiveData(JSON.stringify(loadFixture('gemini-archive-sample.json')), 'g.json'), true);
@@ -2201,30 +2216,40 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         showDetailNode(w, app, node.id);
 
         assert.strictEqual(d.querySelector('.detail-source-bar'), null, 'detail-source-bar removed');
-        const sw = d.querySelector('.detail-header .detail-header-actions .source-switch');
-        assert.ok(sw, 'source-switch inside detail header actions');
+        const sw = d.querySelector('.detail-header .detail-header-actions .detail-view-seg');
+        assert.ok(sw && sw.classList.contains('source-switch'), '.detail-view-seg with source-switch class inside detail header actions');
         assert.ok(sw.querySelector('[data-content-source="clean"]') && sw.querySelector('[data-content-source="clean"]').textContent === '渲染', 'clean label is 渲染');
-        const jsonBtn = sw.querySelector('.source-json-btn');
-        assert.ok(jsonBtn && jsonBtn.textContent === 'JSON', 'JSON button in source-switch');
+        assert.strictEqual(sw.querySelector('[data-view="json"]')?.textContent, 'JSON', 'JSON button has data-view=json');
         assert.strictEqual(d.querySelector('.detail-header-actions').querySelectorAll('.header-sep').length, 2, 'three action groups separated by two separators');
 
         sw.querySelector('[data-content-source="raw"]').click();
         assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'raw', 'switch to raw updates contentSource');
-        assert.ok(d.querySelector('.source-switch [data-content-source="raw"]').classList.contains('active'), 'raw button active');
-        d.querySelector('.source-switch [data-content-source="clean"]').click();
+        assert.ok(d.querySelector('.detail-view-seg [data-content-source="raw"]').classList.contains('active'), 'raw button active');
+        d.querySelector('.detail-view-seg [data-content-source="clean"]').click();
         assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'clean', 'switch back to clean');
 
-        d.querySelector('.source-switch .source-json-btn').click();
-        assert.strictEqual(d.getElementById('raw-modal').hidden, false, 'JSON click opens raw modal');
-        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'clean', 'JSON click does not change contentSource');
-        d.getElementById('btn-close-raw').click();
-        assert.strictEqual(d.getElementById('raw-modal').hidden, true);
+        d.querySelector('.detail-view-seg [data-view="json"]').click();
+        assert.strictEqual(d.getElementById('raw-modal').hidden, true, 'JSON click does NOT open raw modal');
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'json', 'JSON click sets contentSource json');
+        const jsonPre = d.querySelector('.detail-body .json-view-pre');
+        assert.ok(jsonPre && jsonPre.classList.contains('is-wrapped') && jsonPre.textContent.includes('"'), 'inline formatted JSON pre rendered with wrap enabled');
+        const copyJsonBtn = d.querySelector('.detail-body .copy-json-btn');
+        assert.ok(copyJsonBtn && copyJsonBtn.textContent === '复制 JSON', '复制 JSON button top-right present');
+        copyJsonBtn.click();
+        await sleep(30);
+        assert.ok(w.__clipboardWrites.length && w.__clipboardWrites[w.__clipboardWrites.length - 1] === JSON.stringify(node.rawRef, null, 2), 'copy JSON writes exact formatted JSON');
+        d.querySelector('.detail-view-seg [data-view="clean"]').click();
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'clean', 'switch back to clean');
 
         app.switchViewMode('stream');
         await sleep(40);
         const streamHead = d.querySelector('.stream-item-head');
         assert.ok(streamHead.querySelector('.stream-seq') && streamHead.querySelector('.stream-item-actions') && streamHead.querySelector('.check-inline .detail-check'), 'stream head aligned groups');
         assert.ok(!streamHead.firstElementChild.matches('input[type="checkbox"]'), 'stream checkbox moved to right group');
+        assert.ok(streamHead.querySelector('.detail-view-seg [data-view="json"]'), 'stream header also has inline JSON segment button');
+        streamHead.querySelector('.detail-view-seg [data-view="json"]').click();
+        assert.ok(d.querySelector('#reading-pane .stream-item-body .json-view-pre'), 'stream card renders inline JSON body');
+        assert.strictEqual(d.getElementById('raw-modal').hidden, true, 'stream JSON also never opens raw modal');
         dom.window.close();
     });
 
@@ -2516,6 +2541,377 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.ok(d.querySelector('.branch-popover'), 'popover reopened');
         d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         assert.strictEqual(d.querySelector('.branch-popover'), null, 'Escape closes branch popover');
+        dom.window.close();
+    });
+
+    await test('单行文件胶囊条 + 自适应图片画廊聚合（详情与阅读流一致）、文本附件点按展开预览、pending 图片紧凑叠角标不跳版', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        assert.strictEqual(app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json'), true);
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[1];
+        conv.assets = conv.assets || {};
+        Object.assign(conv.assets, {
+            fc_txt: { status: 'embedded', encoding: 'utf8', data: 'Hello File Preview', mime_type: 'text/plain', filename: 'notes.txt', size: 18 },
+            fc_pdf: { status: 'failed', error: 'HTTP 403', mime_type: 'application/pdf', filename: 'report.pdf', remote_url: 'https://example.com/r.pdf' },
+            fc_zip: { status: 'skipped', mime_type: 'application/zip', filename: 'pack.zip' },
+            fc_i1: { status: 'embedded', encoding: 'base64', data: 'iVBORw0KGgo=', mime_type: 'image/png', filename: 'p1.png' },
+            fc_i2: { status: 'embedded', encoding: 'base64', data: 'iVBORw0KGgo=', mime_type: 'image/png', filename: 'p2.png' },
+            fc_i3: { status: 'embedded', encoding: 'base64', data: 'iVBORw0KGgo=', mime_type: 'image/png', filename: 'p3.png' }
+        });
+        node.blocks = [
+            { type: 'text', text: '这是正文开头', rawText: '这是正文开头' },
+            { type: 'attachment', assetId: 'fc_pdf', filename: 'report.pdf', mimeType: 'application/pdf', remoteUrl: 'https://example.com/r.pdf' },
+            { type: 'image', assetId: 'fc_i1', filename: 'p1.png', mimeType: 'image/png' },
+            { type: 'attachment', assetId: 'fc_txt', filename: 'notes.txt', mimeType: 'text/plain' },
+            { type: 'image', assetId: 'fc_i2', filename: 'p2.png', mimeType: 'image/png' },
+            { type: 'attachment', assetId: 'fc_zip', filename: 'pack.zip', mimeType: 'application/zip', remoteUrl: 'https://example.com/pack.zip' },
+            { type: 'image', assetId: 'fc_i3', filename: 'p3.png', mimeType: 'image/png' }
+        ];
+        showDetailNode(w, app, node.id);
+
+        const body = d.querySelector('.detail-body');
+        const strip = body.querySelector('.msg-file-strip');
+        const gal = body.querySelector('.msg-image-gallery');
+        assert.ok(strip && gal, 'both msg-file-strip and msg-image-gallery rendered');
+        assert.ok(body.querySelector('.md-content') && body.querySelector('.md-content').compareDocumentPosition(strip) & w.Node.DOCUMENT_POSITION_FOLLOWING, 'file strip below text body');
+        assert.strictEqual(strip.compareDocumentPosition(gal) & w.Node.DOCUMENT_POSITION_FOLLOWING, w.Node.DOCUMENT_POSITION_FOLLOWING, 'image gallery immediately after strip section');
+        assert.strictEqual(strip.querySelectorAll('.attachment-card.file-chip').length, 3, 'all 3 non-image attachments grouped into 3 chips');
+        assert.strictEqual(strip.querySelectorAll('img.msg-image').length, 0, 'no images inside file strip');
+        assert.strictEqual(gal.querySelectorAll('img.msg-image').length, 3, 'all 3 images grouped inside gallery');
+        assert.strictEqual(gal.dataset.count, 'many', '3 images use data-count=many');
+        assert.ok(node.blocks.length === 7, 'source blocks unchanged');
+
+        // CSS layout checks for chip and gallery
+        const css = fs.readFileSync(path.join(VIEWER_DIR, 'style.css'), 'utf8');
+        assert.ok(/\.attachment-card\.file-chip\s*\{[^}]*display:\s*inline-flex[^}]*height:\s*30px/s.test(css), 'file-chip inline-flex 30px rule');
+        assert.ok(/\.msg-file-strip\s*\{[^}]*display:\s*flex[^}]*flex-wrap:\s*wrap[^}]*gap:\s*6px[^}]*margin:\s*8px 0/s.test(css), 'msg-file-strip flex wrap rule');
+        assert.ok(/\.msg-image-gallery\[data-count="2"\]\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s.test(css), '2-image grid rule');
+        assert.ok(/\.msg-image-gallery\[data-count="many"\]\s*\{[^}]*repeat\(auto-fill,\s*minmax\(180px,\s*1fr\)\)/s.test(css), 'many-image auto-fill rule');
+
+        // Chip details
+        const pdfChip = strip.querySelector('[data-asset-id="fc_pdf"]');
+        assert.ok(pdfChip.classList.contains('is-failed') && pdfChip.querySelector('.attachment-retry-btn') && pdfChip.querySelector('.attachment-open-orig'), 'failed chip keeps retry + open-orig classes');
+        assert.ok(pdfChip.querySelector('.attachment-meta-failed').textContent.startsWith('未离线内嵌（'), 'failed chip short error meta');
+        assert.ok(strip.querySelector('[data-asset-id="fc_zip"] .attachment-retry-btn svg'), 'skipped chip inline load button with SVG');
+        const allBtnsAre22 = Array.from(strip.querySelectorAll('.file-chip-btn')).every((b) => b.classList.contains('file-chip-btn'));
+        assert.ok(allBtnsAre22, 'chip action buttons use compact class');
+
+        // Embedded text chip filename click toggles preview below strip
+        const txtName = strip.querySelector('[data-asset-id="fc_txt"] .file-chip-name');
+        assert.ok(txtName.classList.contains('is-text-previewable'), 'text chip filename clickable');
+        const previewHost = body.querySelector('.file-chip-preview-host');
+        assert.ok(previewHost && previewHost.hidden, 'preview host initially collapsed');
+        txtName.click();
+        assert.strictEqual(previewHost.hidden, false, 'click expands text preview');
+        assert.strictEqual(previewHost.querySelector('pre').textContent, 'Hello File Preview', 'preview shows exact embedded text');
+        assert.strictEqual(strip.nextElementSibling, previewHost, 'preview box located directly below msg-file-strip');
+        txtName.click();
+        assert.strictEqual(previewHost.hidden, true, 'second click collapses text preview');
+
+        // data-count transitions 3 -> 2 -> 1
+        node.blocks = node.blocks.filter((b) => b.type !== 'image' || b.assetId === 'fc_i1');
+        showDetailNode(w, app, node.id);
+        assert.strictEqual(d.querySelector('.detail-body .msg-image-gallery').dataset.count, '1', 'single image data-count=1');
+        node.blocks = node.blocks.concat([{ type: 'image', assetId: 'fc_i2', filename: 'p2.png', mimeType: 'image/png' }]);
+        showDetailNode(w, app, node.id);
+        assert.strictEqual(d.querySelector('.detail-body .msg-image-gallery').dataset.count, '2', 'two images data-count=2');
+
+        // Stream view grouping parity
+        app.switchViewMode('stream');
+        const sItem = d.querySelector(`.stream-item[data-node-id="${cssEscTest(node.id)}"]`);
+        assert.ok(sItem && sItem.querySelector('.msg-file-strip') && sItem.querySelectorAll('.msg-file-strip .file-chip').length === 3 && sItem.querySelector('.msg-image-gallery[data-count="2"]'), 'stream card groups file strip and 2-col image gallery identically');
+
+        // Pending image: compact box + non-flow badge + error stays compact + embedded replaces in place
+        conv.assets.fc_pend = { status: 'pending', mime_type: 'image/png', filename: 'pend.png', remote_url: 'https://lh3.google.com/gg/pend-remote.png' };
+        node.blocks = node.blocks.concat([{ type: 'image', assetId: 'fc_pend', filename: 'pend.png', mimeType: 'image/png', remoteUrl: 'https://lh3.google.com/gg/pend-remote.png', status: 'pending' }]);
+        app._getState().state.activeSessionId = 'sess-pend-dom';
+        showDetailNode(w, app, node.id);
+        const pSlot = () => d.querySelector('[data-asset-slot="fc_pend"]');
+        assert.ok(pSlot().querySelector('.asset-pending-image') && !pSlot().querySelector('.asset-pending'), 'pending image uses compact placeholder not wide text bar');
+        assert.strictEqual(pSlot().querySelector('.asset-pending-badge').textContent, '离线转存中…');
+        const pendImg = pSlot().querySelector('img.msg-image');
+        assert.strictEqual(pendImg.getAttribute('src'), 'https://lh3.google.com/gg/pend-remote.png');
+        pendImg.dispatchEvent(new w.Event('error'));
+        assert.ok(pSlot().querySelector('.asset-pending-image') && !pSlot().querySelector('.attachment-card.is-failed'), 'failed remote while pending keeps soft compact box without failed card');
+        assert.ok(pendImg.classList.contains('is-load-failed'), 'broken image hidden softly inside placeholder');
+
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-pend-dom', updates: [{ assetId: 'fc_pend', record: { status: 'embedded', encoding: 'base64', data: 'iVBORw0KGgo=', mime_type: 'image/png', filename: 'pend.png' } }] },
+            origin: 'http://localhost:8070'
+        }));
+        assert.strictEqual(pSlot().querySelector('.asset-pending-badge'), null, 'badge removed once base64 arrives');
+        assert.ok(pSlot().querySelector('img.msg-image').src.startsWith('data:image/png;base64,'), 'img replaced with embedded base64');
+        dom.window.close();
+    });
+
+    function cssEscTest(s) { return String(s).replace(/["\\]/g, '\\$&'); }
+
+    await test('全站通用 wireWheelCycle 覆盖 7 类控件：.detail-view-seg 滚轮切渲染/原文/JSON 首尾不绕圈、阅读宽度 5 档滚轮、下拉与轮播滚轮', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        assert.strictEqual(typeof app.wireWheelCycle, 'function', 'App.wireWheelCycle exposed');
+        assert.strictEqual(app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json'), true);
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[1];
+        showDetailNode(w, app, node.id);
+
+        const fireWheel = async (el, deltaY, extra = {}) => {
+            const ev = new w.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY, ...extra });
+            el.dispatchEvent(ev);
+            await sleep(80);
+            return ev;
+        };
+
+        // 1) .detail-view-seg wheel cycles 渲染 -> 原文 -> JSON with inline body and boundary stop
+        const seg = () => d.querySelector('.detail-header .detail-view-seg');
+        assert.ok(seg() && seg().dataset.wheelCycle === '1', 'detail-view-seg bound with wireWheelCycle');
+        await fireWheel(seg(), 120);
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'raw', 'wheel down from 渲染 -> 原文');
+        assert.ok(d.querySelector('.detail-body .raw-view-text') || d.querySelector('.detail-body'), 'raw view body rendered');
+        await fireWheel(seg(), 120);
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'json', 'wheel down from 原文 -> JSON');
+        assert.ok(d.querySelector('.detail-body .json-view-pre') && d.querySelector('.detail-body .copy-json-btn'), 'inline JSON pre + copy button shown');
+        assert.strictEqual(d.getElementById('raw-modal').hidden, true, 'raw-modal never opened by wheel JSON');
+        await fireWheel(seg(), 120);
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'json', 'wheel down at JSON does not wrap to 渲染');
+        await fireWheel(seg(), -120);
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'raw', 'wheel up from JSON -> 原文');
+        await fireWheel(seg(), -120);
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'clean', 'wheel up from 原文 -> 渲染');
+        await fireWheel(seg(), -120);
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'clean', 'wheel up at 渲染 stays at 渲染');
+
+        // 2) .row-branch wired
+        const branchEl = d.querySelector('#msg-list .row-branch') || d.querySelector('#reading-pane .row-branch');
+        assert.ok(branchEl && branchEl.dataset.wheelCycle === '1', '.row-branch bound via wireWheelCycle');
+
+        // 3) #view-mode-toggle wheel
+        const vmToggle = d.getElementById('view-mode-toggle');
+        assert.strictEqual(vmToggle.dataset.wheelCycle, '1');
+        const vmStart = app._getState().state.viewMode;
+        await fireWheel(vmToggle, vmStart === 'detail' ? 120 : -120);
+        assert.strictEqual(app._getState().state.viewMode, vmStart === 'detail' ? 'stream' : 'detail', 'view-mode wheel switches mode');
+        const vmAfter = app._getState().state.viewMode;
+        await fireWheel(vmToggle, 120);
+        await fireWheel(vmToggle, -120);
+        assert.strictEqual(app._getState().state.viewMode, vmAfter === 'stream' ? 'detail' : 'stream', 'view-mode wheel up/down returns predictably without wrap');
+
+        // 4) #btn-reading-width wheel across 5 presets + persistence + toast
+        const widthBtn = d.getElementById('btn-reading-width');
+        assert.strictEqual(widthBtn.dataset.wheelCycle, '1');
+        app._getState().state.readingFullWidth = false;
+        app._getState().state.readingWidth = 760;
+        app.applyReadingWidth(false);
+        const rightCol = d.querySelector('.right-col');
+        await fireWheel(widthBtn, 120);
+        assert.strictEqual(rightCol.style.getPropertyValue('--reading-max-width'), '920px');
+        assert.strictEqual(w.localStorage.getItem('chatArchive.readingWidth'), '920', 'wheel width persisted to localStorage');
+        assert.ok(d.getElementById('toast').textContent.includes('920px'), 'toast shows current width');
+        await fireWheel(widthBtn, 120);
+        await fireWheel(widthBtn, 120);
+        assert.strictEqual(rightCol.style.getPropertyValue('--reading-max-width'), '1320px');
+        await fireWheel(widthBtn, 120);
+        assert.strictEqual(rightCol.style.getPropertyValue('--reading-max-width'), '100%', 'fifth step is 100% full width');
+        await fireWheel(widthBtn, 120);
+        assert.strictEqual(rightCol.style.getPropertyValue('--reading-max-width'), '100%', '100% full width stops at upper boundary without wrap');
+        await fireWheel(widthBtn, -120);
+        assert.strictEqual(rightCol.style.getPropertyValue('--reading-max-width'), '1320px');
+
+        // 5) Left info 3 seg groups wheel with boundary stop
+        for (const id of ['mark-filter-toggle', 'branch-scope-toggle', 'density-toggle']) {
+            assert.strictEqual(d.getElementById(id).dataset.wheelCycle, '1', `${id} wired`);
+        }
+        await fireWheel(d.getElementById('branch-scope-toggle'), 120);
+        assert.strictEqual(app._getState().getConvUi(conv).scope, 'all');
+        await fireWheel(d.getElementById('branch-scope-toggle'), 120);
+        assert.strictEqual(app._getState().getConvUi(conv).scope, 'all', 'branch-scope wheel stops at last instead of wrapping');
+        await fireWheel(d.getElementById('branch-scope-toggle'), -120);
+        assert.strictEqual(app._getState().getConvUi(conv).scope, 'current');
+        await fireWheel(d.getElementById('density-toggle'), 120);
+        assert.strictEqual(app._getState().state.density, 'comfortable');
+        await fireWheel(d.getElementById('density-toggle'), -120);
+        assert.strictEqual(app._getState().state.density, 'compact');
+
+        // 6) <select> wheel changes value and fires change handler
+        const namingSel = d.getElementById('artifact-naming-rule');
+        assert.strictEqual(namingSel.dataset.wheelCycle, '1', 'artifact-naming-rule select wired');
+        namingSel.value = 'original';
+        namingSel.selectedIndex = 0;
+        await fireWheel(namingSel, 120);
+        assert.strictEqual(namingSel.value, 'title', 'select wheel advances selectedIndex');
+        assert.strictEqual(app._getState().state.settings.artifactNamingRule, 'title', 'select change event fired and persisted');
+        assert.strictEqual(d.getElementById('lib-filter-platform').dataset.wheelCycle, '1', 'library platform select wired');
+
+        // 7) .gem-carousel wheel drives horizontal smooth scroll
+        node.blocks = (node.blocks || []).concat([{ type: 'carousel', items: [
+            { url: 'https://img.example/c1.png' }, { url: 'https://img.example/c2.png' }, { url: 'https://img.example/c3.png' }
+        ] }]);
+        showDetailNode(w, app, node.id);
+        const car = d.querySelector('#reading-pane .gem-carousel');
+        assert.ok(car && car.dataset.wheelCycle === '1', '.gem-carousel wired');
+        const track = car.querySelector('.gem-carousel-track');
+        Object.defineProperty(track, 'clientWidth', { configurable: true, value: 400 });
+        Object.defineProperty(track, 'scrollWidth', { configurable: true, value: 1600 });
+        track.scrollLeft = 0;
+        const scrollCalls = [];
+        track.scrollBy = (opt) => { scrollCalls.push(opt); track.scrollLeft += opt.left; };
+        const carWheel = new w.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 120 });
+        car.dispatchEvent(carWheel);
+        assert.strictEqual(carWheel.defaultPrevented, true, 'carousel wheel preventDefault stops page scroll');
+        assert.strictEqual(scrollCalls.length, 1, 'vertical wheel triggered horizontal scrollBy');
+        assert.strictEqual(scrollCalls[0].behavior, 'smooth', 'horizontal scroll is smooth');
+        assert.ok(scrollCalls[0].left > 0 && track.scrollLeft > 0, 'scrolled right along carousel');
+
+        dom.window.close();
+    });
+
+    await test('灯箱大图滚轮翻图（首尾停住）、Ctrl+滚轮缩放、双击缩放、拖拽平移、ArrowLeft/Right 与背景/Escape 关闭', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        assert.strictEqual(app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json'), true);
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[1];
+        conv.assets = conv.assets || {};
+        for (const k of [1, 2, 3]) conv.assets['lb_' + k] = { status: 'embedded', encoding: 'base64', data: Buffer.from('png-payload-' + k).toString('base64'), mime_type: 'image/png', filename: `lb${k}.png` };
+        node.blocks = [
+            { type: 'text', text: '灯箱测试正文', rawText: '灯箱测试正文' },
+            { type: 'image', assetId: 'lb_1', filename: 'lb1.png' },
+            { type: 'image', assetId: 'lb_2', filename: 'lb2.png' },
+            { type: 'image', assetId: 'lb_3', filename: 'lb3.png' }
+        ];
+        showDetailNode(w, app, node.id);
+
+        const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+        const fireWheel = async (el, deltaY, extra = {}) => {
+            el.dispatchEvent(new w.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY, ...extra }));
+            await sleepMs(80);
+        };
+
+        const imgs = d.querySelectorAll('.detail-body .msg-image-gallery img.msg-image');
+        assert.strictEqual(imgs.length, 3);
+        imgs[1].dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+        const lb = d.getElementById('lightbox');
+        const cap = d.getElementById('lightbox-caption');
+        assert.strictEqual(lb.hidden, false, 'clicking image opens lightbox');
+        const m = cap.textContent.match(/^(\d+) \/ (\d+) · (.+)$/);
+        assert.ok(m && m[3] === 'lb2.png', 'caption shows k / N · filename: ' + cap.textContent);
+        const startIdx = Number(m[1]), totalN = Number(m[2]);
+        assert.ok(totalN >= 3 && startIdx >= 2, 'collected all visible-path images and located current index');
+        assert.ok(d.getElementById('lightbox-prev') && d.getElementById('lightbox-next'), 'large prev/next buttons present');
+        assert.ok(d.getElementById('lightbox-orig-link') && !d.getElementById('lightbox-orig-link').hidden, 'original link present');
+
+        await fireWheel(lb, 120);
+        assert.ok(cap.textContent.startsWith(`${startIdx + 1} / ${totalN} · `), 'wheel down moves to next image: ' + cap.textContent);
+        await fireWheel(lb, -120);
+        assert.ok(cap.textContent.startsWith(`${startIdx} / ${totalN} · `), 'wheel up moves back to previous image');
+
+        // Keyboard to boundaries
+        for (let i = 0; i < totalN + 5; i++) d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+        assert.ok(cap.textContent.startsWith(`1 / ${totalN} · `), 'ArrowLeft stops at first image');
+        await fireWheel(lb, -120);
+        assert.ok(cap.textContent.startsWith(`1 / ${totalN} · `), 'wheel up at first image does not wrap to last');
+        for (let i = 0; i < totalN + 5; i++) d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        assert.ok(cap.textContent.startsWith(`${totalN} / ${totalN} · `), 'ArrowRight stops at last image');
+        await fireWheel(lb, 120);
+        assert.ok(cap.textContent.startsWith(`${totalN} / ${totalN} · `), 'wheel down at last image does not wrap to first');
+
+        // Ctrl+wheel zoom & double-click & drag pan
+        const lbImg = d.getElementById('lightbox-img');
+        await fireWheel(lb, -100, { ctrlKey: true });
+        assert.ok(lbImg.style.transform.includes('scale(1.2)'), 'Ctrl+wheel zooms in: ' + lbImg.style.transform);
+        lbImg.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 500, clientY: 300 }));
+        assert.ok(lbImg.style.transform.includes('scale(1)'), 'double-click resets zoom to 1x: ' + lbImg.style.transform);
+        lbImg.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 500, clientY: 300 }));
+        assert.ok(lbImg.style.transform.includes('scale(2)'), 'double-click zooms to 2x');
+
+        const pmBefore = lbImg.style.transform.match(/translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/);
+        const panBefore = pmBefore ? { x: Number(pmBefore[1]), y: Number(pmBefore[2]) } : { x: 0, y: 0 };
+        lbImg.dispatchEvent(new w.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 200, clientY: 200 }));
+        w.dispatchEvent(new w.MouseEvent('pointermove', { bubbles: true, clientX: 260, clientY: 240 }));
+        w.dispatchEvent(new w.MouseEvent('pointerup', { bubbles: true, clientX: 260, clientY: 240 }));
+        assert.ok(lbImg.style.transform.includes(`translate(${panBefore.x + 60}px, ${panBefore.y + 40}px)`), 'drag while zoomed pans image by exact delta: ' + lbImg.style.transform);
+
+        // Click dark background closes
+        lb.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+        assert.strictEqual(lb.hidden, true, 'clicking dark backdrop closes lightbox');
+        d.querySelectorAll('.detail-body .msg-image-gallery img.msg-image')[0].dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+        assert.strictEqual(lb.hidden, false, 'reopen lightbox');
+        d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.strictEqual(lb.hidden, true, 'Escape closes lightbox');
+        dom.window.close();
+    });
+
+    await test('主阅读页固定保留参考链接不受 citationMode strip 影响，UI 默认 citationMode=links / confirmDownloadName=false 且尊重 localStorage', () => {
+        const fresh = createViewerDom('http://localhost:8070/');
+        assert.strictEqual(fresh.window.ChatArchive.App._getState().state.settings.citationMode, 'links', 'default citationMode is links');
+        assert.strictEqual(fresh.window.ChatArchive.App._getState().state.settings.confirmDownloadName, false, 'default confirmDownloadName is false');
+
+        const nativeCite = {
+            title: 'citation-reader-test', current_node: 'n2',
+            mapping: {
+                root: { id: 'root', parent: null, children: ['n1'], message: null },
+                n1: { id: 'n1', parent: 'root', children: ['n2'], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['你好'] } } },
+                n2: {
+                    id: 'n2', parent: 'n1', children: [],
+                    message: {
+                        id: 'm2', author: { role: 'assistant' },
+                        content: { content_type: 'text', parts: ['结论如下 <Cite refs={["c1"]}/>'] },
+                        metadata: { content_references: [{ items: [{ ref_id: 'c1', url: 'https://ref.example/doc?utm_source=chatgpt.com', title: '参考文档' }] }] }
+                    }
+                }
+            }
+        };
+        const app = fresh.window.ChatArchive.App;
+        assert.strictEqual(app.loadArchiveData(nativeCite, 'cite.json'), true);
+        showDetailNode(fresh.window, app, 'n2');
+        app.setExportOptions({ citationMode: 'strip' });
+        const link = fresh.window.document.querySelector('.detail-body .md-content a[href]');
+        assert.ok(link && link.getAttribute('href') === 'https://ref.example/doc' && link.textContent.includes('参考文档'), 'reading body still renders citation hyperlink even when export citationMode=strip');
+
+        fresh.window.ChatArchive.App.openExportModal();
+        assert.strictEqual(fresh.window.document.querySelector('input[name="opt-citation"][value="strip"]').checked, true, 'export modal radio reflects user strip setting');
+        fresh.window.ChatArchive.App.closeExportModal();
+        fresh.window.close();
+
+        const seeded = createViewerDom('http://localhost:8070/', {
+            'chatArchive.exportSettings.v2': JSON.stringify({ citationMode: 'strip', confirmDownloadName: true })
+        });
+        assert.strictEqual(seeded.window.ChatArchive.App._getState().state.settings.citationMode, 'strip', 'localStorage citationMode choice respected');
+        assert.strictEqual(seeded.window.ChatArchive.App._getState().state.settings.confirmDownloadName, true, 'localStorage confirmDownloadName choice respected');
+        seeded.window.close();
+    });
+
+    await test('Gemini citationMode=links 且未导出工具时在回答末尾追加去重参考来源汇总，includeTools 或 strip 时不重复附加', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, app = w.ChatArchive.App;
+        assert.strictEqual(app.loadArchiveData(loadFixture('gemini-archive-sample.json'), 'g.json'), true);
+        const conv = app._getState().currentConv();
+        const pathNodes = conv.defaultActivePathIds.map((id) => conv.nodesById.get(id)).filter((n) => n && !n.isHidden && !w.ChatArchive.Adapters.PROCESS_KINDS.has(n.kind));
+        const aiNode = pathNodes.find((n) => n.role !== 'user');
+        assert.ok(aiNode, 'found Gemini answer node');
+        conv.nodesById.set('ws_src_test', {
+            id: 'ws_src_test', parentId: aiNode.parentId, childIds: [], kind: 'web_search', role: 'assistant', isHidden: true,
+            sources: [
+                { title: '来源甲', url: 'https://src-a.example/p1' },
+                { title: '来源甲重复标题', url: 'https://src-a.example/p1' },
+                { title: '来源乙', url: 'https://src-b.example/p2?a=1' }
+            ],
+            blocks: [{ type: 'web_search', query: 'q', sources: [{ title: '来源甲', url: 'https://src-a.example/p1' }] }]
+        });
+        aiNode.processNodeIds = (aiNode.processNodeIds || []).concat(['ws_src_test']);
+        const opts = { scope: 'current', branchSelection: app._getState().getConvUi(conv).branchSelection, commentaryMode: 'omit' };
+        const linksMd = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, Object.assign({}, opts, { citationMode: 'links', includeTools: false })).markdown;
+        assert.ok(linksMd.includes('> 参考来源：[来源甲](https://src-a.example/p1) · [来源乙](https://src-b.example/p2?a=1)'), 'compact source summary line appended at answer end with dedupe');
+        const posLine = linksMd.indexOf('> 参考来源：');
+        assert.ok(posLine > linksMd.indexOf(aiNode.rawText ? aiNode.rawText.slice(0, 6) : '正文') - 200 && !linksMd.includes('来源甲重复标题'), 'duplicate source title/url omitted');
+        const sourcesLine = linksMd.slice(posLine).split('\n')[0];
+        assert.strictEqual((sourcesLine.match(/https:\/\/src-a\.example/g) || []).length, 1, 'duplicate URL appears only once in sources line');
+
+        const toolsMd = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, Object.assign({}, opts, { citationMode: 'links', includeTools: true })).markdown;
+        assert.ok(!toolsMd.includes('> 参考来源：'), 'includeTools=true does not append duplicate compact sources summary');
+        const stripMd = w.ChatArchive.MarkdownBuilder.buildMarkdown(conv, Object.assign({}, opts, { citationMode: 'strip', includeTools: false })).markdown;
+        assert.ok(!stripMd.includes('> 参考来源：'), 'citationMode=strip does not append compact sources summary');
         dom.window.close();
     });
 

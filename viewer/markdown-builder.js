@@ -399,6 +399,29 @@
         return baseName;
     }
 
+    function collectWebSearchSources(conv, node) {
+        const out = [];
+        const seen = new Set();
+        const pushOne = (s) => {
+            if (!s || typeof s.url !== 'string') return;
+            const url = ContentNormalizer.cleanUrl(s.url) || s.url;
+            if (!/^https?:\/\//i.test(url) || seen.has(url)) return;
+            seen.add(url);
+            const title = String(s.title || s.name || url).replace(/[[\]\r\n]/g, ' ').replace(/\s+/g, ' ').trim() || url;
+            out.push({ title, url });
+        };
+        for (const pid of (Array.isArray(node.processNodeIds) ? node.processNodeIds : [])) {
+            const pn = conv.nodesById.get(pid);
+            if (!pn || pn.kind !== 'web_search') continue;
+            if (Array.isArray(pn.sources)) pn.sources.forEach(pushOne);
+            if (Array.isArray(pn.metadataRef?.sources)) pn.metadataRef.sources.forEach(pushOne);
+            for (const b of (Array.isArray(pn.blocks) ? pn.blocks : [])) {
+                if (b && b.type === 'web_search' && Array.isArray(b.sources)) b.sources.forEach(pushOne);
+            }
+        }
+        return out;
+    }
+
     function renderNodeBody(conv, node, opts, pathByBlock, onPathEmitted) {
         const blocks = Array.isArray(node.blocks) ? node.blocks : [];
         const metadata = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
@@ -470,6 +493,14 @@
         if (tailArtifacts.length) {
             const tailMd = renderAssetBlocks(conv, tailArtifacts, opts, pathByBlock, onPathEmitted);
             if (tailMd.length) { parts.push(tailMd.join('\n\n')); hasArtifactContent = true; }
+        }
+
+        if (conv && conv.platform !== 'chatgpt' && opts.citationMode === 'links' && !opts.includeTools) {
+            const sources = collectWebSearchSources(conv, node);
+            if (sources.length) {
+                const links = sources.map((s) => `[${s.title.replace(/\]/g, '')}](${encodeMarkdownLinkPath(s.url)})`);
+                parts.push(`> 参考来源：${links.join(' · ')}`);
+            }
         }
 
         const proc = renderProcessSteps(conv, node, opts);

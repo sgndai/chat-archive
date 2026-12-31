@@ -47,7 +47,7 @@
         retryingAssetIds: new Set(),
         settings: {
             commentaryMode: 'omit',
-            citationMode: 'strip',
+            citationMode: 'links',
             dilPriority: 'dil',
             includeThinking: false,
             includeTools: false,
@@ -55,7 +55,7 @@
             includeArtifactContent: true,
             includeTimestamps: false,
             artifactNamingRule: 'original',
-            confirmDownloadName: true,
+            confirmDownloadName: false,
             codeWrap: true
         },
         convUi: new Map()
@@ -378,6 +378,7 @@
     }
 
     function getNodeSourceText(conv, node, sourceKey) {
+        if (sourceKey === 'json') return formatNodeRawJson(node);
         if (sourceKey === 'raw') return nodeRawText(node);
         if (sourceKey === 'fallback') return getCleanedText(conv, node, 'fallback');
         return getCleanedText(conv, node, 'clean');
@@ -388,10 +389,11 @@
         if (!conv) return false;
         const node = conv.nodesById.get(nodeId);
         if (!node) return false;
-        const key = sourceKey || (getConvUi(conv).contentSource === 'raw' ? 'raw' : getConvUi(conv).contentSource);
+        const key = sourceKey || getConvUi(conv).contentSource || 'clean';
         const text = getNodeSourceText(conv, node, key);
         const ok = await copyText(text);
-        if (ok) showToast(`已复制本条消息（${key === 'raw' ? '原文' : key === 'fallback' ? 'fallbackMarkdown' : '清洗后'}，${text.length} 字符）`);
+        const label = key === 'raw' ? '原文' : key === 'json' ? 'JSON' : key === 'fallback' ? 'fallbackMarkdown' : '清洗后';
+        if (ok) showToast(`已复制本条消息（${label}，${text.length} 字符）`);
         else showToast('复制失败，请检查浏览器剪贴板权限');
         return ok;
     }
@@ -482,7 +484,7 @@
         const dilPriority = sourceMode === 'fallback' ? 'fallback' : state.settings.dilPriority;
         return Normalizer().normalizeMarkdown(nodeRawText(node), {
             metadata: meta,
-            citationMode: state.settings.citationMode,
+            citationMode: 'links',
             dilPriority,
             fallbackMarkdown: node.fallbackMarkdown || ''
         });
@@ -709,9 +711,69 @@
     const BRANCH_PREV_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>';
     const BRANCH_NEXT_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>';
 
-    let branchWheelAccumY = 0;
-    let branchWheelAccumX = 0;
-    let branchWheelLastSwitchAt = 0;
+    function wireWheelCycle(containerEl, opts = {}) {
+        if (!containerEl || typeof containerEl.addEventListener !== 'function') return null;
+        containerEl.__wheelCycleKeys = containerEl.__wheelCycleKeys || {};
+        const flagKey = opts.key || 'default';
+        if (containerEl.__wheelCycleKeys[flagKey]) return containerEl;
+        containerEl.__wheelCycleKeys[flagKey] = true;
+        containerEl.dataset.wheelCycle = '1';
+
+        const throttleMs = Number.isFinite(opts.throttleMs) ? opts.throttleMs : 65;
+        const wrap = Boolean(opts.wrap);
+        let accum = 0;
+        let lastSwitchAt = 0;
+        let lastEventAt = 0;
+
+        containerEl.addEventListener('wheel', (e) => {
+            if (opts.handleCtrlZoom && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                e.stopPropagation();
+                opts.handleCtrlZoom(e);
+                return;
+            }
+            if (typeof opts.shouldHandle === 'function' && !opts.shouldHandle(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+
+            const now = Date.now();
+            if (now - lastEventAt > 250) accum = 0;
+            lastEventAt = now;
+            const dy = Number(e.deltaY) || 0;
+            const dx = Number(e.deltaX) || 0;
+            const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+            accum += delta;
+            if (now - lastSwitchAt < throttleMs) return;
+            if (!accum) return;
+            const dir = accum < 0 ? -1 : 1;
+            accum = 0;
+            lastSwitchAt = now;
+
+            if (typeof opts.onStep === 'function') {
+                const count = typeof opts.getCount === 'function' ? Math.max(0, opts.getCount()) : 0;
+                const curIdx = typeof opts.getIndex === 'function' ? opts.getIndex() : 0;
+                if (opts.freeStep) { opts.onStep(dir, curIdx + dir, curIdx, count); return; }
+                if (count <= 0) return;
+                let nextIdx = curIdx + dir;
+                nextIdx = wrap ? ((nextIdx % count) + count) % count : Math.max(0, Math.min(count - 1, nextIdx));
+                if (nextIdx !== curIdx || wrap) opts.onStep(dir, nextIdx, curIdx, count);
+                return;
+            }
+
+            const buttons = opts.buttons
+                ? (typeof opts.buttons === 'function' ? opts.buttons() : opts.buttons).slice()
+                : Array.from(containerEl.querySelectorAll(opts.selector || '.seg-btn'));
+            if (!buttons.length) return;
+            let curIdx = buttons.findIndex((b) => b.classList && b.classList.contains('active'));
+            if (curIdx < 0) curIdx = 0;
+            const nextIdx = wrap
+                ? ((curIdx + dir) % buttons.length + buttons.length) % buttons.length
+                : Math.max(0, Math.min(buttons.length - 1, curIdx + dir));
+            if (nextIdx !== curIdx) buttons[nextIdx].click();
+        }, { passive: false });
+        return containerEl;
+    }
+
     let branchPopoverEl = null;
     let branchPopoverTrigger = null;
     let branchPopoverConvId = null;
@@ -881,22 +943,18 @@
         next.setAttribute('aria-label', '下一个分支');
         next.addEventListener('click', (e) => { e.stopPropagation(); switchBranchRelative(conv, node, 1); });
 
-        wrap.addEventListener('wheel', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            const now = Date.now();
-            if (now - branchWheelLastSwitchAt > 250) { branchWheelAccumY = 0; branchWheelAccumX = 0; }
-            branchWheelAccumY += e.deltaY || 0;
-            branchWheelAccumX += e.deltaX || 0;
-            if (now - branchWheelLastSwitchAt < 65) return;
-            const sum = Math.abs(branchWheelAccumY) >= Math.abs(branchWheelAccumX) ? branchWheelAccumY : branchWheelAccumX;
-            if (!sum) return;
-            const dir = sum < 0 ? -1 : 1;
-            branchWheelAccumY = 0;
-            branchWheelAccumX = 0;
-            branchWheelLastSwitchAt = now;
-            switchBranchRelative(conv, node, dir, false);
-        }, { passive: false });
+        wireWheelCycle(wrap, {
+            key: 'branch',
+            getCount: () => {
+                const fresh = Adapters().getBranchInfo(conv, node, getConvUi(conv).branchSelection);
+                return (fresh && fresh.siblings.length) || info.siblings.length;
+            },
+            getIndex: () => {
+                const fresh = Adapters().getBranchInfo(conv, node, getConvUi(conv).branchSelection);
+                return fresh ? fresh.index : info.index;
+            },
+            onStep: (dir) => switchBranchRelative(conv, node, dir, false)
+        });
 
         wrap.appendChild(prev);
         wrap.appendChild(label);
@@ -1181,6 +1239,77 @@
         }
     }
 
+    function normalizeContentSource(view, node) {
+        if (view === 'json' || view === 'raw') return view;
+        if (view === 'fallback' && node && node.fallbackMarkdown && node.fallbackMarkdown.trim()) return 'fallback';
+        return 'clean';
+    }
+
+    function buildViewModeSegment(conv, node) {
+        const ui = getConvUi(conv);
+        const seg = document.createElement('div');
+        seg.className = 'seg-group source-switch detail-view-seg';
+        const modes = [{ key: 'clean', label: '渲染' }];
+        if (node.fallbackMarkdown && node.fallbackMarkdown.trim()) modes.push({ key: 'fallback', label: 'Fallback' });
+        modes.push({ key: 'raw', label: '原文' });
+        modes.push({ key: 'json', label: 'JSON' });
+        const activeKey = normalizeContentSource(ui.contentSource, node);
+        for (const s of modes) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'seg-btn' + (s.key === 'json' ? ' source-json-btn' : '') + (activeKey === s.key ? ' active' : '');
+            b.textContent = s.label;
+            b.dataset.contentSource = s.key;
+            b.dataset.view = s.key;
+            b.addEventListener('click', (e) => { e.stopPropagation(); ui.contentSource = s.key; renderReadingPane(); });
+            seg.appendChild(b);
+        }
+        wireWheelCycle(seg, { key: 'detail-view' });
+        return seg;
+    }
+
+    function formatNodeRawJson(node) {
+        try { return JSON.stringify(node ? node.rawRef : null, null, 2) ?? 'null'; } catch (_) { return String(node && node.rawRef); }
+    }
+
+    function buildInlineJsonView(node) {
+        const text = formatNodeRawJson(node);
+        const wrap = document.createElement('div');
+        wrap.className = 'code-wrap json-inline-wrap';
+        const pre = document.createElement('pre');
+        pre.className = 'raw-original-text json-view-pre';
+        pre.textContent = text;
+        markCodeWrapTarget(pre);
+        wrap.appendChild(pre);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'copy-code-btn copy-json-btn';
+        btn.textContent = '复制 JSON';
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            copyText(text).then(() => showToast('JSON 已复制'));
+        });
+        wrap.appendChild(btn);
+        return wrap;
+    }
+
+    function renderNodeBodyForCurrentView(bodyEl, conv, node) {
+        const ui = getConvUi(conv);
+        const view = normalizeContentSource(ui.contentSource, node);
+        if (view === 'json') {
+            bodyEl.appendChild(buildInlineJsonView(node));
+            return;
+        }
+        if (view === 'raw' && (node.rawSourceText || nodeRawText(node)).trim()) {
+            const pre = document.createElement('pre');
+            pre.className = 'raw-original-text raw-view-text';
+            pre.textContent = node.rawSourceText || nodeRawText(node);
+            bodyEl.appendChild(pre);
+            return;
+        }
+        renderOrderedContentBlocks(bodyEl, conv, node, view === 'fallback' ? 'fallback' : 'clean');
+    }
+
     function buildDetailCard(conv, node, base) {
         const ui = getConvUi(conv);
         const wrap = document.createElement('div');
@@ -1228,31 +1357,7 @@
         const actions = document.createElement('div');
         actions.className = 'detail-header-actions';
 
-        const srcGroup = document.createElement('div');
-        srcGroup.className = 'seg-group source-switch';
-        const sources = [{ key: 'clean', label: '渲染' }];
-        if (node.fallbackMarkdown && node.fallbackMarkdown.trim()) sources.push({ key: 'fallback', label: 'Fallback' });
-        sources.push({ key: 'raw', label: '原文' });
-        for (const s of sources) {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = 'seg-btn' + ((ui.contentSource === s.key || (ui.contentSource === 'fallback' && !node.fallbackMarkdown && s.key === 'clean')) ? ' active' : '');
-            b.textContent = s.label;
-            b.dataset.contentSource = s.key;
-            b.addEventListener('click', (e) => { e.stopPropagation(); ui.contentSource = s.key; renderReadingPane(); });
-            srcGroup.appendChild(b);
-        }
-        const jsonBtn = document.createElement('button');
-        jsonBtn.type = 'button';
-        jsonBtn.className = 'seg-btn source-json-btn';
-        jsonBtn.textContent = 'JSON';
-        jsonBtn.title = '查看本条原始 JSON';
-        jsonBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            openRawModal(node.rawRef, `原始消息 JSON（${String(node.id).slice(0, 18)}）`);
-        });
-        srcGroup.appendChild(jsonBtn);
-        actions.appendChild(srcGroup);
+        actions.appendChild(buildViewModeSegment(conv, node));
 
         const sep1 = document.createElement('span');
         sep1.className = 'header-sep';
@@ -1288,15 +1393,7 @@
 
         const body = document.createElement('div');
         body.className = 'detail-body';
-        const sourceMode = ui.contentSource === 'fallback' && node.fallbackMarkdown ? 'fallback' : 'clean';
-        if (ui.contentSource === 'raw' && (node.rawSourceText || nodeRawText(node)).trim()) {
-            const pre = document.createElement('pre');
-            pre.className = 'raw-original-text raw-view-text';
-            pre.textContent = node.rawSourceText || nodeRawText(node);
-            body.appendChild(pre);
-        } else {
-            renderOrderedContentBlocks(body, conv, node, sourceMode);
-        }
+        renderNodeBodyForCurrentView(body, conv, node);
 
         if (getMsgMarkFlags(conv, node.id).deleted) {
             card.classList.add('is-marked-deleted');
@@ -1734,86 +1831,127 @@
         return true;
     }
 
+    const FILE_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
+    const EXT_LINK_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>';
+    const RETRY_ICON_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>';
+
+    function setChipBtnLabel(btn, text) {
+        const lbl = btn.querySelector('.chip-btn-label');
+        if (lbl) lbl.textContent = text;
+        btn.title = text;
+        btn.setAttribute('aria-label', text);
+    }
+
+    function makeChipActionBtn(tag, cls, label, svg, onClick) {
+        const el = document.createElement(tag);
+        if (tag === 'button') el.type = 'button';
+        el.className = cls + ' file-chip-btn';
+        el.innerHTML = svg;
+        const lbl = document.createElement('span');
+        lbl.className = 'chip-btn-label';
+        lbl.textContent = label;
+        el.appendChild(lbl);
+        el.title = label;
+        el.setAttribute('aria-label', label);
+        if (onClick) el.addEventListener('click', (e) => { e.stopPropagation(); onClick(el, e); });
+        return el;
+    }
+
     function buildAttachmentCardElement(b, rec, isImageLike) {
         const failedStatus = rec?.status === 'failed' || b.status === 'failed' || (!b.remoteUrl && b.failed) || (!rec?.data && (b.failed || b.error));
+        const status = b.status || rec?.status || '';
+        const isPendingAsset = status === 'pending' || rec?.status === 'pending';
         const box = document.createElement('div');
-        box.className = 'media-block attachment-card' + (isImageLike ? ' is-image-missing' : '') + (failedStatus ? ' is-failed' : '');
+        box.className = 'media-block attachment-card file-chip' + (isImageLike ? ' is-image-missing' : '') + (failedStatus ? ' is-failed' : '');
         if (b.assetId) box.dataset.assetId = b.assetId;
-        const head = document.createElement('div');
-        head.className = 'attachment-head';
+
+        const fullName = b.filename || rec?.filename || 'attachment';
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'file-chip-icon';
+        iconSpan.innerHTML = FILE_ICON_SVG;
+        box.appendChild(iconSpan);
+
         const nameEl = document.createElement('span');
-        nameEl.className = 'attachment-name';
-        nameEl.textContent = (isImageLike ? '[图片] ' : '') + (b.filename || rec?.filename || 'attachment');
-        head.appendChild(nameEl);
+        nameEl.className = 'attachment-name file-chip-name';
+        nameEl.textContent = fullName;
+        box.appendChild(nameEl);
+
         const embedded = Boolean(rec && rec.data && rec.status !== 'failed' && !b.failed);
         const rawError = String(b.error || rec?.error || '下载失败');
+        const size = b.size || rec?.size || 0;
+        const mime = b.mimeType || rec?.mime_type || '';
+        const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(fullName);
+        const extTag = extMatch ? extMatch[1].toUpperCase() : (mime && mime.split('/')[1] ? mime.split('/')[1].toUpperCase() : 'FILE');
+
+        const metaEl = document.createElement('span');
+        metaEl.className = 'attachment-meta file-chip-meta';
+        const actions = document.createElement('span');
+        actions.className = 'attachment-actions file-chip-actions';
 
         if (failedStatus && !embedded) {
-            const metaEl = document.createElement('span');
-            metaEl.className = 'attachment-meta attachment-meta-failed';
+            metaEl.classList.add('attachment-meta-failed');
             metaEl.textContent = '未离线内嵌（' + rawError.slice(0, 42) + '）';
             const timeoutHint = /超时|timeout/i.test(rawError) ? '；请检查 Tampermonkey 跨域权限是否已允许' : '';
             metaEl.title = `具体错误：${rawError}${timeoutHint}`;
-            head.appendChild(metaEl);
-            box.appendChild(head);
+            nameEl.title = `${fullName} · 未离线内嵌（${rawError}）`;
+            box.appendChild(metaEl);
 
-            const actions = document.createElement('div');
-            actions.className = 'attachment-actions';
             const remote = b.remoteUrl || rec?.remote_url || '';
             if (isSafeHttpUrl(remote)) {
                 const a = document.createElement('a');
-                a.className = 'btn btn-small btn-primary attachment-open-orig';
+                a.className = 'attachment-open-orig file-chip-btn';
                 a.href = remote;
                 a.target = '_blank';
                 a.rel = 'noopener noreferrer';
-                a.textContent = '下载/查看原文件';
+                a.innerHTML = EXT_LINK_SVG;
+                const lbl = document.createElement('span');
+                lbl.className = 'chip-btn-label';
+                lbl.textContent = '下载/查看原文件';
+                a.appendChild(lbl);
+                a.title = '下载/查看原文件';
+                a.setAttribute('aria-label', '下载/查看原文件');
                 actions.appendChild(a);
             }
             if (b.assetId) {
                 const aid = b.assetId;
-                const retryBtn = document.createElement('button');
-                retryBtn.type = 'button';
                 const isRetrying = state.retryingAssetIds.has(aid);
-                retryBtn.className = 'btn btn-small attachment-retry-btn';
-                retryBtn.textContent = isRetrying ? '重试中…' : '重试内嵌';
-                retryBtn.disabled = isRetrying;
-                retryBtn.addEventListener('click', (e) => {
-                    e.stopPropagation();
+                const retryBtn = makeChipActionBtn('button', 'attachment-retry-btn', isRetrying ? '重试中…' : '重试内嵌', RETRY_ICON_SVG, (btn) => {
                     if (retryAssetInBackground(aid)) {
-                        retryBtn.textContent = '重试中…';
-                        retryBtn.disabled = true;
+                        setChipBtnLabel(btn, '重试中…');
+                        btn.disabled = true;
                     }
                 });
+                retryBtn.disabled = isRetrying;
                 actions.appendChild(retryBtn);
             }
             box.appendChild(actions);
             return box;
         }
 
-        const metaEl = document.createElement('span');
-        metaEl.className = 'attachment-meta';
-        const parts = [];
-        const mime = b.mimeType || rec?.mime_type || '';
-        if (mime) parts.push(mime);
-        const size = b.size || rec?.size || 0;
-        if (size) parts.push(Adapters().formatBytes(size));
-        if (embedded) parts.push('已内嵌');
-        else if (rec?.status === 'skipped' || b.status === 'skipped') parts.push('已跳过内嵌（可在线按需加载）');
-        else if (b.error || rec?.error) parts.push(`未内嵌（${rawError}）`);
-        else parts.push(b.remoteUrl ? '未内嵌，提供原链接' : '仅保留文件名记录');
-        metaEl.textContent = parts.join(' · ');
-        head.appendChild(metaEl);
-        box.appendChild(head);
+        const shortParts = [extTag];
+        if (size) shortParts.push(Adapters().formatBytes(size));
+        const detailParts = [];
+        if (mime) detailParts.push(mime);
+        if (size) detailParts.push(Adapters().formatBytes(size));
+        if (isPendingAsset) shortParts.push('离线转存中…');
+        else if (embedded) shortParts.push('已内嵌');
+        else if (rec?.status === 'skipped' || b.status === 'skipped') shortParts.push('未内嵌');
+        else if (b.error || rec?.error) shortParts.push('未内嵌');
+        else shortParts.push(b.remoteUrl ? '在线' : '仅文件名');
 
-        const actions = document.createElement('div');
-        actions.className = 'attachment-actions';
+        if (embedded) detailParts.push('已内嵌');
+        else if (isPendingAsset) detailParts.push('离线转存中，可点原链接查看');
+        else if (rec?.status === 'skipped' || b.status === 'skipped') detailParts.push('已跳过内嵌（可在线按需加载）');
+        else if (b.error || rec?.error) detailParts.push(`未内嵌（${rawError}）`);
+        else detailParts.push(b.remoteUrl ? '未内嵌，提供原链接' : '仅保留文件名记录');
+
+        metaEl.textContent = shortParts.join(' · ');
+        metaEl.title = detailParts.join(' · ');
+        nameEl.title = `${fullName} — ${detailParts.join(' · ')}`;
+        box.appendChild(metaEl);
+
         if (embedded) {
-            const dlBtn = document.createElement('button');
-            dlBtn.type = 'button';
-            dlBtn.className = 'btn btn-small';
-            dlBtn.textContent = '下载附件';
-            dlBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
+            actions.appendChild(makeChipActionBtn('button', 'attachment-download-btn', '下载附件', DOWNLOAD_ICON_SVG, () => {
                 try {
                     const mimeType = b.mimeType || rec.mime_type || 'application/octet-stream';
                     const blob = rec.encoding === 'utf8'
@@ -1822,56 +1960,48 @@
                     downloadBlob(blob, b.filename || rec.filename || 'attachment', mimeType);
                     showToast(`已下载附件：${b.filename || rec.filename}`);
                 } catch (err) { showToast(`附件下载失败：${err.message || err}`); }
-            });
-            actions.appendChild(dlBtn);
+            }));
         }
-        if (isSafeHttpUrl(b.remoteUrl)) {
-            const a = document.createElement('a');
-            a.className = 'btn btn-small';
-            a.href = b.remoteUrl;
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            a.textContent = embedded ? '打开原链接' : '原链接下载/查看';
-            actions.appendChild(a);
-        }
+
         const isSkippedAsset = rec?.status === 'skipped' || b.status === 'skipped';
         const hasOnlineSource = Boolean(state.activeSessionId && window.opener && !window.opener.closed);
-        if (!embedded && b.assetId && (isSkippedAsset || hasOnlineSource)) {
+        if (!isPendingAsset && !embedded && b.assetId && (isSkippedAsset || hasOnlineSource)) {
             const aid = b.assetId;
-            const loadBtn = document.createElement('button');
-            loadBtn.type = 'button';
-            loadBtn.className = 'btn btn-small attachment-retry-btn';
             const isRetrying = state.retryingAssetIds.has(aid);
-            loadBtn.innerHTML = DOWNLOAD_ICON_SVG;
-            loadBtn.appendChild(document.createTextNode(isRetrying ? '加载中…' : (isImageLike ? '加载图片' : '加载到工作台')));
-            loadBtn.disabled = isRetrying;
-            loadBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
+            const loadLabel = isRetrying ? '加载中…' : (isImageLike ? '加载图片' : '加载到工作台');
+            const loadBtn = makeChipActionBtn('button', 'attachment-retry-btn', loadLabel, DOWNLOAD_ICON_SVG, (btn) => {
                 if (retryAssetInBackground(aid)) {
-                    loadBtn.textContent = '加载中…';
-                    loadBtn.disabled = true;
+                    setChipBtnLabel(btn, '加载中…');
+                    btn.disabled = true;
                 }
             });
+            loadBtn.disabled = isRetrying;
             actions.appendChild(loadBtn);
+        }
+
+        const remoteUrl = b.remoteUrl || rec?.remote_url || '';
+        if (isSafeHttpUrl(remoteUrl)) {
+            const a = document.createElement('a');
+            a.className = 'attachment-open-orig file-chip-btn';
+            a.href = remoteUrl;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.innerHTML = EXT_LINK_SVG;
+            const lbl = document.createElement('span');
+            lbl.className = 'chip-btn-label';
+            lbl.textContent = embedded ? '打开原链接' : '原链接下载/查看';
+            a.appendChild(lbl);
+            a.title = embedded ? '打开原链接' : '原链接下载/查看';
+            a.setAttribute('aria-label', a.title);
+            actions.appendChild(a);
         }
         box.appendChild(actions);
 
         if (embedded && (rec.encoding === 'utf8' || looksLikeTextMime(b.mimeType || rec.mime_type, b.filename))) {
-            const det = document.createElement('details');
-            det.className = 'attachment-text-preview';
-            const sum = document.createElement('summary');
-            sum.textContent = '预览附件文本';
-            det.appendChild(sum);
-            let loaded = false;
-            det.addEventListener('toggle', () => {
-                if (!det.open || loaded) return;
-                loaded = true;
-                const pre = document.createElement('pre');
-                pre.className = 'raw-original-text';
-                pre.textContent = rec.encoding === 'utf8' ? rec.data : new TextDecoder('utf-8').decode(base64ToUint8Array(rec.data));
-                det.appendChild(pre);
-            });
-            box.appendChild(det);
+            nameEl.classList.add('is-text-previewable');
+            nameEl.setAttribute('role', 'button');
+            nameEl.setAttribute('tabindex', '0');
+            nameEl.title = `${fullName}（点击展开/收起文本预览） · ${detailParts.join(' · ')}`;
         }
         return box;
     }
@@ -1890,11 +2020,45 @@
         return box;
     }
 
+    function attachMsgImageClick(img, caption, origUrl, b) {
+        img.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openLightbox(img.src || origUrl, { caption: caption || '', origUrl: origUrl || img.src, assetId: b && b.assetId || '', block: b || null });
+        });
+    }
+
+    function buildPendingImageElement(conv, b, rec) {
+        const box = document.createElement('div');
+        box.className = 'media-block asset-pending-image';
+        if (b.assetId) box.dataset.pendingAsset = b.assetId;
+        const remote = b.remoteUrl || rec?.remote_url || b.url || '';
+        if (isSafeHttpUrl(remote)) {
+            const img = document.createElement('img');
+            img.className = 'msg-image';
+            img.src = remote;
+            img.alt = b.filename || 'image';
+            img.setAttribute('referrerpolicy', 'no-referrer');
+            img.referrerPolicy = 'no-referrer';
+            img.title = `${b.filename || 'image'}（外链预览 · 离线转存中）`;
+            attachMsgImageClick(img, b.filename, remote, b);
+            img.addEventListener('error', () => { img.classList.add('is-load-failed'); });
+            box.appendChild(img);
+        }
+        const badge = document.createElement('span');
+        badge.className = 'asset-pending-badge';
+        badge.textContent = '离线转存中…';
+        box.appendChild(badge);
+        return box;
+    }
+
     function buildMediaBlockInner(conv, b) {
         const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
         const status = b.status || rec?.status || '';
-        if (status === 'pending') {
-            return buildPendingMediaElement(b, b.type === 'image' ? '图片' : '附件');
+        if (b.type === 'image' && (status === 'pending' || rec?.status === 'pending')) {
+            return buildPendingImageElement(conv, b, rec);
+        }
+        if (b.type === 'attachment' && (status === 'pending' || rec?.status === 'pending')) {
+            return buildAttachmentCardElement(b, rec, false);
         }
         if (b.type === 'image') {
             if (rec && rec.data && rec.status !== 'failed' && !b.failed) {
@@ -1908,7 +2072,7 @@
                 img.loading = 'lazy';
                 img.setAttribute('referrerpolicy', 'no-referrer');
                 img.referrerPolicy = 'no-referrer';
-                img.addEventListener('click', () => openLightbox(img.src, { caption: b.filename || '', origUrl: b.remoteUrl || img.src }));
+                img.addEventListener('click', (e) => { e.stopPropagation(); openLightbox(img.src, { caption: b.filename || '', origUrl: b.remoteUrl || img.src, assetId: b.assetId || '', block: b }); });
                 const cap = document.createElement('div');
                 cap.className = 'media-caption';
                 cap.textContent = b.filename || 'image';
@@ -1927,7 +2091,7 @@
                 img.loading = 'lazy';
                 img.setAttribute('referrerpolicy', 'no-referrer');
                 img.referrerPolicy = 'no-referrer';
-                img.addEventListener('click', () => openLightbox(img.src, { caption: b.filename || '', origUrl: remote }));
+                img.addEventListener('click', (e) => { e.stopPropagation(); openLightbox(img.src, { caption: b.filename || '', origUrl: remote, assetId: b.assetId || '', block: b }); });
                 const cap = document.createElement('div');
                 cap.className = 'media-caption';
                 cap.appendChild(document.createTextNode(`${b.filename || 'image'}（在线原图，未离线内嵌）`));
@@ -2076,6 +2240,18 @@
         prevBtn.addEventListener('click', () => scrollByPage(-1));
         nextBtn.addEventListener('click', () => scrollByPage(1));
         track.addEventListener('scroll', updateNav);
+        wireWheelCycle(box, {
+            key: 'carousel',
+            freeStep: true,
+            onStep: (dir) => {
+                const cw = track.clientWidth || 0, sw = track.scrollWidth || 0;
+                if (sw > cw + 2) {
+                    if (dir < 0 && track.scrollLeft <= 2) return;
+                    if (dir > 0 && track.scrollLeft + cw >= sw - 4) return;
+                }
+                scrollByPage(dir);
+            }
+        });
 
         for (const it of items) {
             const card = document.createElement('div');
@@ -2201,44 +2377,113 @@
         }
     }
 
+    function decodeEmbeddedTextRecord(rec) {
+        if (!rec || typeof rec.data !== 'string') return '';
+        return rec.encoding === 'utf8' ? rec.data : new TextDecoder('utf-8').decode(base64ToUint8Array(rec.data));
+    }
+
     function renderOrderedContentBlocks(container, conv, node, sourceMode) {
         const blocks = Array.isArray(node.blocks) ? node.blocks : [];
         const meta = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
         const dilPriority = sourceMode === 'fallback' ? 'fallback' : state.settings.dilPriority;
-        let textBuf = [];
+        const textBuf = [];
+        const imageBlocks = [];
+        const attachBlocks = [];
+        const otherBlocks = [];
         const seenArtIds = new Set();
-
-        const flushText = () => {
-            if (!textBuf.length) return;
-            const rawRun = textBuf.map((b) => (b.rawText !== undefined ? b.rawText : b.text)).filter((s) => typeof s === 'string' && s.trim()).join('\n\n');
-            textBuf = [];
-            if (!rawRun.trim()) return;
-            const md = Normalizer().normalizeMarkdown(rawRun, {
-                metadata: meta,
-                citationMode: state.settings.citationMode,
-                dilPriority,
-                fallbackMarkdown: node.fallbackMarkdown || ''
-            });
-            if (!md.trim()) return;
-            const mdDiv = document.createElement('div');
-            mdDiv.className = 'md-content';
-            renderMarkdownSafeInto(mdDiv, md);
-            container.appendChild(mdDiv);
-        };
 
         for (const b of blocks) {
             if (!b) continue;
-            if (b.type === 'text' || b.type === 'commentary') { textBuf.push(b); continue; }
-            if (['image', 'attachment', 'artifact', 'code_exec', 'carousel', 'timeline', 'sequence'].includes(b.type)) {
-                flushText();
+            if (b.type === 'text' || b.type === 'commentary') textBuf.push(b);
+            else if (b.type === 'image') imageBlocks.push(b);
+            else if (b.type === 'attachment') attachBlocks.push(b);
+            else if (['artifact', 'code_exec', 'carousel', 'timeline', 'sequence'].includes(b.type)) {
                 if (b.type === 'artifact') {
                     if (seenArtIds.has(b.artifactId)) continue;
                     seenArtIds.add(b.artifactId);
                 }
-                renderSingleNonTextBlock(container, conv, b);
+                otherBlocks.push(b);
             }
         }
-        flushText();
+
+        if (textBuf.length) {
+            const rawRun = textBuf.map((b) => (b.rawText !== undefined ? b.rawText : b.text)).filter((s) => typeof s === 'string' && s.trim()).join('\n\n');
+            const md = rawRun.trim() ? Normalizer().normalizeMarkdown(rawRun, {
+                metadata: meta,
+                citationMode: 'links',
+                dilPriority,
+                fallbackMarkdown: node.fallbackMarkdown || ''
+            }) : '';
+            if (md.trim()) {
+                const mdDiv = document.createElement('div');
+                mdDiv.className = 'md-content';
+                renderMarkdownSafeInto(mdDiv, md);
+                container.appendChild(mdDiv);
+            }
+        }
+
+        if (attachBlocks.length) {
+            const strip = document.createElement('div');
+            strip.className = 'msg-file-strip';
+            const previewHost = document.createElement('div');
+            previewHost.className = 'file-chip-preview-host attachment-text-preview';
+            previewHost.hidden = true;
+            previewHost.dataset.openKey = '';
+
+            attachBlocks.forEach((b, idx) => {
+                const slot = buildMediaSlotElement(conv, b);
+                const nameEl = slot.querySelector('.attachment-name');
+                if (nameEl) nameEl.dataset.previewIdx = String(idx);
+                strip.appendChild(slot);
+            });
+
+            const togglePreview = (nameEl) => {
+                if (!nameEl || !strip.contains(nameEl)) return;
+                const idx = Number(nameEl.dataset.previewIdx);
+                const b = attachBlocks[idx];
+                if (!b) return;
+                const key = b.assetId || `idx_${idx}`;
+                strip.querySelectorAll('.file-chip-name.is-preview-open').forEach((el) => el.classList.remove('is-preview-open'));
+                if (!previewHost.hidden && previewHost.dataset.openKey === key) {
+                    previewHost.hidden = true;
+                    previewHost.textContent = '';
+                    previewHost.dataset.openKey = '';
+                    return;
+                }
+                const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
+                previewHost.textContent = '';
+                const pre = document.createElement('pre');
+                pre.className = 'raw-original-text';
+                try { pre.textContent = rec && rec.data ? decodeEmbeddedTextRecord(rec) : (b.content || '（暂无内嵌文本内容）'); }
+                catch (_) { pre.textContent = '（文本解码失败）'; }
+                previewHost.appendChild(pre);
+                previewHost.dataset.openKey = key;
+                previewHost.hidden = false;
+                nameEl.classList.add('is-preview-open');
+            };
+            strip.addEventListener('click', (e) => {
+                const nameEl = e.target && e.target.closest ? e.target.closest('.file-chip-name.is-text-previewable') : null;
+                if (nameEl) { e.stopPropagation(); togglePreview(nameEl); }
+            });
+            strip.addEventListener('keydown', (e) => {
+                if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+                const nameEl = e.target && e.target.closest ? e.target.closest('.file-chip-name.is-text-previewable') : null;
+                if (nameEl) { e.preventDefault(); e.stopPropagation(); togglePreview(nameEl); }
+            });
+
+            container.appendChild(strip);
+            container.appendChild(previewHost);
+        }
+
+        if (imageBlocks.length) {
+            const gal = document.createElement('div');
+            gal.className = 'msg-image-gallery';
+            gal.dataset.count = imageBlocks.length === 1 ? '1' : (imageBlocks.length === 2 ? '2' : 'many');
+            for (const b of imageBlocks) gal.appendChild(buildMediaSlotElement(conv, b));
+            container.appendChild(gal);
+        }
+
+        for (const b of otherBlocks) renderSingleNonTextBlock(container, conv, b);
 
         if (!container.children.length) {
             const md = getCleanedText(conv, node, sourceMode);
@@ -2380,7 +2625,7 @@
                 if (b.type === 'thinking') {
                     const mdDiv = document.createElement('div');
                     mdDiv.className = 'md-content';
-                    const clean = Normalizer().normalizeMarkdown(b.text || '', { citationMode: state.settings.citationMode, dilPriority: state.settings.dilPriority });
+                    const clean = Normalizer().normalizeMarkdown(b.text || '', { citationMode: 'links', dilPriority: state.settings.dilPriority });
                     renderMarkdownSafeInto(mdDiv, clean);
                     body.appendChild(mdDiv);
                 } else if (b.type === 'subagent') {
@@ -2473,7 +2718,8 @@
 
             const actions = document.createElement('span');
             actions.className = 'stream-item-actions';
-            actions.appendChild(makeCopyNodeButton(conv, node, 'clean'));
+            actions.appendChild(buildViewModeSegment(conv, node));
+            actions.appendChild(makeCopyNodeButton(conv, node, normalizeContentSource(ui.contentSource, node)));
             actions.appendChild(detailBtn);
             head.appendChild(actions);
 
@@ -2503,11 +2749,15 @@
                 sum.textContent = '已标删除 · 默认不导出（点击展开正文）';
                 delWrap.appendChild(sum);
                 const inner = document.createElement('div');
-                renderOrderedContentBlocks(inner, conv, node, 'clean');
+                inner.className = 'stream-item-body';
+                renderNodeBodyForCurrentView(inner, conv, node);
                 delWrap.appendChild(inner);
                 art.appendChild(delWrap);
             } else {
-                renderOrderedContentBlocks(art, conv, node, 'clean');
+                const bodyWrap = document.createElement('div');
+                bodyWrap.className = 'stream-item-body';
+                renderNodeBodyForCurrentView(bodyWrap, conv, node);
+                art.appendChild(bodyWrap);
             }
             wrap.appendChild(art);
         });
@@ -3114,18 +3364,96 @@
         $('raw-modal').hidden = false;
     }
 
-    function openLightbox(src, opts = {}) {
+    let lbItems = [];
+    let lbIndex = 0;
+    let lbZoom = 1;
+    let lbPanX = 0;
+    let lbPanY = 0;
+    let lbDragCleanup = null;
+
+    function collectLightboxCandidates() {
+        const conv = currentConv();
+        const out = [];
+        const addItem = (src, caption, origUrl, page, assetId = '', block = null, allowDup = false) => {
+            if (!src || typeof src !== 'string' || !(isSafeHttpUrl(src) || /^data:image\//i.test(src))) return;
+            if (!allowDup && out.some((it) => it.src === src)) return;
+            out.push({ src, caption: caption || '', origUrl: origUrl || src, page: page || '', assetId: assetId || '', block });
+        };
+        if (conv) {
+            const ui = getConvUi(conv);
+            const pathIds = Adapters().getActivePathIds(conv, ui.branchSelection);
+            for (const id of pathIds) {
+                const n = conv.nodesById.get(id);
+                if (!n || n.isHidden || Adapters().PROCESS_KINDS.has(n.kind)) continue;
+                for (const b of (n.blocks || [])) {
+                    if (!b) continue;
+                    if (b.type === 'image') {
+                        const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
+                        const embeddedSrc = rec && rec.data && rec.status !== 'failed' && !b.failed
+                            ? (rec.encoding === 'utf8' ? rec.data : `data:${rec.mime_type || b.mimeType || 'image/png'};base64,${rec.data}`)
+                            : '';
+                        const remote = b.remoteUrl || rec?.remote_url || b.url || '';
+                        addItem(embeddedSrc || (isSafeHttpUrl(remote) ? remote : ''), b.filename || '', isSafeHttpUrl(remote) ? remote : '', '', b.assetId || '', b, true);
+                    } else if (b.type === 'carousel' && Array.isArray(b.items)) {
+                        for (const it of b.items) {
+                            if (it && it.url) addItem(it.url, it.caption || it.alt || '', it.url, it.page || '');
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    function applyLightboxTransform(animate = true) {
         const img = $('lightbox-img');
-        if (!img || !src) return;
-        img.src = src;
+        if (!img) return;
+        img.style.transition = animate ? 'transform 0.14s ease' : 'none';
+        img.style.transform = `translate(${Math.round(lbPanX * 10) / 10}px, ${Math.round(lbPanY * 10) / 10}px) scale(${lbZoom})`;
+        img.style.cursor = lbZoom > 1 ? 'grab' : 'zoom-in';
+    }
+
+    function setLightboxZoomAt(targetZoom, clientX, clientY) {
+        const nextZoom = Math.min(4, Math.max(1, Math.round(Number(targetZoom) * 100) / 100));
+        if (!Number.isFinite(nextZoom)) return;
+        if (nextZoom === 1) {
+            lbPanX = 0; lbPanY = 0;
+        } else {
+            const ratio = nextZoom / lbZoom;
+            const ox = (Number.isFinite(clientX) ? clientX : window.innerWidth / 2) - window.innerWidth / 2;
+            const oy = (Number.isFinite(clientY) ? clientY : window.innerHeight / 2) - window.innerHeight / 2;
+            lbPanX = ox - (ox - lbPanX) * ratio;
+            lbPanY = oy - (oy - lbPanY) * ratio;
+            const limX = window.innerWidth * 0.85, limY = window.innerHeight * 0.85;
+            lbPanX = Math.max(-limX, Math.min(limX, lbPanX));
+            lbPanY = Math.max(-limY, Math.min(limY, lbPanY));
+        }
+        lbZoom = nextZoom;
+        applyLightboxTransform(true);
+    }
+
+    function renderLightboxCurrent() {
+        const item = lbItems[lbIndex];
+        const img = $('lightbox-img');
+        if (!item || !img) return;
+        if (lbDragCleanup) { lbDragCleanup(); lbDragCleanup = null; }
+        lbZoom = 1; lbPanX = 0; lbPanY = 0;
+        img.src = item.src;
+        img.alt = item.caption || '预览原图';
+        applyLightboxTransform(false);
         const cap = $('lightbox-caption');
         if (cap) {
-            cap.textContent = opts.caption || '';
-            cap.hidden = !opts.caption;
+            const name = item.caption || 'image';
+            cap.textContent = `${lbIndex + 1} / ${lbItems.length} · ${name}`;
+            cap.title = name;
+            cap.hidden = false;
         }
+        const prevBtn = $('lightbox-prev'), nextBtn = $('lightbox-next');
+        if (prevBtn) prevBtn.disabled = lbIndex <= 0;
+        if (nextBtn) nextBtn.disabled = lbIndex >= lbItems.length - 1;
         const origLink = $('lightbox-orig-link');
         if (origLink) {
-            const orig = opts.origUrl || src;
+            const orig = item.origUrl || item.src;
             if (isSafeHttpUrl(orig) || /^data:image\//i.test(orig)) {
                 origLink.href = orig;
                 origLink.hidden = false;
@@ -3133,17 +3461,42 @@
         }
         const pageLink = $('lightbox-page-link');
         if (pageLink) {
-            if (isSafeHttpUrl(opts.page || '')) {
-                pageLink.href = opts.page;
+            if (isSafeHttpUrl(item.page || '')) {
+                pageLink.href = item.page;
                 pageLink.hidden = false;
             } else pageLink.hidden = true;
         }
+    }
+
+    function stepLightbox(delta) {
+        if (!lbItems.length) return;
+        const next = Math.max(0, Math.min(lbItems.length - 1, lbIndex + delta));
+        if (next === lbIndex) return;
+        lbIndex = next;
+        renderLightboxCurrent();
+    }
+
+    function openLightbox(src, opts = {}) {
+        const img = $('lightbox-img');
+        if (!img || !src) return;
+        const candidates = collectLightboxCandidates();
+        let idx = opts.block ? candidates.findIndex((it) => it.block === opts.block) : -1;
+        if (idx < 0 && opts.assetId) idx = candidates.findIndex((it) => it.assetId && it.assetId === opts.assetId);
+        if (idx < 0) idx = candidates.findIndex((it) => it.src === src || (opts.origUrl && (it.src === opts.origUrl || it.origUrl === opts.origUrl)));
+        if (idx < 0) {
+            candidates.push({ src, caption: opts.caption || '', origUrl: opts.origUrl || src, page: opts.page || '' });
+            idx = candidates.length - 1;
+        }
+        lbItems = candidates;
+        lbIndex = idx;
+        renderLightboxCurrent();
         $('lightbox').hidden = false;
     }
 
     function closeLightbox() {
         const lb = $('lightbox');
         if (lb) lb.hidden = true;
+        if (lbDragCleanup) { lbDragCleanup(); lbDragCleanup = null; }
     }
 
     function buildCurrentExport() {
@@ -4628,6 +4981,95 @@
             if (e.target === $('lightbox') || (e.target.classList && e.target.classList.contains('lightbox-stage'))) closeLightbox();
         });
         if ($('lightbox-close')) $('lightbox-close').addEventListener('click', () => closeLightbox());
+        onClick('lightbox-prev', (e) => { e.stopPropagation(); stepLightbox(-1); });
+        onClick('lightbox-next', (e) => { e.stopPropagation(); stepLightbox(1); });
+        {
+            const lb = $('lightbox');
+            const lbImg = $('lightbox-img');
+            if (lb) {
+                wireWheelCycle(lb, {
+                    key: 'lightbox',
+                    getIndex: () => lbIndex,
+                    getCount: () => lbItems.length,
+                    onStep: (dir) => stepLightbox(dir),
+                    handleCtrlZoom: (e) => setLightboxZoomAt(lbZoom * (e.deltaY < 0 ? 1.2 : 1 / 1.2), e.clientX, e.clientY)
+                });
+            }
+            if (lbImg) {
+                lbImg.addEventListener('dblclick', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (lbZoom > 1) setLightboxZoomAt(1, 0, 0);
+                    else setLightboxZoomAt(2, e.clientX, e.clientY);
+                });
+                lbImg.addEventListener('pointerdown', (e) => {
+                    if (lbZoom <= 1 || e.button !== 0) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const startX = e.clientX, startY = e.clientY;
+                    const origPanX = lbPanX, origPanY = lbPanY;
+                    lbImg.style.cursor = 'grabbing';
+                    const onMove = (ev) => {
+                        lbPanX = origPanX + (ev.clientX - startX);
+                        lbPanY = origPanY + (ev.clientY - startY);
+                        applyLightboxTransform(false);
+                    };
+                    const onUp = () => {
+                        window.removeEventListener('pointermove', onMove, true);
+                        window.removeEventListener('pointerup', onUp, true);
+                        lbDragCleanup = null;
+                        applyLightboxTransform(false);
+                    };
+                    if (lbDragCleanup) lbDragCleanup();
+                    lbDragCleanup = onUp;
+                    window.addEventListener('pointermove', onMove, true);
+                    window.addEventListener('pointerup', onUp, true);
+                });
+            }
+        }
+
+        for (const segId of ['view-mode-toggle', 'mark-filter-toggle', 'branch-scope-toggle', 'density-toggle']) {
+            wireWheelCycle($(segId), { key: 'seg-group' });
+        }
+        {
+            const widthSteps = [760, 920, 1100, 1320, 'full'];
+            wireWheelCycle($('btn-reading-width'), {
+                key: 'reading-width',
+                getCount: () => widthSteps.length,
+                getIndex: () => {
+                    if (state.readingFullWidth) return widthSteps.length - 1;
+                    const exact = widthSteps.indexOf(state.readingWidth);
+                    if (exact >= 0) return exact;
+                    let best = 0, bestDist = Infinity;
+                    widthSteps.slice(0, -1).forEach((w, i) => {
+                        const d = Math.abs(state.readingWidth - w);
+                        if (d < bestDist) { bestDist = d; best = i; }
+                    });
+                    return best;
+                },
+                onStep: (dir, nextIdx) => {
+                    const preset = widthSteps[nextIdx];
+                    state.readingFullWidth = preset === 'full';
+                    if (typeof preset === 'number') state.readingWidth = preset;
+                    applyReadingWidth(true);
+                    showToast(preset === 'full' ? '阅读宽度：100% 铺满' : `阅读宽度：${preset}px`);
+                }
+            });
+        }
+        document.querySelectorAll('#library-view select, #export-modal select, #lib-filter-mark, #lib-sort').forEach((sel) => {
+            wireWheelCycle(sel, {
+                key: 'select',
+                getCount: () => sel.options.length,
+                getIndex: () => sel.selectedIndex,
+                onStep: (dir, nextIdx) => {
+                    const opt = sel.options[nextIdx];
+                    if (!opt) return;
+                    sel.value = opt.value;
+                    sel.selectedIndex = nextIdx;
+                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+            });
+        });
 
         if ($('name-confirm-ok')) $('name-confirm-ok').addEventListener('click', confirmNameFromDialog);
         if ($('name-confirm-cancel')) $('name-confirm-cancel').addEventListener('click', () => settleNameConfirm(null));
@@ -4647,11 +5089,6 @@
             state.settings.confirmDownloadName = e.target.checked;
             persistSettings();
             syncExportSettingsControls();
-        });
-
-        onClick('md-preset-group', (e) => {
-            const btn = e.target.closest('[data-md-preset]');
-            if (btn) applyMarkdownPreset(btn.dataset.mdPreset, true);
         });
 
         // Export settings controls
@@ -4927,6 +5364,10 @@
 
         // Keyboard navigation & mark shortcuts
         document.addEventListener('keydown', (e) => {
+            if ($('lightbox') && !$('lightbox').hidden) {
+                if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); stepLightbox(-1); return; }
+                if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); stepLightbox(1); return; }
+            }
             if (e.key === 'Escape') {
                 if ($('name-confirm-modal') && !$('name-confirm-modal').hidden) { settleNameConfirm(null); return; }
                 if ($('download-menu') && !$('download-menu').hidden) { closeDownloadMenu(); return; }
@@ -5056,6 +5497,7 @@
         runDownloadMenuItem,
         openLightbox,
         closeLightbox,
+        wireWheelCycle,
         retryAssetInBackground,
         openLibraryView: showLibraryView,
         showWorkbenchView,

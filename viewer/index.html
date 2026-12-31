@@ -6,17 +6,17 @@
     <title>Chat Archive Reader</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
-    <link rel="stylesheet" href="style.css?v=20270104">
+    <link rel="stylesheet" href="style.css?v=20270105">
     <script defer src="vendor/marked.min.js"></script>
     <script defer src="vendor/purify.min.js"></script>
     <script defer src="vendor/katex/katex.min.js"></script>
     <script defer src="vendor/prism/prism.min.js"></script>
     <script defer src="vendor/jszip.min.js"></script>
-    <script defer src="content-normalizer.js?v=20270104"></script>
-    <script defer src="adapters.js?v=20270104"></script>
-    <script defer src="markdown-builder.js?v=20270104"></script>
-    <script defer src="library-store.js?v=20270104"></script>
-    <script defer src="app.js?v=20270104"></script>
+    <script defer src="content-normalizer.js?v=20270105"></script>
+    <script defer src="adapters.js?v=20270105"></script>
+    <script defer src="markdown-builder.js?v=20270105"></script>
+    <script defer src="library-store.js?v=20270105"></script>
+    <script defer src="app.js?v=20270105"></script>
 </head>
 <body>
     <section id="library-view" class="library-view" hidden aria-label="总库首页">
@@ -113,7 +113,7 @@
                         <button type="button" class="seg-btn active" data-view-mode="detail" title="单条详情（快捷键：↑ / ↓ 切换消息）">单条详情</button>
                         <button type="button" class="seg-btn" data-view-mode="stream" title="当前分支连续阅读流（快捷键：↑ / ↓ 切换消息）">连续阅读流</button>
                     </div>
-                    <button type="button" class="btn btn-icon" id="btn-reading-width" title="切换满宽 / 适中页宽（也可拖拽正文左右边缘调节，双击边缘复位）" aria-label="切换满宽或适中页宽" aria-pressed="false">
+                    <button type="button" class="btn btn-icon" id="btn-reading-width" title="点击切换满宽 / 适中页宽；悬停滚轮切换 760px / 920px / 1100px / 1320px / 100% 铺满 五档列宽" aria-label="切换满宽或适中页宽（悬停滚轮切换五档宽度）" aria-pressed="false">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6v12M20 6v12"/><path d="M7 12h10M7 12l3-3M7 12l3 3M17 12l-3-3M17 12l-3 3"/></svg>
                     </button>
                 </div>
@@ -252,63 +252,51 @@
             <div class="export-body">
                 <div class="export-settings">
                     <p class="export-rule-note">以下选项仅决定「复制 / 下载 Markdown（含 ZIP 内 Markdown）」时写入哪些内容，不影响主页面阅读展示与 JSON 完整备份</p>
+
                     <section class="setting-group filter-rules-group export-content-scope-group">
-                        <h3>导出内容范围</h3>
-                        <div class="md-preset-row">
-                            <span class="md-preset-label">快捷选择：</span>
-                            <div class="seg-group md-preset-group" id="md-preset-group" role="group" aria-label="Markdown 快捷组合">
-                                <button type="button" class="seg-btn" data-md-preset="concise" title="仅导出对话正文">只要对话正文</button>
-                                <button type="button" class="seg-btn" data-md-preset="reasoning" title="对话正文加 AI 思考过程">正文 + AI 思考过程</button>
-                                <button type="button" class="seg-btn" data-md-preset="debug" title="对话正文加思考过程与搜索/工具记录">正文 + 思考 + 搜索/工具记录</button>
-                            </div>
-                        </div>
+                        <h3>附加导出内容</h3>
                         <div class="export-check-list">
-                            <label class="check-row"><input type="checkbox" id="opt-include-thinking"><span>附带 AI 的思考过程（折叠块内的推理内容）</span></label>
-                            <label class="check-row"><input type="checkbox" id="opt-include-tools"><span>附带 AI 的网页搜索词、代码执行与工具返回记录</span></label>
-                            <label class="check-row"><input type="checkbox" id="opt-include-text-attachments" checked><span>附带上传的纯文本附件全文（如 .md / .txt / .py / .json）</span></label>
-                            <label class="check-row"><input type="checkbox" id="opt-include-artifact" checked><span>附带生成的独立文档与代码卡片全文（Canvas / Artifact）</span></label>
-                            <label class="check-row"><input type="checkbox" id="opt-include-timestamps"><span>在每条消息标题旁标出发送时间、完成时间与耗时</span></label>
+                            <label class="check-row"><input type="checkbox" id="opt-include-thinking"><span><strong>附带 AI 思考过程</strong><small>示例：<code>&lt;details&gt;&lt;summary&gt;思考与子任务过程&lt;/summary&gt;…&lt;/details&gt;</code></small></span></label>
+                            <label class="check-row"><input type="checkbox" id="opt-include-tools"><span><strong>附带网页搜索词、代码执行与工具返回全文</strong></span></label>
+                            <label class="check-row"><input type="checkbox" id="opt-include-text-attachments" checked><span><strong>附带上传的纯文本附件全文（.md / .txt / .py / .json 等）</strong></span></label>
+                            <label class="check-row"><input type="checkbox" id="opt-include-artifact" checked><span><strong>附带生成的独立文档与代码卡片全文（Canvas / Artifact）</strong></span></label>
+                            <label class="check-row"><input type="checkbox" id="opt-include-timestamps"><span><strong>在消息标题旁写出发送时间、完成时间与耗时</strong><small>示例：<code># 2. Gemini（发送 12:01:02 · 完成 12:01:18 · 耗时 16s）</code></small></span></label>
                         </div>
                     </section>
 
                     <section class="export-two-col">
                         <section class="setting-group sub-group">
-                            <h4>AI 查资料时的中间进度短句</h4>
-                            <p class="setting-sub-note">如搜索前先发出的“我先查一下…”这类非最终回答</p>
-                            <label class="radio-row"><input type="radio" name="opt-commentary" value="omit" checked><span><strong>不导出，只留最终正式回答（推荐）</strong><small>左侧列表手动勾选的条目仍会保留</small></span></label>
-                            <label class="radio-row"><input type="radio" name="opt-commentary" value="merge"><span><strong>合并到紧跟的正式回答开头</strong></span></label>
-                            <label class="radio-row"><input type="radio" name="opt-commentary" value="separate"><span><strong>单独作为一条消息保留</strong></span></label>
+                            <h4>网页参考来源链接</h4>
+                            <label class="radio-row"><input type="radio" name="opt-citation" value="links" checked><span><strong>保留为 Markdown 超链接</strong><small>示例：<code>…结论（来源：[网页标题](https://...)）</code>，Gemini 回答末尾附参考来源链接</small></span></label>
+                            <label class="radio-row"><input type="radio" name="opt-citation" value="strip"><span><strong>移除出处标记，仅输出正文文字</strong></span></label>
                         </section>
                         <section class="setting-group sub-group">
-                            <h4>AI 回答里的网页参考来源角标</h4>
-                            <label class="radio-row"><input type="radio" name="opt-citation" value="strip" checked><span><strong>去掉角标，只留干净正文（推荐）</strong></span></label>
-                            <label class="radio-row"><input type="radio" name="opt-citation" value="links"><span><strong>保留为可点击的 Markdown 参考链接</strong></span></label>
+                            <h4>ChatGPT 检索前过渡短句</h4>
+                            <p class="setting-sub-note">联网或调工具前单独发出的“我先查一下…”短消息</p>
+                            <label class="radio-row"><input type="radio" name="opt-commentary" value="omit" checked><span><strong>不写入 Markdown（左侧手动勾选的条目除外）</strong></span></label>
+                            <label class="radio-row"><input type="radio" name="opt-commentary" value="merge"><span><strong>并入下一条正式回答开头</strong></span></label>
+                            <label class="radio-row"><input type="radio" name="opt-commentary" value="separate"><span><strong>单独作为一条消息输出</strong></span></label>
                         </section>
                     </section>
 
-                    <section class="setting-group naming-settings-group">
-                        <h3>卡片文件下载命名</h3>
-                        <label class="naming-field-row" for="artifact-naming-rule">
-                            <span class="naming-field-label">单独下载代码/文档卡片时的默认文件名</span>
-                            <select id="artifact-naming-rule" class="setting-select">
-                                <option value="original">按卡片原始文件名（如 index.html）</option>
-                                <option value="title">按卡片标题命名</option>
-                                <option value="conv_title">按“对话标题_卡片标题”命名</option>
-                            </select>
-                        </label>
-                        <label class="check-row"><input type="checkbox" id="opt-confirm-download-name" checked><span>每次下载文件前弹出输入框确认或修改文件名</span></label>
+                    <section class="export-two-col export-format-naming-row">
+                        <section class="setting-group sub-group">
+                            <h4>ChatGPT 特殊组件卡片（表格/日程组件）数据源</h4>
+                            <label class="radio-row"><input type="radio" name="opt-dil" value="dil" checked><span><strong>从组件结构还原完整 Markdown 表格与列表</strong></span></label>
+                            <label class="radio-row"><input type="radio" name="opt-dil" value="fallback"><span><strong>使用接口自带的纯文本备用字段（fallbackMarkdown）</strong></span></label>
+                        </section>
+                        <section class="setting-group sub-group naming-sub-group">
+                            <h4>点击卡片「下载单文件」时的文件名格式</h4>
+                            <label class="naming-field-row" for="artifact-naming-rule">
+                                <select id="artifact-naming-rule" class="setting-select">
+                                    <option value="original">使用卡片原始文件名（例：index.html）</option>
+                                    <option value="title">使用卡片标题（例：数据分析.html）</option>
+                                    <option value="conv_title">使用“对话名_卡片标题”（例：项目讨论_数据分析.html）</option>
+                                </select>
+                            </label>
+                            <label class="check-row"><input type="checkbox" id="opt-confirm-download-name"><span><strong>下载文件前先弹窗输入文件名</strong></span></label>
+                        </section>
                     </section>
-
-                    <details class="export-advanced-details">
-                        <summary>特殊格式兼容选项（一般无需改动）</summary>
-                        <div class="export-advanced-body">
-                            <section class="setting-group">
-                                <h4>ChatGPT 特殊组件卡片（表格/日程卡）转 Markdown 方式</h4>
-                                <label class="radio-row"><input type="radio" name="opt-dil" value="dil" checked><span>优先还原完整表格与组件结构（默认）</span></label>
-                                <label class="radio-row"><input type="radio" name="opt-dil" value="fallback"><span>使用官方纯文本备用稿</span></label>
-                            </section>
-                        </div>
-                    </details>
                 </div>
                 <details class="export-source-details" id="export-source-details">
                     <summary id="export-source-summary">展开预览将导出的 Markdown 文本（当前左侧已勾选 0 条消息 · 共 0 字）</summary>
@@ -336,8 +324,9 @@
         <div class="drop-box">松开鼠标导入 .json 归档文件</div>
     </div>
     <div class="lightbox" id="lightbox" hidden>
+        <button type="button" class="lightbox-nav-btn lightbox-prev" id="lightbox-prev" aria-label="上一张图片" title="上一张（滚轮向上 / ←）">‹</button>
         <div class="lightbox-stage">
-            <img id="lightbox-img" alt="预览原图">
+            <img id="lightbox-img" alt="预览原图" draggable="false">
             <div class="lightbox-bar">
                 <span class="lightbox-caption" id="lightbox-caption"></span>
                 <a id="lightbox-orig-link" href="#" target="_blank" rel="noopener noreferrer">新标签打开原图</a>
@@ -345,6 +334,7 @@
                 <button type="button" class="btn btn-small" id="lightbox-close">关闭</button>
             </div>
         </div>
+        <button type="button" class="lightbox-nav-btn lightbox-next" id="lightbox-next" aria-label="下一张图片" title="下一张（滚轮向下 / →）">›</button>
     </div>
     <div class="modal-backdrop name-confirm-backdrop" id="name-confirm-modal" hidden>
         <div class="name-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="name-confirm-title">

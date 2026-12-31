@@ -1898,7 +1898,7 @@
             return info;
         };
 
-        const makeProcNode = ({ id, responseId, candidateId, kind, authorName, contentType, timestamp, rawText, blocks, rawRef }) => ({
+        const makeProcNode = ({ id, responseId, candidateId, kind, authorName, contentType, timestamp, rawText, blocks, rawRef, sources }) => ({
             id, nativeId: responseId, candidateId,
             parentId: null, visibleParentId: null, childIds: [],
             role: 'assistant', kind, isCommentary: false,
@@ -1906,7 +1906,8 @@
             channel: null, recipient: null, contentType: contentType || 'thoughts',
             timestamp: timestamp || null, isHidden: false,
             rawText: rawText || '', fallbackMarkdown: '', metadataRef: null,
-            blocks, assetIds: [], processNodeIds: [], rawRef: rawRef || null
+            blocks, assetIds: [], processNodeIds: [], rawRef: rawRef || null,
+            ...(Array.isArray(sources) && sources.length ? { sources } : {})
         });
 
         const groups = [];

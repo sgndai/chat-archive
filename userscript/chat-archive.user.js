@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.2
+// @version      1.1.3
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -35,7 +35,7 @@
 
     const PAGE_SIZE = 100;
     const DEFAULT_VIEWER_URL = 'https://sgndai.github.io/chat-archive/';
-    const CONCURRENCY = 3;
+    const CONCURRENCY = 6;
     const MAX_GEMINI_PAGES = 200;
     const ASSET_TIMEOUT_MS = 25000;
     const GEMINI_PAGE_TIMEOUT_MS = 20000;
@@ -331,6 +331,27 @@
         if (mime.startsWith('image/')) return true;
         const fn = String(job.filename || job.url || '').split('?')[0].toLowerCase();
         return /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/.test(fn);
+    }
+
+    function prioritizeTwoStageJobs(jobs) {
+        const list = Array.isArray(jobs) ? jobs : [];
+        return list.map((job, idx) => {
+            const isImg = Boolean(job && (job.isImage || isImageAssetJob(job)));
+            let order = Number(job && (job.msgOrder !== undefined ? job.msgOrder : job.turnIndex));
+            if (!Number.isFinite(order)) {
+                const m = String((job && job.assetId) || '').match(/(\d+)$/);
+                order = m ? parseInt(m[1], 10) : idx;
+            }
+            return { job, idx, isImg, order };
+        }).sort((a, b) => {
+            if (a.isImg !== b.isImg) return a.isImg ? -1 : 1;
+            if (a.isImg && b.isImg && a.order !== b.order) return b.order - a.order;
+            return a.idx - b.idx;
+        }).map((x) => x.job);
+    }
+
+    function isSameOriginResourceUrl(u) {
+        try { return new URL(u, location.origin).origin === location.origin; } catch (_) { return false; }
     }
 
     function resolveAssetMode(opts = {}, fallback = 'images') {
@@ -762,21 +783,21 @@
 
     function planGeminiAssetJobs(allTurnsOldestFirst, modeOrBool = true, originBase = 'https://gemini.google.com', warnings = null) {
         const rawJobs = [];
-        for (const T of allTurnsOldestFirst || []) {
+        (allTurnsOldestFirst || []).forEach((T, turnIdx) => {
             const responseId = T?.[0]?.[1];
-            if (!responseId) continue;
+            if (!responseId) return;
             const userRef = `user:${responseId}`;
-            for (const att of getGeminiUserAttachmentRefs(T, originBase, warnings)) rawJobs.push({ ...att, messageRef: userRef });
+            for (const att of getGeminiUserAttachmentRefs(T, originBase, warnings)) rawJobs.push({ ...att, turnIndex: turnIdx, messageRef: userRef });
             for (const cand of getGeminiCandidateList(T)) {
                 const candRef = `cand:${responseId}:${cand[0]}`;
                 for (const img of extractGeminiGeneratedImages(cand)) {
-                    rawJobs.push({ ...img, origin: 'assistant_generated', messageRef: candRef });
+                    rawJobs.push({ ...img, turnIndex: turnIdx, origin: 'assistant_generated', messageRef: candRef });
                 }
                 for (const f of getGeminiCodeGeneratedFileRefs(cand)) {
-                    rawJobs.push({ ...f, origin: 'assistant_generated', messageRef: candRef });
+                    rawJobs.push({ ...f, turnIndex: turnIdx, origin: 'assistant_generated', messageRef: candRef });
                 }
             }
-        }
+        });
 
         const byUrl = new Map();
         for (const job of rawJobs) {
@@ -787,6 +808,7 @@
                 if (prev.filename === 'attachment' && job.filename && job.filename !== 'attachment') prev.filename = job.filename;
                 if ((!prev.mime || prev.mime === 'application/octet-stream') && job.mime) prev.mime = job.mime;
                 if (job.isImage) prev.isImage = true;
+                if (Number.isFinite(job.turnIndex) && job.turnIndex > (prev.turnIndex || 0)) prev.turnIndex = job.turnIndex;
             } else {
                 byUrl.set(job.url, {
                     kind: 'url',
@@ -798,6 +820,7 @@
                     mime: job.mime || '',
                     origin: job.origin || 'user_upload',
                     isImage: Boolean(job.isImage),
+                    turnIndex: Number.isFinite(job.turnIndex) ? job.turnIndex : 0,
                     messageRefs: normalizeRefs(job.messageRef || job.messageRefs)
                 });
             }
@@ -809,6 +832,7 @@
             seq += 1;
             job.assetId = `asset_${String(seq).padStart(4, '0')}`;
             job.isImage = isImageAssetJob(job);
+            job.msgOrder = job.turnIndex || 0;
             allJobs.push(job);
         }
         attachGeminiCandidateUrls(allJobs, { originBase });
@@ -1527,29 +1551,39 @@
             });
         }
 
-        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null) {
+        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null, ctx = null) {
             if (signal && signal.aborted) return Promise.reject(makeAbortError());
             if (typeof GM_xmlhttpRequest === 'undefined') {
                 return pageFetch(url, { headers: { Referer: `${location.origin}/`, ...headers }, credentials: 'include', signal })
-                    .then((r) => (r.ok ? r.arrayBuffer().then((buf) => ({ buffer: buf, mimeType: r.headers.get('content-type') || '' })) : Promise.reject(new Error(`HTTP ${r.status}`))));
+                    .then((r) => (r.ok ? r.arrayBuffer().then((buf) => ({ buffer: buf, mimeType: r.headers.get('content-type') || '', gmMode: 'default' })) : Promise.reject(new Error(`HTTP ${r.status}`))));
             }
 
-            const referer = `${location.origin}/`;
+            const referer = headers.Referer || `${location.origin}/`;
             const acceptHeader = 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
-            const attempts = isGoogleCookieHost(url)
-                ? [
-                    { cookiePartition: { topLevelSite: 'https://google.com' }, headers: { Accept: acceptHeader, ...headers, Referer: referer } },
-                    { cookiePartition: { topLevelSite: location.origin }, headers: { Accept: acceptHeader, ...headers, Referer: referer } },
-                    { headers: { Accept: acceptHeader, ...headers, Referer: referer } }
-                ]
-                : [{ headers: { Referer: referer, ...headers } }];
+            const baseHeaders = { Accept: acceptHeader, ...headers, Referer: referer };
+            let attempts;
+            if (isGoogleCookieHost(url)) {
+                const byMode = {
+                    'default': { key: 'default', cookiePartition: null, headers: baseHeaders },
+                    'partition-google': { key: 'partition-google', cookiePartition: { topLevelSite: 'https://google.com' }, headers: baseHeaders },
+                    'partition-origin': { key: 'partition-origin', cookiePartition: { topLevelSite: location.origin }, headers: baseHeaders }
+                };
+                const baseOrder = ['default', 'partition-google', 'partition-origin'];
+                const pref = ctx && typeof ctx.preferredGmMode === 'string' ? ctx.preferredGmMode : '';
+                const orderedKeys = byMode[pref] ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder;
+                attempts = orderedKeys.map((k) => byMode[k]);
+            } else {
+                attempts = [{ key: 'default', cookiePartition: null, headers: baseHeaders }];
+            }
 
             return (async () => {
                 let lastError = new Error('下载失败');
                 for (const attempt of attempts) {
                     if (signal && signal.aborted) throw makeAbortError();
                     try {
-                        const res = await gmRequestWithTextFallback(url, { headers: attempt.headers, cookiePartition: attempt.cookiePartition, anonymous: false }, timeoutMs, signal);
+                        const details = { headers: attempt.headers, anonymous: false };
+                        if (attempt.cookiePartition) details.cookiePartition = attempt.cookiePartition;
+                        const res = await gmRequestWithTextFallback(url, details, timeoutMs, signal);
                         if (res.status >= 200 && res.status < 300) {
                             if (res.bytes.byteLength === 0) {
                                 lastError = new Error('返回空字节');
@@ -1559,7 +1593,7 @@
                                 lastError = new Error('返回 HTML 登录页而非资源数据');
                                 continue;
                             }
-                            return { buffer: res.buffer, mimeType: res.mimeType };
+                            return { buffer: res.buffer, mimeType: res.mimeType, gmMode: attempt.key };
                         }
                         lastError = new Error(`HTTP ${res.status}`);
                     } catch (err) {
@@ -1701,7 +1735,7 @@
             });
         }
 
-        async function downloadJobWithFallbacks(job, signal = null) {
+        async function downloadJobWithFallbacks(job, signal = null, ctx = null) {
             const urls = [];
             for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
                 if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
@@ -1713,20 +1747,22 @@
             let lastErr = new Error('无可用下载地址');
             for (const candidateUrl of urls) {
                 if (signal && signal.aborted) throw makeAbortError();
-                // Channel 1: in-page same-site fetch reusing first-party cookies/proxy/cache (5s cap).
-                try {
-                    const res = await fetchPageWithLocalTimeout(candidateUrl, 5000, signal);
-                    validateDownloadedAssetBytes(res.buffer, res.mimeType, job);
-                    return { ...res, mimeType: res.mimeType || sniffMimeType(res.buffer) || job.mime || '' };
-                } catch (err) {
-                    if (signal && signal.aborted) throw makeAbortError();
-                    lastErr = err;
+                // Channel 1 only for same-origin URLs; cross-origin image hosts go straight to GM.
+                if (isSameOriginResourceUrl(candidateUrl)) {
+                    try {
+                        const res = await fetchPageWithLocalTimeout(candidateUrl, 5000, signal);
+                        validateDownloadedAssetBytes(res.buffer, res.mimeType, job);
+                        return { ...res, mimeType: res.mimeType || sniffMimeType(res.buffer) || job.mime || '' };
+                    } catch (err) {
+                        if (signal && signal.aborted) throw makeAbortError();
+                        lastErr = err;
+                    }
                 }
-                // Channel 2: GM_xmlhttpRequest arraybuffer with cookies (12s per candidate).
                 try {
-                    const gmRes = await fetchViaGM(candidateUrl, { Referer: `${location.origin}/` }, 12000, signal);
+                    const gmRes = await fetchViaGM(candidateUrl, { Referer: `${location.origin}/` }, 12000, signal, ctx);
                     validateDownloadedAssetBytes(gmRes.buffer, gmRes.mimeType, job);
-                    return { ...gmRes, mimeType: gmRes.mimeType || sniffMimeType(gmRes.buffer) || job.mime || '' };
+                    if (ctx && gmRes.gmMode) ctx.preferredGmMode = gmRes.gmMode;
+                    return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || sniffMimeType(gmRes.buffer) || job.mime || '' };
                 } catch (err) {
                     if (signal && signal.aborted) throw makeAbortError();
                     lastErr = err;
@@ -2258,10 +2294,11 @@
                     domHints: collectGeminiDomImageHints(document)
                 });
                 let done = 0;
+                const dlCtx = {};
                 progress(`正在下载图片与附件 (0/${jobs.length})…`, 50);
-                await mapWithConcurrency(jobs, CONCURRENCY, async (job) => {
+                await mapWithConcurrency(prioritizeTwoStageJobs(jobs), CONCURRENCY, async (job) => {
                     try {
-                        const downloaded = await downloadJobWithFallbacks(job, signal);
+                        const downloaded = await downloadJobWithFallbacks(job, signal, dlCtx);
                         assetStore.addFromBytes(downloaded.buffer, {
                             filename: job.filename,
                             mimeType: downloaded.mimeType || job.mime,
@@ -2320,7 +2357,35 @@
                     origin: task.originType || 'assistant_generated', messageRefs: task.messageRefs || []
                 }))
             ];
-            const allJobs = rawJobs.map((j, idx) => ({ ...j, assetId: `asset_${String(idx + 1).padStart(4, '0')}`, isImage: isImageAssetJob(j) }));
+            const mapping = rawConv?.mapping || {};
+            const msgOrderMap = new Map();
+            const visitedIds = new Set();
+            const roots = Object.keys(mapping).filter((id) => mapping[id] && (!mapping[id].parent || !mapping[mapping[id].parent]));
+            const stack = roots.slice().reverse();
+            let seq = 0;
+            while (stack.length) {
+                const nid = stack.pop();
+                if (visitedIds.has(nid) || !mapping[nid]) continue;
+                visitedIds.add(nid);
+                const m = mapping[nid].message;
+                if (m) msgOrderMap.set(m.id || nid, seq);
+                seq += 1;
+                const kids = Array.isArray(mapping[nid].children) ? mapping[nid].children : [];
+                for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+            }
+            for (const [nid, val] of Object.entries(mapping)) {
+                if (!mapping[nid] || !mapping[nid].message) continue;
+                const key = mapping[nid].message.id || nid;
+                if (!msgOrderMap.has(key)) msgOrderMap.set(key, seq++);
+            }
+            const allJobs = rawJobs.map((j, idx) => {
+                const refs = j.messageRefs || j.task?.messageRefs || (j.task?.messageId ? [j.task.messageId] : []);
+                let msgOrder = -1;
+                for (const r of refs) {
+                    if (msgOrderMap.has(r)) msgOrder = Math.max(msgOrder, msgOrderMap.get(r));
+                }
+                return { ...j, assetId: `asset_${String(idx + 1).padStart(4, '0')}`, isImage: isImageAssetJob(j), msgOrder: msgOrder >= 0 ? msgOrder : idx };
+            });
             const jobs = [];
             const pendingAssets = {};
             for (const job of allJobs) {
@@ -2399,7 +2464,7 @@
                         ...commonMeta, mimeType: downloaded.mimeType || meta.mime_type || '', url: meta.download_url
                     });
                 }
-                const downloaded = await downloadJobWithFallbacks(job, signal);
+                const downloaded = await downloadJobWithFallbacks(job, signal, ctx);
                 return buildEmbeddedAssetRecord(downloaded.buffer, { ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: job.url });
             } catch (err) {
                 if (isAbortError(err) || (signal && signal.aborted)) return null;
@@ -2414,12 +2479,13 @@
                 ? await collectGeminiTextArchive({ assetMode: mode, signal }, progress)
                 : await collectChatGPTTextArchive({ assetMode: mode, signal }, progress);
             if (signal && signal.aborted) throw makeAbortError();
-            const jobs = res.jobs || [];
+            const jobs = prioritizeTwoStageJobs(res.jobs || []);
             if (jobs.length) {
                 let done = 0;
+                const jobCtx = res.ctx || (res.ctx = {});
                 progress(`正在下载对话附件 (0/${jobs.length})…`, 55);
                 await mapWithConcurrency(jobs, CONCURRENCY, async (job) => {
-                    const record = await runTwoStageAssetJob(job, res.ctx || {}, signal);
+                    const record = await runTwoStageAssetJob(job, jobCtx, signal);
                     if (record) res.archive.assets[job.assetId] = record;
                     if (!(signal && signal.aborted)) {
                         done += 1;
@@ -2867,7 +2933,8 @@
                         return;
                     }
                     try { viewerWin.focus(); } catch (_) {}
-                    activeTwoStage = { sessionId, viewerWin, targetOrigin: target.targetOrigin, jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])), archive, ctx: chatCtx || {}, retrying: new Set() };
+                    const assetCtx = chatCtx || {};
+                    activeTwoStage = { sessionId, viewerWin, targetOrigin: target.targetOrigin, jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])), archive, ctx: assetCtx, retrying: new Set() };
                     if (!jobs.length) {
                         setPanelStatus('已发送到工作台（无后台附件下载任务）', false, 100);
                         return;
@@ -2879,29 +2946,34 @@
                         try { if (!viewerWin.closed) viewerWin.postMessage(msg, target.targetOrigin); } catch (_) {}
                     };
                     const flushQueue = () => {
-                        flushTimer = null;
+                        if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
                         if (!queue.length || ctrl.signal.aborted) return;
                         const batch = queue;
                         queue = [];
                         sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: batch, progress: { done, total: jobs.length } });
                     };
-                    const enqueueUpdate = (assetId, record) => {
+                    const enqueueUpdate = (assetId, record, isImageJob) => {
+                        if (isImageJob) {
+                            flushQueue();
+                            sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: [{ assetId, record }], progress: { done, total: jobs.length } });
+                            return;
+                        }
                         queue.push({ assetId, record });
                         if (queue.length >= 4) {
-                            if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
                             flushQueue();
                         } else if (!flushTimer) {
                             flushTimer = setTimeout(flushQueue, 80);
                         }
                     };
 
-                    await mapWithConcurrency(jobs, CONCURRENCY, async (job) => {
-                        const record = await runTwoStageAssetJob(job, chatCtx || {}, ctrl.signal);
+                    const orderedJobs = prioritizeTwoStageJobs(jobs);
+                    await mapWithConcurrency(orderedJobs, CONCURRENCY, async (job) => {
+                        const record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal);
                         if (ctrl.signal.aborted || !record) return;
                         archive.assets[job.assetId] = record;
                         if (record.status === 'embedded') okCount += 1; else failCount += 1;
                         done += 1;
-                        enqueueUpdate(job.assetId, record);
+                        enqueueUpdate(job.assetId, record, Boolean(job.isImage || isImageAssetJob(job)));
                         setPanelStatus(`正文已在工作台显示 · 后台下载附件 ${done}/${jobs.length}（可取消）`, false, Math.round(50 + (done / jobs.length) * 50));
                     }, ctrl.signal);
 
@@ -3321,6 +3393,7 @@
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {
             PAGE_SIZE,
+            CONCURRENCY,
             DEFAULT_VIEWER_URL,
             FILE_ENDPOINT_TEMPLATES,
             AssetStore,
@@ -3331,6 +3404,7 @@
             buildPendingAssetRecord,
             buildSkippedAssetRecord,
             isImageAssetJob,
+            prioritizeTwoStageJobs,
             resolveAssetMode,
             validateDownloadedAssetBytes,
             buildGeminiCandidateUrls,

@@ -366,7 +366,8 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(hdr.includes('// @version      1.1.2'), 'version bumped to 1.1.2');
+        assert.ok(hdr.includes('// @version      1.1.3'), 'version bumped to 1.1.3');
+        assert.strictEqual(us.CONCURRENCY, 6, 'CONCURRENCY raised to 6');
         assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
         assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
         assert.ok(!src.includes('event.source !== s.viewerWin'), 'strict event.source === viewerWin check removed for cross-sandbox proxy');
@@ -921,10 +922,9 @@ async function run() {
         const rec2 = proxySource2.messages[0].msg.updates[0].record;
         assert.strictEqual(rec2.status, 'embedded', `cand2 expected embedded via candidate fallback, got: ${rec2.error}`);
         assert.strictEqual(Buffer.from(rec2.data, 'base64')[0], 0x89, 'HTML login page candidate rejected and real PNG bytes embedded');
-        assert.ok(fetchCalls.some((u) => u.includes('candHtml2')), 'HTML candidate was attempted via channel 1');
-        assert.ok(fetchCalls.some((u) => u.includes('download?c=good2')), 'download fallback candidate attempted after HTML candidates rejected');
-        assert.ok(gmCalls.filter((c) => c.url.includes('candHtml2')).length >= 1, 'GM channel also rejected HTML candidates');
-        assert.strictEqual(gmCalls.filter((c) => c.url.includes('good2')).length, 0, 'download fallback candidate succeeded in channel 1 without needing GM');
+        assert.ok(!fetchCalls.some((u) => u.includes('candFail1') || u.includes('candHtml2') || u.includes('good2')), 'cross-origin image URLs never waste pageFetch channel 1');
+        assert.ok(gmCalls.filter((c) => c.url.includes('candHtml2')).length >= 1, 'HTML candidates rejected in GM channel');
+        assert.ok(gmCalls.some((c) => c.url.includes('good2')), 'cross-origin download fallback candidate fetched directly via GM');
 
         Object.defineProperty(vWin, 'closed', { value: false, configurable: true });
         dom.window.close();
@@ -1003,11 +1003,21 @@ async function run() {
             return Promise.reject(new TypeError('CORS blocked so GM channel runs'));
         };
         const gmCalls = [];
+        const pageFetchUrls = [];
+        const origFetchMock = w.fetch;
+        w.fetch = (input, init) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            pageFetchUrls.push(u);
+            return origFetchMock(input, init);
+        };
         w.GM_xmlhttpRequest = (opts) => {
             gmCalls.push({ url: opts.url, cookiePartition: opts.cookiePartition || null, responseType: opts.responseType || null, overrideMimeType: opts.overrideMimeType || null, anonymous: opts.anonymous, accept: opts.headers && opts.headers.Accept });
             setTimeout(() => {
                 if (opts.url.includes('cookieA')) {
-                    if (!opts.overrideMimeType && opts.cookiePartition && opts.cookiePartition.topLevelSite === 'https://google.com') {
+                    if (!opts.overrideMimeType && !opts.cookiePartition) {
+                        const htmlBuf = new TextEncoder().encode('<!DOCTYPE html><html><body>Sign in</body></html>').buffer;
+                        opts.onload({ status: 200, response: htmlBuf, responseHeaders: 'Content-Type: text/html; charset=UTF-8' });
+                    } else if (!opts.overrideMimeType && opts.cookiePartition.topLevelSite === 'https://google.com') {
                         opts.onload({ status: 403, response: {}, responseHeaders: 'Content-Type: text/html' });
                     } else {
                         opts.onload({ status: 200, response: foreignAvifAbFrom(avifBytes), responseHeaders: 'Content-Type: image/avif' });
@@ -1053,11 +1063,14 @@ async function run() {
         assert.strictEqual(recA.encoding, 'base64');
         assert.deepStrictEqual(Array.from(Buffer.from(recA.data, 'base64')), Array.from(avifBytes), 'AVIF bytes extracted from cross-realm ArrayBuffer intact');
         const gmA = gmCalls.filter((c) => c.url.includes('cookieA'));
-        assert.strictEqual(gmA[0].cookiePartition && gmA[0].cookiePartition.topLevelSite, 'https://google.com', 'first GM attempt uses google.com CHIPS topLevelSite');
-        assert.strictEqual(gmA[1].cookiePartition && gmA[1].cookiePartition.topLevelSite, 'https://gemini.google.com', 'second GM attempt uses location.origin CHIPS topLevelSite after 403');
+        assert.strictEqual(gmA.length, 3, 'cookieA tried default + two CHIPS partitions then succeeded');
+        assert.strictEqual(gmA[0].cookiePartition, null, 'first GM attempt is default without cookiePartition');
+        assert.strictEqual(gmA[1].cookiePartition && gmA[1].cookiePartition.topLevelSite, 'https://google.com', 'second attempt falls back to google.com CHIPS after HTML login page');
+        assert.strictEqual(gmA[2].cookiePartition && gmA[2].cookiePartition.topLevelSite, 'https://gemini.google.com', 'third attempt falls back to location.origin CHIPS after 403');
         assert.strictEqual(gmA[0].responseType, 'arraybuffer');
         assert.strictEqual(gmA[0].anonymous, false);
         assert.ok(gmA[0].accept && gmA[0].accept.includes('image/avif'), 'image Accept header included');
+        assert.ok(!pageFetchUrls.some((u) => u.includes('cookieA') || u.includes('lh3.google.com')), 'cross-origin lh3 URLs never attempted via pageFetch');
 
         w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: aidB }, origin: 'https://sgndai.github.io', source: vWin }));
         await until(() => postedUpdates.some((u) => u.msg.updates[0].assetId === aidB), 'cookieB embedded via text fallback');
@@ -1065,7 +1078,112 @@ async function run() {
         assert.strictEqual(recB.status, 'embedded', 'cookieB embedded via overrideMimeType fallback: ' + recB.error);
         assert.deepStrictEqual(Array.from(Buffer.from(recB.data, 'base64')), Array.from(pngBytes), 'responseText low-8-bit fallback bytes match exact PNG bytes');
         const gmB = gmCalls.filter((c) => c.url.includes('cookieB'));
+        assert.ok(gmB.length >= 2 && gmB.every((c) => c.cookiePartition && c.cookiePartition.topLevelSite === 'https://gemini.google.com'), 'preferredGmMode remembered across session: cookieB starts directly on partition-origin with zero cross-mode retries');
         assert.ok(gmB.some((c) => c.overrideMimeType === 'text/plain; charset=x-user-defined' && c.responseType === null), 'overrideMimeType binary text request issued without arraybuffer responseType');
+
+        dom.window.close();
+        viewerDom.window.close();
+    });
+
+    await test('二阶段调度：图片优先且按消息从新到旧排序、跨域跳过 pageFetch、单张图片完成立即独立推送 LOOMINARY_ASSET_UPDATE', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const pureJobs = [
+            { assetId: 'asset_0001', isImage: false, filename: 'a.pdf', msgOrder: 9 },
+            { assetId: 'asset_0002', isImage: true, filename: 'old.png', msgOrder: 1 },
+            { assetId: 'asset_0003', isImage: false, filename: 'b.txt', msgOrder: 5 },
+            { assetId: 'asset_0004', isImage: true, filename: 'new.png', msgOrder: 8 },
+            { assetId: 'asset_0005', isImage: true, filename: 'mid.png', msgOrder: 4 }
+        ];
+        assert.deepStrictEqual(us.prioritizeTwoStageJobs(pureJobs).map((j) => j.filename), ['new.png', 'mid.png', 'old.png', 'a.pdf', 'b.txt'], 'images first newest-first, non-images keep original relative order');
+
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const baseTurn = pageInner[0][0];
+        const oldTurn = JSON.parse(JSON.stringify(baseTurn));
+        const newTurn = JSON.parse(JSON.stringify(baseTurn));
+        oldTurn[0][1] = 'resp_older_img';
+        newTurn[0][1] = 'resp_newer_img';
+        oldTurn[2][0][4] = [[null, null, null, [[0, 1, 'older-turn.png', 'https://lh3.google.com/gg/olderTurnImg', 0,0,0,[null,''],0,0,0,'image/png']]]];
+        newTurn[2][0][4] = [[null, null, null, [[0, 1, 'newer-turn.png', 'https://lh3.google.com/gg/newerTurnImg', 0,0,0,[null,''],0,0,0,'image/png']]]];
+        pageInner[0] = [newTurn, oldTurn];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 4, 3, 2]);
+
+        const dom = new JSDOM('<!doctype html><html><body><main>chat</main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        const postedLoads = [];
+        const postedUpdates = [];
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+            else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') postedUpdates.push({ msg, origin, at: Date.now() });
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        const fetchUrls = [];
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            fetchUrls.push(u);
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('no pageFetch expected'));
+        };
+        const heldGm = new Map();
+        const gmStartUrls = [];
+        w.GM_xmlhttpRequest = (opts) => {
+            gmStartUrls.push({ url: opts.url, partition: opts.cookiePartition || null, responseType: opts.responseType });
+            const key = opts.url.includes('newerTurnImg') ? 'newer' : (opts.url.includes('olderTurnImg') ? 'older' : 'other');
+            if (!heldGm.has(key)) heldGm.set(key, []);
+            heldGm.get(key).push(opts);
+            return { abort() {} };
+        };
+        w.eval(src);
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, label) => {
+            for (let i = 0; i < 100; i++) { if (fn()) return; await sleep(25); }
+            throw new Error('timeout waiting: ' + label);
+        };
+        await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+        const sr = w.document.getElementById('chat-archive-controls').shadowRoot;
+        // Main preview button uses image asset mode by default -> both images queued in background.
+        sr.querySelector('[data-role="preview"]').click();
+        await until(() => postedLoads.length === 1, 'two-stage initial archive pushed');
+        const assets = postedLoads[0].msg.data.content.assets;
+        const aidNew = Object.keys(assets).find((k) => assets[k].filename === 'newer-turn.png');
+        const aidOld = Object.keys(assets).find((k) => assets[k].filename === 'older-turn.png');
+        assert.ok(aidNew && aidOld, 'both image assets pending in initial archive');
+        await until(() => heldGm.has('newer') && heldGm.has('older'), 'both image downloads started in background');
+        const imgStarts = gmStartUrls.filter((c) => c.url.includes('TurnImg'));
+        assert.ok(imgStarts[0].url.includes('newerTurnImg'), 'newest message image scheduled before older image: ' + imgStarts[0].url);
+        assert.strictEqual(imgStarts[0].partition, null, 'default first GM request has no cookiePartition');
+        assert.strictEqual(imgStarts[0].responseType, 'arraybuffer');
+
+        // Complete ONLY newer image -> immediate single-record update before older image finishes.
+        const release = (key) => {
+            for (const opts of (heldGm.get(key) || []).splice(0)) {
+                opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
+            }
+        };
+        const t0 = Date.now();
+        release('newer');
+        await until(() => postedUpdates.some((u) => u.msg.updates.some((x) => x.assetId === aidNew)), 'newer image pushed immediately');
+        const firstImgUpdate = postedUpdates.find((u) => u.msg.updates.some((x) => x.assetId === aidNew));
+        assert.ok(firstImgUpdate.at - t0 < 500, 'image update pushed without 80ms/batch backlog');
+        assert.strictEqual(firstImgUpdate.msg.updates.length, 1, 'single image update contains only 1 item');
+        assert.strictEqual(firstImgUpdate.msg.updates[0].assetId, aidNew);
+        assert.strictEqual(firstImgUpdate.msg.updates[0].record.status, 'embedded');
+        assert.ok(!postedUpdates.some((u) => u.msg.updates.some((x) => x.assetId === aidOld)), 'older image not reported before its download completes');
+        release('older');
+        await until(() => postedUpdates.some((u) => u.msg.updates.some((x) => x.assetId === aidOld)), 'older image update pushed');
+        assert.ok(!fetchUrls.some((u) => u.includes('TurnImg') || u.includes('lh3.google.com')), 'zero pageFetch calls for cross-origin image hosts');
 
         dom.window.close();
         viewerDom.window.close();
