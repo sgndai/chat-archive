@@ -480,7 +480,12 @@ async function run() {
         const previewTextBtn = sr.querySelector('[data-role="preview-text-only"]');
         const mainPreviewBtn = sr.querySelector('[data-role="preview"]');
         const includeCb = sr.querySelector('[data-role="include-assets"]');
-        assert.ok(previewTextBtn && previewTextBtn.textContent === '仅预览文字', 'preview-text-only button present with label');
+        assert.ok(previewTextBtn && previewTextBtn.textContent === '纯文字' && previewTextBtn.querySelector('svg'), 'preview-text-only button present with label 纯文字 and SVG icon');
+        assert.strictEqual(includeCb.checked, false, 'include-assets (含文件 / includeOtherFiles) unchecked by default');
+        assert.strictEqual(mainPreviewBtn.textContent, '预览对话', 'main preview button labeled 预览对话');
+        assert.strictEqual(sr.querySelector('.ca-title'), null, 'old title header row removed');
+        assert.strictEqual(sr.querySelector('.ca-status-wrap').hidden, true, 'idle status wrap hidden occupying 0px');
+        assert.ok(sr.querySelector('.ca-status-wrap [data-role="status"]') && sr.querySelector('.ca-status-wrap .ca-progress-track') && sr.querySelector('.ca-status-wrap [data-role="cancel"]'), 'status, progress track and cancel wrapped in ca-status-wrap');
         assert.ok(sr.querySelector('[data-role="download-clean-dom"]'), 'download-clean-dom button present in panel');
         assert.ok(sr.querySelector('[data-role="advanced-details"] [data-role="download-clean-dom"]'), 'download-clean-dom inside advanced-details');
 
@@ -489,7 +494,7 @@ async function run() {
         urlInput.dispatchEvent(new w.Event('change', { bubbles: true }));
         includeCb.checked = true;
         includeCb.dispatchEvent(new w.Event('change', { bubbles: true }));
-        assert.strictEqual(w.localStorage.getItem('chatArchive.includeAssets'), 'true');
+        assert.strictEqual(w.localStorage.getItem('chatArchive.includeOtherFiles.v1'), 'true', 'includeOtherFiles persisted under v1 key');
 
         // Branch 1: normal two-stage popup flow with forceIncludeAssets:false
         previewTextBtn.click();
@@ -499,10 +504,11 @@ async function run() {
         const firstData = postedLoads[0].msg.data;
         const firstAssets = Object.values(firstData.content.assets || {});
         assert.strictEqual(firstAssets.filter((a) => a.status === 'pending').length, 0, 'text-only push carries zero pending asset jobs');
+        assert.ok(firstAssets.length > 0 && firstAssets.every((a) => a.status === 'skipped'), 'text-only marks all assets skipped for on-demand pull');
         assert.ok(!firstData.deferredAssets, 'text-only push not deferredAssets');
         assert.ok(postedLoads[0].origin === 'https://sgndai.github.io', 'push targetOrigin derived from viewer URL origin');
         assert.strictEqual(includeCb.checked, true, 'checkbox UI still checked after text-only');
-        assert.strictEqual(w.localStorage.getItem('chatArchive.includeAssets'), 'true', 'localStorage includeAssets untouched');
+        assert.strictEqual(w.localStorage.getItem('chatArchive.includeOtherFiles.v1'), 'true', 'localStorage includeOtherFiles untouched by text-only');
 
         // Control: main preview respects includeAssets=true (still enabled); abort Phase-2 downloads right after push
         mainPreviewBtn.click();
@@ -511,7 +517,7 @@ async function run() {
         const secondPending = Object.values(secondData.content.assets || {}).filter((a) => a.status === 'pending');
         assert.ok(secondPending.length > 0 || secondData.deferredAssets, 'main preview still downloads/queues assets when include-assets checked');
         sr.querySelector('[data-role="cancel"]').click();
-        await until(() => !previewTextBtn.disabled && mainPreviewBtn.textContent === '预览与拆解', 'idle after cancelling main preview phase-2');
+        await until(() => !previewTextBtn.disabled && mainPreviewBtn.textContent === '预览对话', 'idle after cancelling main preview phase-2');
 
         // Branch 2: popup-blocked fallback buildCurrentArchive with forceIncludeAssets:false, pendingReadyArchive hides text-only
         openReturnsNull = true;
@@ -525,12 +531,183 @@ async function run() {
         mainPreviewBtn.click(); // releases cached pendingReadyArchive to viewer
         await until(() => postedLoads.length === 3, 'third push (cached pendingReadyArchive)');
         const cachedAssets = Object.values(postedLoads[2].msg.data.content.assets || {});
-        assert.strictEqual(cachedAssets.filter((a) => a.status === 'pending').length, 0, 'popup-blocked fallback archive also had no pending assets (used effectiveIncludeAssets=false)');
-        assert.strictEqual(w.localStorage.getItem('chatArchive.includeAssets'), 'true', 'includeAssets still true after both branches');
+        assert.strictEqual(cachedAssets.filter((a) => a.status === 'pending').length, 0, 'popup-blocked fallback archive also had no pending assets (used assetMode none)');
+        assert.strictEqual(w.localStorage.getItem('chatArchive.includeOtherFiles.v1'), 'true', 'includeOtherFiles still true after both branches');
         assert.strictEqual(includeCb.checked, true);
 
         dom.window.close();
         viewerDom.window.close();
+    });
+
+    await test('planGeminiAssetJobs 三档分层：images 图片 pending + 非图 skipped、none 全 skipped、布尔兼容与 allJobs 完整', () => {
+        const T = [['c_mix', 'r_mix'], [null, null], [['附件混合测试'], null, null, null, null], [['rc_mix', ['回复']]], [1735000000, 0]];
+        T[2][0][4] = [[null, null, null, [
+            [0, 1, 'u.png', 'https://lh3.googleusercontent.com/img/123=w300', 0,0,0,0,0,0,0, 'image/png'],
+            [0, 3, 'report.pdf', 0,0,0,0, ['https://example.com/thumb.jpg', 'https://gemini.google.com/dl/report.pdf'], 0,0,0, 'application/pdf']
+        ]]];
+        T[2][4] = 'opaque_mix';
+
+        const images = us.planGeminiAssetJobs([T], 'images', 'https://gemini.google.com', []);
+        assert.strictEqual(images.allJobs.length, 2, 'allJobs holds both image and pdf');
+        assert.deepStrictEqual(images.allJobs.map((j) => j.assetId), ['asset_0001', 'asset_0002']);
+        assert.strictEqual(images.jobs.length, 1);
+        assert.strictEqual(images.jobs[0].filename, 'u.png');
+        assert.strictEqual(images.jobs[0].isImage, true);
+        const imgPendingId = images.jobs[0].assetId;
+        const pdfJob = images.allJobs.find((j) => j.filename === 'report.pdf');
+        assert.strictEqual(images.pendingAssets[imgPendingId].status, 'pending');
+        const skippedRec = images.pendingAssets[pdfJob.assetId];
+        assert.strictEqual(skippedRec.status, 'skipped');
+        assert.strictEqual(skippedRec.filename, 'report.pdf');
+        assert.strictEqual(skippedRec.remote_url, 'https://gemini.google.com/dl/report.pdf');
+        assert.strictEqual(skippedRec.mime_type, 'application/pdf');
+        assert.ok(Array.isArray(skippedRec.message_refs) && skippedRec.message_refs.length >= 1);
+        const refRec = us.buildSkippedAssetRecord(images.jobs[0]);
+        const pendRec = us.buildPendingAssetRecord(images.jobs[0]);
+        assert.deepStrictEqual(Object.keys(refRec).sort(), Object.keys(pendRec).sort(), 'buildSkippedAssetRecord keys identical to buildPendingAssetRecord');
+        assert.strictEqual(refRec.status, 'skipped');
+
+        const none = us.planGeminiAssetJobs([T], 'none', 'https://gemini.google.com', []);
+        assert.strictEqual(none.jobs.length, 0);
+        assert.strictEqual(none.allJobs.length, 2);
+        assert.ok(Object.values(none.pendingAssets).every((r) => r.status === 'skipped'), 'none marks every asset skipped');
+
+        const all = us.planGeminiAssetJobs([T], true, 'https://gemini.google.com', []);
+        assert.strictEqual(all.jobs.length, 2);
+        assert.ok(Object.values(all.pendingAssets).every((r) => r.status === 'pending'));
+
+        const legacyOff = us.planGeminiAssetJobs([T], false, 'https://gemini.google.com', []);
+        assert.deepStrictEqual(legacyOff.jobs, []);
+        assert.deepStrictEqual(legacyOff.pendingAssets, {});
+        assert.strictEqual(legacyOff.allJobs.length, 2);
+        assert.strictEqual(us.resolveAssetMode({ assetMode: 'images', includeAssets: true }), 'images');
+        assert.strictEqual(us.resolveAssetMode({ includeAssets: false }), 'none');
+    });
+
+    await test('模式 A 停靠坐标计算与可见输入框定位：composer-right/left/screen-right、窄窗退避、底行锁定与隐藏面板过滤', () => {
+        const anchor = {
+            formRect: { left: 300, right: 860, top: 600, bottom: 760, width: 560, height: 160 },
+            anchorY: 736
+        };
+        const cr = us.computeDockLayout({ dockMode: 'composer-right', anchor, rightLimit: 1260, leftLimit: 260, vw: 1280, vh: 800 });
+        assert.strictEqual(cr.effectiveMode, 'composer-right');
+        assert.strictEqual(cr.left, 860);
+        assert.strictEqual(cr.top, 719);
+        assert.strictEqual(cr.idleTransform, 'translateX(-13px)');
+        assert.strictEqual(cr.radiusSide, 'right');
+        assert.strictEqual(cr.panelDir, 'right');
+        assert.strictEqual(cr.panelVdir, 'above');
+
+        const cl = us.computeDockLayout({ dockMode: 'composer-left', anchor, rightLimit: 1260, leftLimit: 260, vw: 1280, vh: 800 });
+        assert.strictEqual(cl.effectiveMode, 'composer-left');
+        assert.strictEqual(cl.left, 266, 'composer-left clip right edge aligns to formRect.left (left = formRect.left - 34)');
+        assert.strictEqual(cl.idleTransform, 'translateX(13px)');
+        assert.strictEqual(cl.radiusSide, 'left');
+
+        const sr = us.computeDockLayout({ dockMode: 'screen-right', anchor, rightLimit: 1260, vw: 1280, vh: 800 });
+        assert.strictEqual(sr.effectiveMode, 'screen-right');
+        assert.strictEqual(sr.left, 1246, 'screen-right ear right edge touches vw');
+        assert.strictEqual(sr.top, 800 - 136 - 34);
+        assert.strictEqual(sr.idleTransform, 'translateX(14px)');
+        assert.strictEqual(sr.panelDir, 'left');
+
+        const narrow = us.computeDockLayout({ dockMode: 'composer-right', anchor, rightLimit: 880, vw: 1280, vh: 800 });
+        assert.strictEqual(narrow.effectiveMode, 'screen-right', 'rightLimit - formRect.right = 20 < 26 falls back to screen-right');
+        assert.strictEqual(narrow.left, 1246);
+        assert.strictEqual(narrow.idleTransform, 'translateX(14px)');
+
+        const noAnchor = us.computeDockLayout({ dockMode: 'composer-right', anchor: null, vw: 1280, vh: 800 });
+        assert.strictEqual(noAnchor.effectiveMode, 'screen-right');
+        const narrowLeft = us.computeDockLayout({ dockMode: 'composer-left', anchor, leftLimit: 290, vw: 1280, vh: 800 });
+        assert.strictEqual(narrowLeft.effectiveMode, 'screen-right', 'composer-left insufficient left margin falls back');
+
+        // DOM anchor finder: hidden high-priority candidate skipped, bottom button row locks anchorY even if form grows taller
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const dom = new JSDOM(`<!doctype html><body><bard-sidenav-content>
+            <div data-chat-composer-dock><form id="hidden-form"></form></div>
+            <main><form id="gpt-form"><div contenteditable="true"></form></main>
+            <div id="composer-dock" data-chat-composer-dock><form id="gem-form"><button data-test-id="send-button" type="button">S</button></form></div>
+        </bard-sidenav-content></body>`, { url: 'https://gemini.google.com/app/abc' });
+        const w = dom.window, doc = w.document;
+        const mockRect = (el, r) => {
+            const full = { ...r, width: r.right - r.left, height: r.bottom - r.top };
+            el.getBoundingClientRect = () => full;
+            el.getClientRects = () => [full];
+        };
+        doc.getElementById('hidden-form').getClientRects = () => [];
+        doc.getElementById('hidden-form').getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 });
+        const dock = doc.getElementById('composer-dock');
+        // Put visible dock outside bard-sidenav-content so selector #1 matches it cleanly
+        doc.body.appendChild(dock);
+        const form = doc.getElementById('gem-form');
+        const btn = form.querySelector('button');
+        mockRect(form, { left: 320, right: 900, top: 600, bottom: 760 });
+        mockRect(btn, { left: 860, right: 890, top: 722, bottom: 750 });
+        const a1 = us.findVisibleComposerAnchor(doc, 'gemini');
+        assert.ok(a1 && a1.formRect.right === 900, 'finds visible gemini composer form');
+        assert.strictEqual(a1.anchorY, 736, 'anchorY locked to send button row center');
+        mockRect(form, { left: 320, right: 900, top: 480, bottom: 760 }); // multi-line grows upward, bottom unchanged
+        const a2 = us.findVisibleComposerAnchor(doc, 'gemini');
+        assert.strictEqual(a2.anchorY, 736, 'anchorY unchanged when multi-line input grows upward');
+        assert.strictEqual(a2.formRect.top, 480);
+        dom.window.close();
+    });
+
+    await test('油猴微菜单悬停展开、单击钉住、外部点击解钉、齿轮高级设置与停靠切换即时生效', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const dom = new JSDOM('<!doctype html><html><body><main><p>mock chat</p></main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        w.GM_xmlhttpRequest = () => ({ abort() {} });
+        w.fetch = () => Promise.resolve(new Response('{}', { status: 200 }));
+        w.eval(src);
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        for (let i = 0; i < 40 && !w.document.getElementById('chat-archive-controls'); i++) await sleep(25);
+        const host = w.document.getElementById('chat-archive-controls');
+        const sr = host.shadowRoot;
+        const toggle = sr.getElementById('chat-archive-toggle');
+        assert.ok(host.querySelector('noscript') === null && sr.querySelector('.ca-ear-clip > #chat-archive-toggle'), 'toggle lives inside .ca-ear-clip');
+        assert.strictEqual(toggle.parentElement.parentElement.querySelector(':scope > #chat-archive-panel') !== null, true, 'panel is sibling of .ca-ear-clip under .ca-wrap');
+
+        host.dispatchEvent(new w.Event('pointerenter'));
+        await sleep(80);
+        assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'hover opens panel after 45ms');
+        host.dispatchEvent(new w.Event('pointerleave'));
+        await sleep(240);
+        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'pointerleave auto closes unpinned hover panel after 200ms');
+
+        toggle.click();
+        assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'toggle click opens panel');
+        host.dispatchEvent(new w.Event('pointerleave'));
+        await sleep(240);
+        assert.strictEqual(host.classList.contains('chat-archive-open'), true, 'pinned panel stays open on pointerleave');
+
+        w.document.body.dispatchEvent(new w.Event('pointerdown', { bubbles: true }));
+        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'outside click unpins and closes pinned panel');
+
+        toggle.click();
+        assert.strictEqual(host.classList.contains('chat-archive-open'), true);
+        toggle.click();
+        assert.strictEqual(host.classList.contains('chat-archive-open'), false, 'second toggle click unpins and closes');
+
+        const advBtn = sr.querySelector('[data-role="toggle-advanced"]');
+        const advDetails = sr.querySelector('[data-role="advanced-details"]');
+        assert.strictEqual(advDetails.open, false);
+        advBtn.click();
+        assert.strictEqual(advDetails.open, true, 'gear button opens advanced details');
+        assert.strictEqual(advBtn.getAttribute('aria-expanded'), 'true');
+
+        sr.querySelector('[data-dock-value="screen-right"]').click();
+        assert.strictEqual(host.dataset.dockMode, 'screen-right', 'dock switch immediately applies screen-right');
+        assert.strictEqual(w.localStorage.getItem('chatArchive.dockMode.v1'), 'screen-right');
+        sr.querySelector('[data-dock-value="composer-left"]').click();
+        assert.strictEqual(w.localStorage.getItem('chatArchive.dockMode.v1'), 'composer-left');
+        await sleep(80);
+        dom.window.close();
     });
 
     console.log(`\nUserscript tests: ${passed} passed, ${failed} failed`);

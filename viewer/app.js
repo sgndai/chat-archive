@@ -245,9 +245,10 @@
     const MARK_TYPES = ['starred', 'completed', 'deleted'];
     const MARK_LABELS = { starred: '星标', completed: '完成', deleted: '删除' };
 
-    const STAR_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><polygon points="12 2.6 15 8.7 21.6 9.6 16.8 14.3 17.9 20.9 12 17.8 6.1 20.9 7.2 14.3 2.4 9.6 9 8.7"/></svg>';
-    const DONE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.7 2.7L16.2 9"/></svg>';
-    const DEL_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+    const STAR_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2.6 15 8.7 21.6 9.6 16.8 14.3 17.9 20.9 12 17.8 6.1 20.9 7.2 14.3 2.4 9.6 9 8.7"/></svg>';
+    const DONE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.7 2.7L16.2 9"/></svg>';
+    const DEL_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+    const CLOCK_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
     const COPY_BTN_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
     const CHEVRON_UP_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 15l-6-6-6 6"/></svg>';
     const CHEVRON_DOWN_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>';
@@ -356,7 +357,7 @@
             const d = document.createElement('span');
             d.className = 'mark-badge mark-badge-del';
             d.title = '已标删除';
-            d.textContent = '🗑';
+            d.innerHTML = DEL_SVG.replace('width="14" height="14"', 'width="12" height="12"');
             wrap.appendChild(d);
         }
         if (flags.starred) {
@@ -428,7 +429,10 @@
         el.className = 'scheduled-task-badge';
         const title = String(st.title || '').trim();
         const freq = typeof st.frequency === 'string' ? st.frequency.trim() : '';
-        el.textContent = `⏰ ${title || '定时任务'}${freq ? ' · ' + freq : ''}`;
+        el.innerHTML = CLOCK_SVG;
+        const txt = document.createElement('span');
+        txt.textContent = `${title || '定时任务'}${freq ? ' · ' + freq : ''}`;
+        el.appendChild(txt);
         el.title = `定时任务自动触发${st.taskId ? ' · taskId: ' + st.taskId : ''}${st.runId ? ' · runId: ' + st.runId : ''}`;
         return el;
     }
@@ -804,7 +808,10 @@
         if (shortT) {
             const rt = document.createElement('span');
             rt.className = 'row-time' + (node.scheduledTask?.isAutoRun ? ' is-scheduled' : '');
-            rt.textContent = (node.scheduledTask?.isAutoRun ? '⏰ ' : '') + shortT;
+            if (node.scheduledTask?.isAutoRun) {
+                rt.innerHTML = CLOCK_SVG;
+                rt.appendChild(document.createTextNode(shortT));
+            } else rt.textContent = shortT;
             rt.title = fullT;
             row.appendChild(rt);
         }
@@ -1044,12 +1051,51 @@
             m.textContent = mSlug;
             meta.appendChild(m);
         }
+        const bs = makeBranchSwitcher(conv, node);
+        if (bs) meta.appendChild(bs);
         header.appendChild(meta);
 
         const actions = document.createElement('div');
         actions.className = 'detail-header-actions';
 
+        const srcGroup = document.createElement('div');
+        srcGroup.className = 'seg-group source-switch';
+        const sources = [{ key: 'clean', label: '渲染' }];
+        if (node.fallbackMarkdown && node.fallbackMarkdown.trim()) sources.push({ key: 'fallback', label: 'Fallback' });
+        sources.push({ key: 'raw', label: '原文' });
+        for (const s of sources) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'seg-btn' + ((ui.contentSource === s.key || (ui.contentSource === 'fallback' && !node.fallbackMarkdown && s.key === 'clean')) ? ' active' : '');
+            b.textContent = s.label;
+            b.dataset.contentSource = s.key;
+            b.addEventListener('click', (e) => { e.stopPropagation(); ui.contentSource = s.key; renderReadingPane(); });
+            srcGroup.appendChild(b);
+        }
+        const jsonBtn = document.createElement('button');
+        jsonBtn.type = 'button';
+        jsonBtn.className = 'seg-btn source-json-btn';
+        jsonBtn.textContent = 'JSON';
+        jsonBtn.title = '查看本条原始 JSON';
+        jsonBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openRawModal(node.rawRef, `原始消息 JSON（${String(node.id).slice(0, 18)}）`);
+        });
+        srcGroup.appendChild(jsonBtn);
+        actions.appendChild(srcGroup);
+
+        const sep1 = document.createElement('span');
+        sep1.className = 'header-sep';
+        sep1.setAttribute('aria-hidden', 'true');
+        actions.appendChild(sep1);
+
         actions.appendChild(buildMarkButtons(conv, node, true));
+
+        const sep2 = document.createElement('span');
+        sep2.className = 'header-sep';
+        sep2.setAttribute('aria-hidden', 'true');
+        actions.appendChild(sep2);
+
         actions.appendChild(makeCopyNodeButton(conv, node, ui.contentSource));
 
         const checkLabel = document.createElement('label');
@@ -1063,43 +1109,12 @@
         checkLabel.appendChild(document.createTextNode('纳入导出'));
         actions.appendChild(checkLabel);
 
-        const bs = makeBranchSwitcher(conv, node);
-        if (bs) actions.appendChild(bs);
-
-        const rawBtn = document.createElement('button');
-        rawBtn.type = 'button';
-        rawBtn.className = 'btn btn-small';
-        rawBtn.textContent = '原始 JSON';
-        rawBtn.addEventListener('click', () => openRawModal(node.rawRef, `原始消息 JSON（${String(node.id).slice(0, 18)}）`));
-        actions.appendChild(rawBtn);
-
         header.appendChild(actions);
         card.appendChild(header);
 
         const procIds = (node.processNodeIds || []).filter((id) => conv.nodesById.has(id));
 
         if (procIds.length) card.appendChild(buildStreamProcessDetails(conv, procIds));
-
-        if (nodeRawText(node).trim()) {
-            const tabs = document.createElement('div');
-            tabs.className = 'detail-tabs detail-source-bar';
-            const srcGroup = document.createElement('div');
-            srcGroup.className = 'seg-group source-switch';
-            const sources = [{ key: 'clean', label: '清洗后' }];
-            if (node.fallbackMarkdown && node.fallbackMarkdown.trim()) sources.push({ key: 'fallback', label: 'fallbackMarkdown' });
-            sources.push({ key: 'raw', label: '原文' });
-            for (const s of sources) {
-                const b = document.createElement('button');
-                b.type = 'button';
-                b.className = 'seg-btn' + ((ui.contentSource === s.key || (ui.contentSource === 'fallback' && !node.fallbackMarkdown && s.key === 'clean')) ? ' active' : '');
-                b.textContent = s.label;
-                b.dataset.contentSource = s.key;
-                b.addEventListener('click', () => { ui.contentSource = s.key; renderReadingPane(); });
-                srcGroup.appendChild(b);
-            }
-            tabs.appendChild(srcGroup);
-            card.appendChild(tabs);
-        }
 
         const body = document.createElement('div');
         body.className = 'detail-body';
@@ -1184,7 +1199,7 @@
             const on = Boolean(state.settings.codeWrap);
             btn.classList.toggle('active', on);
             btn.setAttribute('aria-pressed', String(on));
-            btn.textContent = on ? '自动换行 ✓' : '自动换行';
+            btn.textContent = '自动换行';
             btn.title = on ? '当前全局自动换行已开启，点击切换全部代码块为横向滚动' : '当前为横向滚动，点击让全部代码块一起自动换行';
         };
         sync();
@@ -1325,6 +1340,23 @@
         const bodyWrap = document.createElement('div');
         bodyWrap.className = 'artifact-card-body';
         let collapsed = false;
+        let collapseBtn = null;
+        const toggleCollapse = () => {
+            collapsed = !collapsed;
+            bodyWrap.hidden = collapsed;
+            box.dataset.collapsed = String(collapsed);
+            if (collapseBtn) {
+                collapseBtn.innerHTML = collapsed ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+                collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+            }
+        };
+        collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, toggleCollapse, 'artifact-collapse-btn');
+        collapseBtn.setAttribute('aria-expanded', 'true');
+        head.insertBefore(collapseBtn, titleWrap);
+        head.addEventListener('click', (e) => {
+            if (e.target && e.target.closest && e.target.closest('button, input, a')) return;
+            toggleCollapse();
+        });
 
         if (isHtml) {
             const pair = createHtmlPreviewPair(b.content || '', 'preview');
@@ -1342,17 +1374,8 @@
                 pair.setMode(pair.getMode() === 'preview' ? 'source' : 'preview');
                 syncModeUi();
             }, 'artifact-preview-toggle');
-            const collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
-                collapsed = !collapsed;
-                bodyWrap.hidden = collapsed;
-                box.dataset.collapsed = String(collapsed);
-                collapseBtn.innerHTML = collapsed ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
-                collapseBtn.setAttribute('aria-expanded', String(!collapsed));
-            }, 'artifact-collapse-btn');
-            collapseBtn.setAttribute('aria-expanded', 'true');
             const dlBtn = makeCardIconBtn('按文件名单独下载', DOWNLOAD_ICON_SVG, () => downloadArtifactBlock(targetConv, b), 'artifact-download-btn');
             actions.appendChild(pvBtn);
-            actions.appendChild(collapseBtn);
             actions.appendChild(dlBtn);
             syncModeUi();
         } else {
@@ -1382,17 +1405,8 @@
                 mode = mode === 'preview' ? 'source' : 'preview';
                 syncModeUi();
             }, 'artifact-preview-toggle');
-            const collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
-                collapsed = !collapsed;
-                bodyWrap.hidden = collapsed;
-                box.dataset.collapsed = String(collapsed);
-                collapseBtn.innerHTML = collapsed ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
-                collapseBtn.setAttribute('aria-expanded', String(!collapsed));
-            }, 'artifact-collapse-btn');
-            collapseBtn.setAttribute('aria-expanded', 'true');
             const dlBtn = makeCardIconBtn('按文件名单独下载', DOWNLOAD_ICON_SVG, () => downloadArtifactBlock(targetConv, b), 'artifact-download-btn');
             actions.appendChild(pvBtn);
-            actions.appendChild(collapseBtn);
             actions.appendChild(dlBtn);
         }
 
@@ -1593,6 +1607,7 @@
         const size = b.size || rec?.size || 0;
         if (size) parts.push(Adapters().formatBytes(size));
         if (embedded) parts.push('已内嵌');
+        else if (rec?.status === 'skipped' || b.status === 'skipped') parts.push('已跳过内嵌（可在线按需加载）');
         else if (b.error || rec?.error) parts.push(`未内嵌（${rawError}）`);
         else parts.push(b.remoteUrl ? '未内嵌，提供原链接' : '仅保留文件名记录');
         metaEl.textContent = parts.join(' · ');
@@ -1627,6 +1642,26 @@
             a.rel = 'noopener noreferrer';
             a.textContent = embedded ? '打开原链接' : '原链接下载/查看';
             actions.appendChild(a);
+        }
+        const isSkippedAsset = rec?.status === 'skipped' || b.status === 'skipped';
+        const hasOnlineSource = Boolean(state.activeSessionId && window.opener && !window.opener.closed);
+        if (!embedded && b.assetId && (isSkippedAsset || hasOnlineSource)) {
+            const aid = b.assetId;
+            const loadBtn = document.createElement('button');
+            loadBtn.type = 'button';
+            loadBtn.className = 'btn btn-small attachment-retry-btn';
+            const isRetrying = state.retryingAssetIds.has(aid);
+            loadBtn.innerHTML = DOWNLOAD_ICON_SVG;
+            loadBtn.appendChild(document.createTextNode(isRetrying ? '加载中…' : (isImageLike ? '加载图片' : '加载到工作台')));
+            loadBtn.disabled = isRetrying;
+            loadBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (retryAssetInBackground(aid)) {
+                    loadBtn.textContent = '加载中…';
+                    loadBtn.disabled = true;
+                }
+            });
+            actions.appendChild(loadBtn);
         }
         box.appendChild(actions);
 
@@ -2194,18 +2229,19 @@
 
             const head = document.createElement('div');
             head.className = 'stream-item-head';
-            const cb = makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v));
-            head.appendChild(cb);
-
             const pill = document.createElement('span');
             pill.className = 'role-pill detail-role ' + rolePillClass(node);
             pill.textContent = roleLabel(node);
             head.appendChild(pill);
 
+            const numSpan = document.createElement('span');
+            numSpan.className = 'detail-model stream-seq';
+            numSpan.textContent = '#' + (idx + 1);
+            head.appendChild(numSpan);
+
             const schedBadge = makeScheduledTaskBadge(node);
             if (schedBadge) head.appendChild(schedBadge);
-            const prefix = formatFullTime(node.timestamp) ? `#${idx + 1} · ` : `#${idx + 1}`;
-            const timeSpan = makeNodeTimeSpan(node, prefix);
+            const timeSpan = makeNodeTimeSpan(node);
             if (timeSpan) head.appendChild(timeSpan);
 
             const bs = makeBranchSwitcher(conv, node);
@@ -2231,6 +2267,15 @@
             actions.appendChild(makeCopyNodeButton(conv, node, 'clean'));
             actions.appendChild(detailBtn);
             head.appendChild(actions);
+
+            const checkLabel = document.createElement('label');
+            checkLabel.className = 'check-inline';
+            checkLabel.addEventListener('click', (e) => e.stopPropagation());
+            const cb = makeCheckbox(isChecked(node), (v) => handleNodeCheckboxChange(conv, node, v));
+            cb.className = 'detail-check';
+            checkLabel.appendChild(cb);
+            checkLabel.appendChild(document.createTextNode('纳入导出'));
+            head.appendChild(checkLabel);
             head.addEventListener('click', () => {
                 state.selectedNodeId = node.id;
                 updateStreamSelection(false);
@@ -2581,10 +2626,29 @@
 
         const bar = doc.createElement('div');
         bar.className = 'code-block-bar';
+        const barLeft = doc.createElement('span');
+        barLeft.className = 'code-bar-left';
         const labelEl = doc.createElement('span');
         labelEl.className = 'code-bar-label';
         labelEl.textContent = `${langLabel || lang} · ${lineCount} 行`;
-        bar.appendChild(labelEl);
+
+        const collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
+            const col = bodyWrap.hidden = !bodyWrap.hidden;
+            wrap.dataset.collapsed = String(col);
+            collapseBtn.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+            collapseBtn.setAttribute('aria-expanded', String(!col));
+        }, 'code-collapse-btn');
+        collapseBtn.setAttribute('aria-expanded', 'true');
+        barLeft.appendChild(collapseBtn);
+        barLeft.appendChild(labelEl);
+        bar.appendChild(barLeft);
+        bar.addEventListener('click', (e) => {
+            if (e.target && e.target.closest && e.target.closest('button, input, a')) return;
+            const col = bodyWrap.hidden = !bodyWrap.hidden;
+            wrap.dataset.collapsed = String(col);
+            collapseBtn.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
+            collapseBtn.setAttribute('aria-expanded', String(!col));
+        });
 
         const actions = doc.createElement('span');
         actions.className = 'card-icon-actions';
@@ -2603,13 +2667,6 @@
                 syncPv();
             }, 'code-preview-toggle');
             actions.appendChild(pvBtn);
-            var collapseBtn = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
-                const col = bodyWrap.hidden = !bodyWrap.hidden;
-                wrap.dataset.collapsed = String(col);
-                collapseBtn.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
-                collapseBtn.setAttribute('aria-expanded', String(!col));
-            }, 'code-collapse-btn');
-            collapseBtn.setAttribute('aria-expanded', 'true');
             const dlBtn = makeCardIconBtn('下载 HTML', DOWNLOAD_ICON_SVG, () => {
                 const fn = deriveHtmlDownloadName(codeText);
                 downloadBlob(codeText, fn, 'text/html');
@@ -2619,23 +2676,14 @@
                 copyText(codeText).then((ok) => showToast(ok ? '代码已复制' : '复制失败'));
             }, 'code-copy-btn');
             actions.appendChild(wrapBtn);
-            actions.appendChild(collapseBtn);
             actions.appendChild(dlBtn);
             actions.appendChild(copyBtn);
             syncPv();
         } else {
-            var collapseBtn2 = makeCardIconBtn('收起 / 展开', CHEVRON_UP_SVG, () => {
-                const col = bodyWrap.hidden = !bodyWrap.hidden;
-                wrap.dataset.collapsed = String(col);
-                collapseBtn2.innerHTML = col ? CHEVRON_DOWN_SVG : CHEVRON_UP_SVG;
-                collapseBtn2.setAttribute('aria-expanded', String(!col));
-            }, 'code-collapse-btn');
-            collapseBtn2.setAttribute('aria-expanded', 'true');
             const copyBtn2 = makeCardIconBtn('复制代码', COPY_BTN_ICON_SVG, () => {
                 copyText(pre.textContent || codeText).then((ok) => showToast(ok ? '代码已复制' : '复制失败'));
             }, 'code-copy-btn');
             actions.appendChild(wrapBtn);
-            actions.appendChild(collapseBtn2);
             actions.appendChild(copyBtn2);
         }
 
@@ -3178,7 +3226,7 @@
         refreshMarkExportCounts();
         refreshOpenExportPreview();
         if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
-        const label = type === 'starred' ? '★ 星标' : type === 'completed' ? '✓ 已完成' : '🗑 删除';
+        const label = type === 'starred' ? '星标' : type === 'completed' ? '已完成' : '删除';
         showToast(`已将 ${nodes.length} 条已选消息标为 ${label}`);
         return true;
     }
@@ -3255,8 +3303,11 @@
         const nonPending = records.filter((r) => r && r.status !== 'pending');
         if (state.activeSessionId && nonPending.length) {
             const failed = nonPending.filter((r) => r.status === 'failed').length;
-            const ok = nonPending.length - failed;
-            el.textContent = failed ? `附件处理完成：已内嵌 ${ok} · 未内嵌 ${failed}` : `附件已全部内嵌（${nonPending.length} 项）`;
+            const skipped = nonPending.filter((r) => r.status === 'skipped').length;
+            const ok = nonPending.length - failed - skipped;
+            if (failed) el.textContent = `附件处理完成：已内嵌 ${ok} · 未内嵌 ${failed}`;
+            else if (skipped) el.textContent = ok > 0 ? `附件已内嵌 ${ok} 项 · ${skipped} 项按需跳过` : `${skipped} 项附件按需跳过下载`;
+            else el.textContent = `附件已全部内嵌（${nonPending.length} 项）`;
             el.hidden = false;
             if (assetDoneHideTimer) clearTimeout(assetDoneHideTimer);
             assetDoneHideTimer = setTimeout(() => { assetDoneHideTimer = null; el.hidden = true; }, 6000);
@@ -3564,7 +3615,7 @@
                 $('lib-empty-desc').textContent = '导入 .json / .zip 或选择文件夹即可建立本地总库；把油猴工作台地址设为当前站点地址时，推送的会话也会自动入库。';
             } else {
                 $('lib-empty-title').textContent = '没有符合当前筛选条件的对话';
-                $('lib-empty-desc').textContent = '可调整关键词、平台、时间或状态筛选；已标“会话删除”的对话需切换到「🗑 已归档删除」查看。';
+                $('lib-empty-desc').textContent = '可调整关键词、平台、时间或状态筛选；已标“会话删除”的对话需切换到「已归档删除」查看。';
             }
         }
 
@@ -3591,7 +3642,7 @@
                 b.type = 'button';
                 b.className = 'lib-mark-btn' + (t === 'deleted' ? ' lib-mark-del' : '') + (cm[t] ? ' active' : '');
                 b.dataset.libMark = t;
-                b.textContent = t === 'starred' ? '★' : t === 'completed' ? '✓' : '🗑';
+                b.innerHTML = MARK_SVGS[t];
                 b.title = t === 'starred' ? '会话星标（点击切换）' : t === 'completed' ? '会话已完成（点击切换）' : '会话归档删除（点击切换，默认列表隐藏）';
                 b.setAttribute('aria-pressed', String(Boolean(cm[t])));
                 b.addEventListener('click', (e) => {
@@ -4109,48 +4160,62 @@
         }
     }
 
+    function onClick(id, fn) {
+        const el = $(id);
+        if (el) el.addEventListener('click', fn);
+        return el;
+    }
+
+    function onEvent(id, type, fn) {
+        const el = $(id);
+        if (el) el.addEventListener(type, fn);
+        return el;
+    }
+
     function wireLibraryEvents() {
         restoreLibraryFilters();
-        $('btn-back-library').addEventListener('click', () => { showLibraryView(); });
+        onClick('btn-back-library', () => { showLibraryView(); });
 
-        $('lib-btn-starred').addEventListener('click', () => {
+        onClick('lib-btn-starred', () => {
             libStarredOnly = !libStarredOnly;
             persistLibraryFilters();
             renderLibraryView();
         });
-        $('lib-filter-keyword').addEventListener('input', () => renderLibraryView());
+        onEvent('lib-filter-keyword', 'input', () => renderLibraryView());
         for (const id of ['lib-filter-platform', 'lib-filter-time', 'lib-filter-status', 'lib-filter-sort']) {
-            $(id).addEventListener('change', () => { persistLibraryFilters(); renderLibraryView(); });
+            onEvent(id, 'change', () => { persistLibraryFilters(); renderLibraryView(); });
         }
-        $('lib-btn-reset-filters').addEventListener('click', () => {
-            $('lib-filter-keyword').value = '';
-            $('lib-filter-platform').value = 'all';
-            $('lib-filter-time').value = 'all';
-            $('lib-filter-status').value = 'all';
-            $('lib-filter-sort').value = 'updatedAt';
+        onClick('lib-btn-reset-filters', () => {
+            const kw = $('lib-filter-keyword'), plat = $('lib-filter-platform'), time = $('lib-filter-time'), status = $('lib-filter-status'), sort = $('lib-filter-sort');
+            if (kw) kw.value = '';
+            if (plat) plat.value = 'all';
+            if (time) time.value = 'all';
+            if (status) status.value = 'all';
+            if (sort) sort.value = 'updatedAt';
             libStarredOnly = false;
             persistLibraryFilters();
             renderLibraryView();
         });
 
-        $('lib-btn-import-json').addEventListener('click', () => $('lib-input-json').click());
-        $('lib-empty-import').addEventListener('click', () => $('lib-input-json').click());
-        $('lib-btn-import-zip').addEventListener('click', () => $('lib-input-zip').click());
-        $('lib-btn-import-dir').addEventListener('click', () => $('lib-input-dir').click());
+        onClick('lib-btn-import-json', () => { const el = $('lib-input-json'); if (el) el.click(); });
+        onClick('lib-empty-import', () => { const el = $('lib-input-json'); if (el) el.click(); });
+        onClick('lib-btn-import-zip', () => { const el = $('lib-input-zip'); if (el) el.click(); });
+        onClick('lib-btn-import-dir', () => { const el = $('lib-input-dir'); if (el) el.click(); });
 
-        $('lib-input-json').addEventListener('change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
-        $('lib-input-zip').addEventListener('change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
-        $('lib-input-dir').addEventListener('change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
+        onEvent('lib-input-json', 'change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
+        onEvent('lib-input-zip', 'change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
+        onEvent('lib-input-dir', 'change', (e) => { importLibraryFiles(e.target.files); e.target.value = ''; });
 
-        $('lib-btn-export-index').addEventListener('click', async () => {
+        onClick('lib-btn-export-index', async () => {
             await loadLibraryMetas();
             downloadBlob(JSON.stringify(libMetasCache, null, 2), `chat-archive-library-index-${new Date().toISOString().slice(0, 10)}.json`, 'application/json;charset=utf-8');
             showToast(`已导出总库索引（${libMetasCache.length} 条元数据记录）`);
         });
 
-        $('lib-btn-clear').addEventListener('click', async (e) => {
+        onClick('lib-btn-clear', async (e) => {
             e.stopPropagation();
             const btn = $('lib-btn-clear');
+            if (!btn) return;
             if (!libClearArmed) {
                 libClearArmed = true;
                 btn.textContent = '确认清空总库？';
@@ -4175,11 +4240,13 @@
         });
 
         const libView = $('library-view');
-        libView.addEventListener('dragover', (e) => { e.preventDefault(); });
-        libView.addEventListener('drop', (e) => {
-            e.preventDefault();
-            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) importLibraryFiles(e.dataTransfer.files);
-        });
+        if (libView) {
+            libView.addEventListener('dragover', (e) => { e.preventDefault(); });
+            libView.addEventListener('drop', (e) => {
+                e.preventDefault();
+                if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) importLibraryFiles(e.dataTransfer.files);
+            });
+        }
     }
 
     function renderAll(opts = {}) {
@@ -4269,13 +4336,13 @@
             }
         } catch (_) {}
 
-        $('btn-open-files').addEventListener('click', () => $('file-input').click());
-        $('file-input').addEventListener('change', (e) => {
+        onClick('btn-open-files', () => { const el = $('file-input'); if (el) el.click(); });
+        onEvent('file-input', 'change', (e) => {
             handleFiles(e.target.files);
             e.target.value = '';
         });
 
-        $('conv-selector').addEventListener('change', (e) => {
+        onEvent('conv-selector', 'change', (e) => {
             const idx = Number(e.target.value);
             if (!Number.isInteger(idx) || !state.conversations[idx]) return;
             state.activeConvIndex = idx;
@@ -4285,28 +4352,28 @@
             renderAll();
         });
 
-        $('btn-theme').addEventListener('click', () => {
+        onClick('btn-theme', () => {
             const cur = document.documentElement.getAttribute('data-theme');
             themeAutoFollowSystem = false;
             applyTheme(cur === 'dark' ? 'light' : 'dark', true);
         });
 
-        $('btn-copy-md').addEventListener('click', () => { copyMarkdown(); });
-        if ($('btn-download-md')) $('btn-download-md').addEventListener('click', () => { downloadMarkdown(); });
-        if ($('btn-download-zip')) $('btn-download-zip').addEventListener('click', async () => {
+        onClick('btn-copy-md', () => { copyMarkdown(); });
+        onClick('btn-download-md', () => { downloadMarkdown(); });
+        onClick('btn-download-zip', async () => {
             try { await downloadExportZip(); } catch (err) { showToast(`导出 ZIP 失败：${err.message || err}`); }
         });
-        if ($('btn-download-json')) $('btn-download-json').addEventListener('click', () => { downloadCurrentJson(); });
-        if ($('btn-download-menu')) {
-            $('btn-download-menu').addEventListener('click', (e) => {
-                e.stopPropagation();
-                const menu = $('download-menu');
-                const nextHidden = !menu.hidden;
-                menu.hidden = nextHidden;
-                $('btn-download-menu').setAttribute('aria-expanded', String(!nextHidden));
-                if (!nextHidden) refreshMarkExportCounts();
-            });
-        }
+        onClick('btn-download-json', () => { downloadCurrentJson(); });
+        onClick('btn-download-menu', (e) => {
+            e.stopPropagation();
+            const menu = $('download-menu');
+            if (!menu) return;
+            const nextHidden = !menu.hidden;
+            menu.hidden = nextHidden;
+            const menuBtn = $('btn-download-menu');
+            if (menuBtn) menuBtn.setAttribute('aria-expanded', String(!nextHidden));
+            if (!nextHidden) refreshMarkExportCounts();
+        });
         document.addEventListener('click', (e) => {
             const dSplit = $('download-split');
             if (dSplit && !dSplit.contains(e.target)) closeDownloadMenu();
@@ -4335,15 +4402,15 @@
                 batchMarkCheckedNodes(type);
             });
         });
-        $('btn-open-export').addEventListener('click', openExportModal);
+        onClick('btn-open-export', openExportModal);
         wireLibraryEvents();
         wireListGestures();
-        $('btn-close-export').addEventListener('click', closeExportModal);
-        $('export-modal').addEventListener('click', (e) => { if (e.target === $('export-modal')) closeExportModal(); });
+        onClick('btn-close-export', closeExportModal);
+        onEvent('export-modal', 'click', (e) => { if (e.target === $('export-modal')) closeExportModal(); });
 
-        $('btn-close-raw').addEventListener('click', () => { $('raw-modal').hidden = true; });
-        $('raw-modal').addEventListener('click', (e) => { if (e.target === $('raw-modal')) $('raw-modal').hidden = true; });
-        $('lightbox').addEventListener('click', (e) => {
+        onClick('btn-close-raw', () => { const el = $('raw-modal'); if (el) el.hidden = true; });
+        onEvent('raw-modal', 'click', (e) => { if (e.target === $('raw-modal')) $('raw-modal').hidden = true; });
+        onEvent('lightbox', 'click', (e) => {
             if (e.target === $('lightbox') || (e.target.classList && e.target.classList.contains('lightbox-stage'))) closeLightbox();
         });
         if ($('lightbox-close')) $('lightbox-close').addEventListener('click', () => closeLightbox());
@@ -4368,7 +4435,7 @@
             syncExportSettingsControls();
         });
 
-        $('md-preset-group').addEventListener('click', (e) => {
+        onClick('md-preset-group', (e) => {
             const btn = e.target.closest('[data-md-preset]');
             if (btn) applyMarkdownPreset(btn.dataset.mdPreset, true);
         });
@@ -4412,7 +4479,7 @@
             ['opt-include-timestamps', 'includeTimestamps']
         ];
         for (const [id, key] of toggleMap) {
-            $(id).addEventListener('change', (e) => {
+            onEvent(id, 'change', (e) => {
                 state.settings[key] = e.target.checked;
                 persistSettings();
                 syncMdPresetButtons();
@@ -4420,8 +4487,8 @@
             });
         }
 
-        $('btn-select-all-visible').addEventListener('click', selectAllVisibleNodes);
-        $('btn-select-none-visible').addEventListener('click', () => {
+        onClick('btn-select-all-visible', selectAllVisibleNodes);
+        onClick('btn-select-none-visible', () => {
             const conv = currentConv();
             if (!conv) return;
             state.defaultSelectionMode = 'none';
@@ -4439,7 +4506,7 @@
             renderExportPreview();
             persistSelectionSnapshot(conv);
         });
-        $('btn-reset-overrides').addEventListener('click', () => {
+        onClick('btn-reset-overrides', () => {
             const conv = currentConv();
             if (!conv) return;
             state.defaultSelectionMode = 'all';
@@ -4453,25 +4520,25 @@
             renderExportPreview();
         });
 
-        $('msg-search').addEventListener('input', (e) => {
+        onEvent('msg-search', 'input', (e) => {
             state.searchQuery = e.target.value || '';
             renderLeftList({ keepListScroll: true });
         });
 
-        $('btn-jump-first').addEventListener('click', () => {
+        onClick('btn-jump-first', () => {
             const conv = currentConv();
             if (!conv) return;
             const { filtered } = getFilteredLeftItems(conv);
             if (filtered.length) selectNode(filtered[0].id);
         });
-        $('btn-jump-last').addEventListener('click', () => {
+        onClick('btn-jump-last', () => {
             const conv = currentConv();
             if (!conv) return;
             const { filtered } = getFilteredLeftItems(conv);
             if (filtered.length) selectNode(filtered[filtered.length - 1].id);
         });
 
-        $('branch-scope-toggle').addEventListener('click', (e) => {
+        onClick('branch-scope-toggle', (e) => {
             const btn = e.target.closest('[data-scope]');
             if (!btn) return;
             const conv = currentConv();
@@ -4484,7 +4551,7 @@
             renderExportPreview();
         });
 
-        $('density-toggle').addEventListener('click', (e) => {
+        onClick('density-toggle', (e) => {
             const btn = e.target.closest('[data-density]');
             if (!btn) return;
             state.density = btn.dataset.density === 'comfortable' ? 'comfortable' : 'compact';
@@ -4493,7 +4560,7 @@
             renderLeftList({ keepListScroll: true });
         });
 
-        $('mark-filter-toggle').addEventListener('click', (e) => {
+        onClick('mark-filter-toggle', (e) => {
             const btn = e.target.closest('[data-mark-filter]');
             if (!btn) return;
             const conv = currentConv();
@@ -4505,26 +4572,27 @@
             renderLeftList({ keepListScroll: true });
         });
 
-        $('btn-toggle-info').addEventListener('click', (e) => { e.stopPropagation(); applyInfoCollapsed(!state.infoCollapsed, true); });
+        onClick('btn-toggle-info', (e) => { e.stopPropagation(); applyInfoCollapsed(!state.infoCollapsed, true); });
 
         document.querySelectorAll('[data-conv-mark]').forEach((btn) => {
             btn.title = `${btn.dataset.convMark === 'starred' ? '会话星标' : btn.dataset.convMark === 'completed' ? '会话完成标记' : '会话删除标记'} · 标记整篇会话（用于总库筛选）`;
             btn.addEventListener('click', (e) => { e.stopPropagation(); toggleConversationMark(currentConv(), btn.dataset.convMark); });
         });
 
-        $('view-mode-toggle').addEventListener('click', (e) => {
+        onClick('view-mode-toggle', (e) => {
             const btn = e.target.closest('[data-view-mode]');
             if (!btn) return;
             switchViewMode(btn.dataset.viewMode === 'stream' ? 'stream' : 'detail');
         });
 
-        $('btn-reading-width').addEventListener('click', () => {
+        onClick('btn-reading-width', () => {
             state.readingFullWidth = !state.readingFullWidth;
             applyReadingWidth(true);
         });
 
         // Reading width symmetric handles (delegated because detail/stream containers re-render)
         const readingPaneEl = $('reading-pane');
+        if (readingPaneEl) {
         readingPaneEl.addEventListener('pointerdown', (e) => {
             const handle = e.target.closest('.reading-width-handle');
             if (!handle || e.button !== 0) return;
@@ -4565,12 +4633,13 @@
             state.readingFullWidth = false;
             applyReadingWidth(true);
         });
+        }
 
         const titleInput = $('conv-title-input');
         const titleText = $('conv-title-text');
         const startTitleEdit = () => {
             const conv = currentConv();
-            if (!conv || state.titleEditing) return;
+            if (!conv || state.titleEditing || !titleInput || !titleText) return;
             state.titleEditing = true;
             titleInput.value = conv.title || '';
             titleText.hidden = true;
@@ -4578,7 +4647,7 @@
             try { titleInput.focus(); titleInput.select(); } catch (_) {}
         };
         const finishTitleEdit = (commit) => {
-            if (!state.titleEditing) return;
+            if (!state.titleEditing || !titleInput || !titleText) return;
             state.titleEditing = false;
             const conv = currentConv();
             const next = titleInput.value.trim();
@@ -4590,15 +4659,16 @@
                 if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
             } else titleText.textContent = next || titleText.textContent;
         };
-        $('btn-rename-title').addEventListener('click', (e) => { e.stopPropagation(); startTitleEdit(); });
-        titleText.addEventListener('dblclick', (e) => { e.preventDefault(); e.stopPropagation(); startTitleEdit(); });
+        onClick('btn-rename-title', (e) => { e.stopPropagation(); startTitleEdit(); });
+        if (titleText) titleText.addEventListener('dblclick', (e) => { e.preventDefault(); e.stopPropagation(); startTitleEdit(); });
+        if (titleInput) {
         titleInput.addEventListener('click', (e) => e.stopPropagation());
         titleInput.addEventListener('input', (e) => {
             const conv = currentConv();
             if (!conv) return;
             if (e.target.value.trim()) {
                 conv.title = e.target.value.trim();
-                titleText.textContent = conv.title;
+                if (titleText) titleText.textContent = conv.title;
                 renderConvSelectorOptions();
             }
         });
@@ -4608,6 +4678,7 @@
         });
         titleInput.addEventListener('change', () => finishTitleEdit(true));
         titleInput.addEventListener('blur', () => finishTitleEdit(true));
+        }
         const titleRow = document.querySelector('#info-card .info-title-row');
         if (titleRow) {
             titleRow.title = '点击收起 / 展开信息卡';
@@ -4619,11 +4690,13 @@
 
         // Column width drag
         const resizer = $('col-resizer');
-        resizer.addEventListener('pointerdown', (e) => {
+        if (resizer) resizer.addEventListener('pointerdown', (e) => {
             if (e.button !== 0) return;
+            const leftCol = $('left-col');
+            if (!leftCol) return;
             e.preventDefault();
             const startX = e.clientX;
-            const startW = $('left-col').getBoundingClientRect().width || state.leftWidth;
+            const startW = leftCol.getBoundingClientRect().width || state.leftWidth;
             resizer.classList.add('dragging');
             try { resizer.setPointerCapture(e.pointerId); } catch (_) {}
             const onMove = (ev) => applyLeftWidth(startW + (ev.clientX - startX));

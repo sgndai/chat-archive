@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.0.0
+// @version      1.1.0
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -40,10 +40,11 @@
 
     const LS_KEYS = {
         includeAssets: 'chatArchive.includeAssets',
+        includeOtherFiles: 'chatArchive.includeOtherFiles.v1',
+        dockMode: 'chatArchive.dockMode.v1',
         viewerUrl: 'chatArchive.viewerUrl',
         workspaceType: 'chatArchive.workspaceType',
-        workspaceId: 'chatArchive.workspaceId',
-        floatPos: 'chatArchive.floatPos.v1'
+        workspaceId: 'chatArchive.workspaceId'
     };
 
     const TEXT_EXTENSIONS = new Set([
@@ -222,6 +223,27 @@
             remote_url: job.url || '',
             message_refs: normalizeRefs(job.messageRefs || job.messageRef)
         };
+    }
+
+    function buildSkippedAssetRecord(job) {
+        return { ...buildPendingAssetRecord(job), status: 'skipped' };
+    }
+
+    function isImageAssetJob(job) {
+        if (!job) return false;
+        if (job.isImage) return true;
+        const mime = String(job.mime || job.mimeType || '').toLowerCase();
+        if (mime.startsWith('image/')) return true;
+        const fn = String(job.filename || job.url || '').split('?')[0].toLowerCase();
+        return /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/.test(fn);
+    }
+
+    function resolveAssetMode(opts = {}, fallback = 'images') {
+        const m = opts.assetMode;
+        if (m === 'all' || m === 'images' || m === 'none') return m;
+        if (opts.includeAssets === true) return 'all';
+        if (opts.includeAssets === false) return 'none';
+        return fallback;
     }
 
     class AssetStore {
@@ -635,7 +657,7 @@
         return out;
     }
 
-    function planGeminiAssetJobs(allTurnsOldestFirst, includeAssets, originBase = 'https://gemini.google.com', warnings = null) {
+    function planGeminiAssetJobs(allTurnsOldestFirst, modeOrBool = true, originBase = 'https://gemini.google.com', warnings = null) {
         const rawJobs = [];
         for (const T of allTurnsOldestFirst || []) {
             const responseId = T?.[0]?.[1];
@@ -661,6 +683,7 @@
                 for (const r of normalizeRefs(job.messageRef || job.messageRefs)) uniquePush(prev.messageRefs, r);
                 if (prev.filename === 'attachment' && job.filename && job.filename !== 'attachment') prev.filename = job.filename;
                 if ((!prev.mime || prev.mime === 'application/octet-stream') && job.mime) prev.mime = job.mime;
+                if (job.isImage) prev.isImage = true;
             } else {
                 byUrl.set(job.url, {
                     kind: 'url',
@@ -674,16 +697,30 @@
             }
         }
 
-        const jobs = [];
-        const pendingAssets = {};
+        const allJobs = [];
         let seq = 0;
         for (const job of byUrl.values()) {
             seq += 1;
             job.assetId = `asset_${String(seq).padStart(4, '0')}`;
-            jobs.push(job);
-            if (includeAssets) pendingAssets[job.assetId] = buildPendingAssetRecord(job);
+            job.isImage = isImageAssetJob(job);
+            allJobs.push(job);
         }
-        return { jobs: includeAssets ? jobs : [], pendingAssets };
+
+        if (modeOrBool === false) return { jobs: [], pendingAssets: {}, allJobs };
+
+        const mode = typeof modeOrBool === 'string' && ['all', 'images', 'none'].includes(modeOrBool) ? modeOrBool : 'all';
+        const jobs = [];
+        const pendingAssets = {};
+        for (const job of allJobs) {
+            const runThis = mode === 'all' || (mode === 'images' && job.isImage);
+            if (runThis) {
+                jobs.push(job);
+                pendingAssets[job.assetId] = buildPendingAssetRecord(job);
+            } else {
+                pendingAssets[job.assetId] = buildSkippedAssetRecord(job);
+            }
+        }
+        return { jobs, pendingAssets, allJobs };
     }
 
     function isGenericGeminiTitle(text) {
@@ -720,6 +757,163 @@
         const nx = Number.isFinite(x) ? x : maxX;
         const ny = Number.isFinite(y) ? y : maxY;
         return { x: Math.min(maxX, Math.max(margin, Math.round(nx))), y: Math.min(maxY, Math.max(margin, Math.round(ny))) };
+    }
+
+    const DOCK_MODES = ['composer-right', 'composer-left', 'screen-right'];
+    const EAR_WIDTH = 34;
+    const EAR_HEIGHT = 34;
+
+    function computeDockLayout(opts = {}) {
+        const requested = DOCK_MODES.includes(opts.dockMode) ? opts.dockMode : 'composer-right';
+        const vw = Number.isFinite(opts.vw) && opts.vw > 0 ? opts.vw : 1280;
+        const vh = Number.isFinite(opts.vh) && opts.vh > 0 ? opts.vh : 800;
+        const rightLimit = Number.isFinite(opts.rightLimit) ? opts.rightLimit : vw - 8;
+        const leftLimit = Number.isFinite(opts.leftLimit) ? opts.leftLimit : 0;
+        const anchor = opts.anchor || null;
+        const fr = anchor && anchor.formRect;
+        let effective = requested;
+
+        if (requested === 'composer-right') {
+            if (!fr || (rightLimit - fr.right) < 26) effective = 'screen-right';
+        } else if (requested === 'composer-left') {
+            if (!fr || (fr.left - leftLimit) < 26) effective = 'screen-right';
+        }
+
+        if (effective === 'screen-right') {
+            const top = Math.max(8, Math.round(vh - 136 - EAR_HEIGHT));
+            return {
+                effectiveMode: effective,
+                left: Math.round(vw) - EAR_WIDTH,
+                top,
+                width: EAR_WIDTH,
+                height: EAR_HEIGHT,
+                radiusSide: 'left',
+                idleTransform: 'translateX(14px)',
+                panelDir: 'left',
+                panelVdir: 'above'
+            };
+        }
+
+        const anchorY = Number.isFinite(anchor.anchorY) ? anchor.anchorY : (fr.bottom - 24);
+        const top = Math.min(Math.max(8, Math.round(anchorY - EAR_HEIGHT / 2)), Math.max(8, Math.round(vh) - EAR_HEIGHT - 8));
+        if (effective === 'composer-left') {
+            const left = Math.round(fr.left) - EAR_WIDTH;
+            return {
+                effectiveMode: effective,
+                left,
+                top,
+                width: EAR_WIDTH,
+                height: EAR_HEIGHT,
+                radiusSide: 'left',
+                idleTransform: 'translateX(13px)',
+                panelDir: 'left',
+                panelVdir: 'above'
+            };
+        }
+
+        const left = Math.round(fr.right);
+        const panelDir = (vw - left >= 228) ? 'right' : 'left';
+        return {
+            effectiveMode: effective,
+            left,
+            top,
+            width: EAR_WIDTH,
+            height: EAR_HEIGHT,
+            radiusSide: 'right',
+            idleTransform: 'translateX(-13px)',
+            panelDir,
+            panelVdir: 'above'
+        };
+    }
+
+    function findVisibleComposerAnchor(doc, platform = 'gemini') {
+        if (!doc || !doc.querySelectorAll) return null;
+        const view = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+        const vw = (view && view.innerWidth) || 1280;
+        const isShown = (el, minW = 0, minH = 0) => {
+            if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+            if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+            if (view && typeof view.getComputedStyle === 'function') {
+                const st = view.getComputedStyle(el);
+                if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+            }
+            const r = el.getBoundingClientRect();
+            return r.width >= minW && r.height >= minH;
+        };
+        const rectOf = (el) => {
+            const r = el.getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+        };
+        const firstShown = (root, sel, minW = 0, minH = 0) => {
+            if (!root || !root.querySelectorAll) return null;
+            for (const el of root.querySelectorAll(sel)) if (isShown(el, minW, minH)) return el;
+            return null;
+        };
+        const pickAnchorButton = (el, selectors) => {
+            for (const sel of selectors) {
+                const b = firstShown(el, sel, 1, 1);
+                if (b) return b;
+            }
+            if (el.parentElement) {
+                for (const sel of selectors) {
+                    const b = firstShown(el.parentElement, sel, 1, 1);
+                    if (b) return b;
+                }
+            }
+            return null;
+        };
+
+        if (platform === 'chatgpt') {
+            const mains = Array.from(doc.querySelectorAll('main')).filter((m) => isShown(m, 200, 100));
+            for (const main of mains) {
+                let form = null;
+                for (const f of main.querySelectorAll('form')) {
+                    if (!isShown(f, 200, 32)) continue;
+                    if (f.matches?.('#prompt-textarea, [contenteditable="true"]') || firstShown(f, '#prompt-textarea, [data-testid="send-button"], [data-testid="stop-button"], [contenteditable="true"]', 1, 1)) {
+                        form = f;
+                        break;
+                    }
+                }
+                if (!form) continue;
+                const btn = pickAnchorButton(form, ['[data-testid="send-button"]', '[data-testid="stop-button"]', 'button[type="submit"]']);
+                const fr = rectOf(form);
+                const bRect = btn ? btn.getBoundingClientRect() : null;
+                const mr = main.getBoundingClientRect();
+                return {
+                    el: form,
+                    containerEl: main,
+                    formRect: fr,
+                    anchorY: bRect ? (bRect.top + bRect.height / 2) : (fr.bottom - 24),
+                    rightLimit: Math.min(mr.right - 4, vw - 8),
+                    leftLimit: mr.left
+                };
+            }
+            return null;
+        }
+
+        const selectors = [
+            '[data-chat-composer-dock] form',
+            'bard-sidenav-content form',
+            'input-container, .input-area-container'
+        ];
+        for (const sel of selectors) {
+            const el = firstShown(doc, sel, 200, 32);
+            if (!el) continue;
+            const btn = pickAnchorButton(el, ['[data-test-id="send-button"]', 'button[type="submit"]', '[data-test-id="bard-mode-menu-button"]']);
+            const fr = rectOf(el);
+            const bRect = btn ? btn.getBoundingClientRect() : null;
+            const col = el.closest('[data-testid="chat-split-transcript-column"], bard-sidenav-content, main');
+            const cr = col && isShown(col, 1, 1) ? col.getBoundingClientRect() : null;
+            return {
+                el,
+                containerEl: col || el,
+                formRect: fr,
+                anchorY: bRect ? (bRect.top + bRect.height / 2) : (fr.bottom - 24),
+                rightLimit: cr ? Math.min(cr.right - 4, vw - 8) : (vw - 8),
+                leftLimit: cr ? cr.left : 0
+            };
+        }
+        return null;
     }
 
     function makeAbortError(message = '采集已取消') {
@@ -933,12 +1127,16 @@
             try { localStorage.setItem(key, value); } catch (_) {}
         }
 
+        const savedDockMode = gmGetPref(LS_KEYS.dockMode, 'composer-right');
+        const savedOtherFiles = gmGetPref(LS_KEYS.includeOtherFiles, false);
         const State = {
             platform: location.hostname.includes('gemini.google.com') ? 'gemini' : 'chatgpt',
             chatgptAccessToken: null,
             isPanelPinned: false,
             panelInjected: false,
-            includeAssets: localStorage.getItem(LS_KEYS.includeAssets) !== 'false',
+            includeAssets: savedOtherFiles === true || savedOtherFiles === 'true',
+            includeOtherFiles: savedOtherFiles === true || savedOtherFiles === 'true',
+            dockMode: DOCK_MODES.includes(savedDockMode) ? savedDockMode : 'composer-right',
             viewerUrl: gmGetPref(LS_KEYS.viewerUrl, DEFAULT_VIEWER_URL),
             workspaceType: localStorage.getItem(LS_KEYS.workspaceType) || 'personal',
             workspaceId: localStorage.getItem(LS_KEYS.workspaceId) || '',
@@ -1735,15 +1933,47 @@
             return buildGeminiArchiveObject(rawPages, allTurnsOldestFirst, loc, warnings, assetStore.assets);
         }
 
-        async function collectGeminiTextArchive({ includeAssets = true, signal = null } = {}, progress = () => {}) {
+        async function collectGeminiTextArchive({ assetMode, includeAssets, signal = null } = {}, progress = () => {}) {
+            const mode = resolveAssetMode({ assetMode, includeAssets }, 'all');
             const { rawPages, warnings, loc, allTurnsOldestFirst } = await fetchGeminiRawPages({ signal }, progress);
-            const planned = planGeminiAssetJobs(allTurnsOldestFirst, includeAssets, location.origin, warnings);
+            const planned = planGeminiAssetJobs(allTurnsOldestFirst, mode, location.origin, warnings);
             const archive = buildGeminiArchiveObject(rawPages, allTurnsOldestFirst, loc, warnings, planned.pendingAssets);
             progress(`文字数据已读取（${allTurnsOldestFirst.length} 轮）`, 50);
-            return { archive, jobs: planned.jobs };
+            return { archive, jobs: planned.jobs, allJobs: planned.allJobs };
         }
 
-        async function collectChatGPTTextArchive({ includeAssets = true, signal = null } = {}, progress = () => {}) {
+        function buildChatGPTAssetPlan(rawConv, mode) {
+            const { fileTasks, sandboxes, directUrls } = collectChatGPTAssetTasks(rawConv);
+            const rawJobs = [
+                ...fileTasks.map((task) => ({
+                    kind: 'file', task, filename: task.filename || `file_${task.fileId}`, mime: task.mimeType || '',
+                    origin: task.isAssistant ? 'assistant_generated' : 'user_upload', messageRefs: task.messageRefs || [], url: ''
+                })),
+                ...sandboxes.map((task) => ({
+                    kind: 'sandbox', task, filename: task.filename || 'file', mime: '',
+                    origin: task.originType || 'assistant_generated', messageRefs: [task.messageId], url: ''
+                })),
+                ...directUrls.map((task) => ({
+                    kind: 'url', task, url: task.url, filename: task.filename || 'attachment', mime: task.mimeType || '',
+                    origin: task.originType || 'assistant_generated', messageRefs: task.messageRefs || []
+                }))
+            ];
+            const allJobs = rawJobs.map((j, idx) => ({ ...j, assetId: `asset_${String(idx + 1).padStart(4, '0')}`, isImage: isImageAssetJob(j) }));
+            const jobs = [];
+            const pendingAssets = {};
+            for (const job of allJobs) {
+                const runThis = mode === 'all' || (mode === 'images' && job.isImage);
+                if (runThis) {
+                    jobs.push(job);
+                    pendingAssets[job.assetId] = buildPendingAssetRecord(job);
+                } else {
+                    pendingAssets[job.assetId] = buildSkippedAssetRecord(job);
+                }
+            }
+            return { allJobs, jobs, pendingAssets };
+        }
+
+        async function collectChatGPTTextArchive({ assetMode, includeAssets, signal = null } = {}, progress = () => {}) {
             progress('正在获取 ChatGPT 登录凭证...', 2);
             const token = await ChatGPTAuth.ensureAccessToken();
             if (signal && signal.aborted) throw makeAbortError();
@@ -1762,31 +1992,9 @@
             if (!resp.ok) throw new Error(`获取 ChatGPT 会话失败: HTTP ${resp.status}`);
             const rawConv = await resp.json();
             const warnings = [];
-            const jobs = [];
-            const pendingAssets = {};
-
-            if (includeAssets) {
-                const { fileTasks, sandboxes, directUrls } = collectChatGPTAssetTasks(rawConv);
-                const rawJobs = [
-                    ...fileTasks.map((task) => ({
-                        kind: 'file', task, filename: task.filename || `file_${task.fileId}`, mime: task.mimeType || '',
-                        origin: task.isAssistant ? 'assistant_generated' : 'user_upload', messageRefs: task.messageRefs || [], url: ''
-                    })),
-                    ...sandboxes.map((task) => ({
-                        kind: 'sandbox', task, filename: task.filename || 'file', mime: '',
-                        origin: task.originType || 'assistant_generated', messageRefs: [task.messageId], url: ''
-                    })),
-                    ...directUrls.map((task) => ({
-                        kind: 'url', task, url: task.url, filename: task.filename || 'attachment', mime: '',
-                        origin: task.originType || 'assistant_generated', messageRefs: task.messageRefs || []
-                    }))
-                ];
-                rawJobs.forEach((j, idx) => {
-                    j.assetId = `asset_${String(idx + 1).padStart(4, '0')}`;
-                    jobs.push(j);
-                    pendingAssets[j.assetId] = buildPendingAssetRecord(j);
-                });
-            }
+            const mode = resolveAssetMode({ assetMode, includeAssets }, 'all');
+            const planned = buildChatGPTAssetPlan(rawConv, mode);
+            const { jobs, pendingAssets } = planned;
             progress('会话文字数据已读取', 50);
             const archive = {
                 archive_format: 'conversation-archive',
@@ -1804,7 +2012,7 @@
                 realtime_patches: [],
                 assets: pendingAssets
             };
-            return { archive, jobs, ctx: { conversationId, authHeaders, token } };
+            return { archive, jobs, allJobs: planned.allJobs, ctx: { conversationId, authHeaders, token } };
         }
 
         async function runTwoStageAssetJob(job, ctx, signal) {
@@ -1837,19 +2045,34 @@
             }
         }
 
-        async function buildCurrentArchive({ includeAssets = State.includeAssets, signal = null } = {}, progress = () => {}) {
+        async function buildCurrentArchive({ assetMode, includeAssets, signal = null } = {}, progress = () => {}) {
+            const mode = resolveAssetMode({ assetMode, includeAssets }, State.includeOtherFiles ? 'all' : 'images');
             progress('开始读取会话数据...', 1);
-            const archive = State.platform === 'gemini'
-                ? await collectGeminiArchive({ includeAssets, signal }, progress)
-                : await collectChatGPTArchive({ includeAssets, signal }, progress);
+            const res = State.platform === 'gemini'
+                ? await collectGeminiTextArchive({ assetMode: mode, signal }, progress)
+                : await collectChatGPTTextArchive({ assetMode: mode, signal }, progress);
+            if (signal && signal.aborted) throw makeAbortError();
+            const jobs = res.jobs || [];
+            if (jobs.length) {
+                let done = 0;
+                progress(`正在下载对话附件 (0/${jobs.length})…`, 55);
+                await mapWithConcurrency(jobs, CONCURRENCY, async (job) => {
+                    const record = await runTwoStageAssetJob(job, res.ctx || {}, signal);
+                    if (record) res.archive.assets[job.assetId] = record;
+                    if (!(signal && signal.aborted)) {
+                        done += 1;
+                        progress(`正在下载对话附件 (${done}/${jobs.length})…`, jobs.length ? Math.round(55 + (done / jobs.length) * 43) : 98);
+                    }
+                }, signal);
+            }
             if (signal && signal.aborted) throw makeAbortError();
             progress('归档数据已生成', 100);
-            return archive;
+            return res.archive;
         }
 
-        // ----- Shadow DOM floating ball UI (free X/Y drag, click-only toggle) -----
+        // ----- Docked edge bookmark ear UI (hover slide-out, pin on click) -----
 
-        const collapseIcon = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6l2.1 2.1M5.6 18.4l2.1-2.1m8.6-8.6l2.1-2.1"/><circle cx="12" cy="12" r="3.2"/></svg>';
+        const archiveBoxIcon = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></svg>';
 
         const SHADOW_CSS = `
             :host {
@@ -1860,6 +2083,7 @@
                 --ca-bg: #f7f6f2; --ca-panel: #ffffff; --ca-text: #23262b; --ca-muted: #5c6270;
                 --ca-border: #e1dfd8; --ca-input-bg: #ffffff; --ca-sub-bg: #f3f2ee; --ca-status-bg: #f5f4f0;
                 --ca-error-text: #b42318; --ca-error-bg: rgba(217, 45, 32, 0.09);
+                --ca-ear-bg: rgba(244, 245, 248, 0.95); --ca-ear-border: rgba(0, 0, 0, 0.12); --ca-ear-fg: #4b5563;
             }
             :host(.ca-gemini) { --ca-accent: #1a73e8; --ca-accent-hover: #1559b8; }
             :host(.ca-dark) {
@@ -1867,116 +2091,183 @@
                 --ca-bg: #222327; --ca-panel: #2a2b30; --ca-text: #e9e7e2; --ca-muted: #a5a29a;
                 --ca-border: #3b3d44; --ca-input-bg: #1d1e22; --ca-sub-bg: #303138; --ca-status-bg: #1e1f24;
                 --ca-error-text: #f39a90; --ca-error-bg: rgba(240, 95, 82, 0.14);
+                --ca-ear-bg: rgba(38, 40, 45, 0.9); --ca-ear-border: rgba(255, 255, 255, 0.11); --ca-ear-fg: #d4d6dc;
             }
             :host(.ca-dark.ca-gemini) { --ca-accent: #669df6; --ca-accent-hover: #82b2f8; }
             *, *::before, *::after { box-sizing: border-box; }
             [hidden] { display: none !important; }
             .ca-wrap { position: relative; width: 34px; height: 34px; overflow: visible; }
+            .ca-ear-clip { position: relative; width: 34px; height: 34px; overflow: hidden; }
             #chat-archive-toggle {
-                position: relative; width: 34px; height: 34px; padding: 0; border-radius: 50%;
-                background: var(--ca-bg); color: var(--ca-accent);
-                border: 1.5px solid var(--ca-accent); opacity: 0.45;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.22);
+                position: absolute; top: 1px; left: 0; width: 32px; height: 32px; padding: 0;
+                border-radius: 0 9px 9px 0; background: var(--ca-ear-bg); color: var(--ca-ear-fg);
+                border: 1px solid var(--ca-ear-border); border-left: none;
+                opacity: 0.52; transform: translateX(-13px);
+                box-shadow: 0 1px 4px rgba(0,0,0,0.10);
                 display: flex; align-items: center; justify-content: center;
-                cursor: grab; user-select: none; touch-action: none; z-index: 2;
-                transition: opacity 0.2s ease, background 0.15s ease, color 0.15s ease;
+                cursor: pointer; user-select: none; z-index: 2;
+                transition: transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1), background 0.15s ease;
             }
+            :host([data-dock-mode="composer-left"]) #chat-archive-toggle,
+            :host([data-dock-mode="screen-right"]) #chat-archive-toggle {
+                border-radius: 9px 0 0 9px; border-left: 1px solid var(--ca-ear-border); border-right: none;
+            }
+            :host([data-dock-mode="composer-left"]) #chat-archive-toggle { transform: translateX(13px); }
+            :host([data-dock-mode="screen-right"]) #chat-archive-toggle { transform: translateX(14px); }
             :host(:hover) #chat-archive-toggle,
             :host(.chat-archive-open) #chat-archive-toggle,
-            :host(.ca-dragging) #chat-archive-toggle,
-            :host(.ca-collecting) #chat-archive-toggle { opacity: 1; }
-            #chat-archive-toggle:active { cursor: grabbing; }
-            :host(.chat-archive-open) #chat-archive-toggle { color: #ffffff; background: var(--ca-accent); }
+            :host(.ca-collecting) #chat-archive-toggle { transform: translateX(0); opacity: 1; }
             :host(.ca-collecting) #chat-archive-toggle::after {
-                content: ''; position: absolute; inset: -6px; border-radius: 50%;
-                border: 2px solid transparent; border-top-color: var(--ca-accent); border-right-color: var(--ca-accent);
+                content: ''; position: absolute; inset: 2px; border-radius: 50%;
+                border: 1.5px solid transparent; border-top-color: var(--ca-ear-fg);
                 animation: ca-spin 1s linear infinite; pointer-events: none;
             }
             @keyframes ca-spin { to { transform: rotate(360deg); } }
+            :host(.chat-archive-open) .ca-wrap::before {
+                content: ''; position: absolute; bottom: 100%; left: -24px; right: -24px; height: 10px;
+                background: transparent; pointer-events: auto;
+            }
             #chat-archive-panel {
-                display: none; position: absolute; width: 268px;
+                display: none; position: absolute; width: 212px;
                 max-height: calc(100vh - 20px); overflow-y: auto;
                 background: var(--ca-panel); color: var(--ca-text);
-                border: 1px solid var(--ca-border); border-radius: 11px; padding: 12px;
-                box-shadow: 0 10px 28px rgba(0,0,0,0.28); z-index: 1;
+                border: 1px solid var(--ca-border); border-radius: 10px; padding: 6px 8px;
+                box-shadow: 0 8px 24px rgba(0,0,0,0.24); z-index: 3;
             }
             :host(.chat-archive-open) #chat-archive-panel { display: block; }
-            #chat-archive-panel[data-dir="left"] { right: calc(100% + 10px); left: auto; }
-            #chat-archive-panel[data-dir="right"] { left: calc(100% + 10px); right: auto; }
-            #chat-archive-panel[data-vdir="above"] { bottom: calc(100% + 10px); top: auto; }
-            #chat-archive-panel[data-vdir="below"] { top: calc(100% + 10px); bottom: auto; }
-            .ca-title { font-size: 13px; font-weight: 700; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
-            .ca-main-btn { display: block; width: 100%; border: none; border-radius: 7px; padding: 8px 10px; font-size: 12px; font-weight: 600; cursor: pointer; margin-bottom: 6px; text-align: left; }
+            #chat-archive-panel[data-dir="left"] { right: 0; left: auto; }
+            #chat-archive-panel[data-dir="right"] { left: 0; right: auto; }
+            #chat-archive-panel[data-vdir="above"] { bottom: calc(100% + 8px); top: auto; }
+            #chat-archive-panel[data-vdir="below"] { top: calc(100% + 8px); bottom: auto; }
+            .ca-row-main { display: flex; align-items: center; gap: 6px; height: 30px; }
+            .ca-row-tools { display: flex; align-items: center; gap: 6px; height: 28px; margin-top: 6px; }
+            .ca-main-btn {
+                display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+                min-width: 0; height: 30px; border: none; border-radius: 6px; padding: 0 6px;
+                font-size: 12px; font-weight: 600; cursor: pointer; line-height: 1; white-space: nowrap;
+            }
+            .ca-row-main .ca-main-btn { flex: 1; }
             .ca-main-btn:disabled { opacity: 0.6; cursor: wait; }
+            .ca-btn-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
             .ca-btn-primary { background: var(--ca-accent); color: #ffffff; }
             .ca-btn-primary:not(:disabled):hover { background: var(--ca-accent-hover); }
-            .ca-btn-primary.ca-ready-btn { box-shadow: 0 0 0 3px var(--ca-border), 0 0 0 4px var(--ca-accent); font-weight: 700; }
+            .ca-btn-primary.ca-ready-btn { box-shadow: 0 0 0 2px var(--ca-border); }
             .ca-btn-secondary { background: var(--ca-sub-bg); color: var(--ca-text); border: 1px solid var(--ca-border); }
-            .ca-btn-cancel { background: var(--ca-error-bg); color: var(--ca-error-text); border: 1px solid transparent; text-align: center; }
-            .ca-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; margin: 8px 0; gap: 6px; }
-            .ca-label { font-size: 12px; color: var(--ca-muted); margin-top: 6px; display: block; }
-            .ca-input { width: 100%; font-size: 11px; padding: 5px 6px; border: 1px solid var(--ca-border); border-radius: 5px; margin-top: 3px; background: var(--ca-input-bg); color: var(--ca-text); }
-            .ca-status { margin-top: 8px; font-size: 11px; color: var(--ca-muted); background: var(--ca-status-bg); border-radius: 5px; padding: 6px; min-height: 26px; line-height: 1.4; word-break: break-word; }
+            .ca-tool-btn {
+                display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+                height: 28px; padding: 0 8px; border: 1px solid var(--ca-border); border-radius: 6px;
+                background: var(--ca-sub-bg); color: var(--ca-text); font-size: 11.5px; font-weight: 500; cursor: pointer; flex-shrink: 0;
+            }
+            .ca-inline-toggle { flex: 1; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ca-text); cursor: pointer; white-space: nowrap; user-select: none; }
+            .ca-inline-toggle input { width: 13px; height: 13px; margin: 0; flex-shrink: 0; }
+            .ca-icon-btn {
+                width: 28px; height: 28px; flex: 0 0 28px; padding: 0;
+                display: inline-flex; align-items: center; justify-content: center;
+                border: 1px solid var(--ca-border); border-radius: 6px;
+                background: transparent; color: var(--ca-muted); cursor: pointer;
+            }
+            .ca-icon-btn:hover, .ca-icon-btn.active { color: var(--ca-text); background: var(--ca-sub-bg); }
+            .ca-btn-cancel { width: 100%; height: 24px; margin-top: 4px; font-size: 11px; background: var(--ca-error-bg); color: var(--ca-error-text); }
+            .ca-status-wrap { margin-top: 6px; }
+            .ca-status { font-size: 11px; color: var(--ca-muted); background: var(--ca-status-bg); border-radius: 5px; padding: 5px 6px; line-height: 1.4; word-break: break-word; }
             .ca-status.ca-error { color: var(--ca-error-text); background: var(--ca-error-bg); }
-            .ca-progress-track { height: 4px; background: var(--ca-border); border-radius: 3px; margin-top: 5px; overflow: hidden; }
+            .ca-progress-track { height: 3px; background: var(--ca-border); border-radius: 3px; margin-top: 4px; overflow: hidden; }
             .ca-progress-bar { height: 100%; width: 0%; background: var(--ca-accent); transition: width 0.2s ease; }
-            .ca-details { margin-top: 6px; border-top: 1px solid var(--ca-border); padding-top: 8px; }
-            .ca-details summary { cursor: pointer; font-size: 11.5px; color: var(--ca-muted); display: flex; align-items: center; gap: 5px; list-style: none; user-select: none; }
-            .ca-details summary::-webkit-details-marker { display: none; }
-            .ca-details summary:hover { color: var(--ca-text); }
-            .ca-details[open] summary { color: var(--ca-text); }
+            .ca-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; margin: 6px 0; gap: 6px; }
+            .ca-label { font-size: 11.5px; color: var(--ca-muted); margin-top: 4px; display: block; }
+            .ca-input { width: 100%; font-size: 11px; padding: 4px 6px; border: 1px solid var(--ca-border); border-radius: 5px; margin-top: 3px; background: var(--ca-input-bg); color: var(--ca-text); }
+            .ca-details { margin-top: 0; border-top: 0; padding-top: 0; }
+            .ca-details summary { display: none; }
+            .ca-details[open] { margin-top: 6px; border-top: 1px solid var(--ca-border); padding-top: 6px; }
+            .ca-dock-seg { display: flex; gap: 3px; padding: 2px; border: 1px solid var(--ca-border); border-radius: 6px; background: var(--ca-sub-bg); margin-bottom: 6px; }
+            .ca-dock-seg button { flex: 1; height: 22px; border: none; border-radius: 4px; background: transparent; color: var(--ca-muted); font-size: 11px; cursor: pointer; padding: 0; white-space: nowrap; }
+            .ca-dock-seg button.active { background: var(--ca-panel); color: var(--ca-text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
             .ca-field-block { border-top: 1px solid var(--ca-border); padding-top: 4px; margin-top: 4px; }
         `;
 
         let activeHost = null;
         let activeShadowRoot = null;
-        let currentBallPos = null;
         let collectAbortCtrl = null;
         let activeTwoStage = null;
         let pendingReadyArchive = null;
         let pendingReadyFilename = '';
         let hostThemeObserver = null;
+        let dockResizeObserver = null;
+        let dockObservedTargets = [];
+        let dockRafId = 0;
+        let hoverOpenTimer = null;
+        let hoverCloseTimer = null;
+        let statusHideTimer = null;
+        let statusVisibleUntil = 0;
+        let lastStatusIsError = false;
 
-        function readSavedBallPos() {
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 800;
-            const defaultPos = { x: vw - 84, y: vh - 108 };
-            try {
-                const saved = JSON.parse(localStorage.getItem(LS_KEYS.floatPos) || 'null');
-                if (saved && Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))) {
-                    return clampBallPosition(Number(saved.x), Number(saved.y), vw, vh, FLOAT_BALL_SIZE);
-                }
-            } catch (_) {}
-            return clampBallPosition(defaultPos.x, defaultPos.y, vw, vh, FLOAT_BALL_SIZE);
+        function clearUiTimers() {
+            if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
+            if (hoverCloseTimer) { clearTimeout(hoverCloseTimer); hoverCloseTimer = null; }
+            if (statusHideTimer) { clearTimeout(statusHideTimer); statusHideTimer = null; }
+            if (dockRafId) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(dockRafId); else clearTimeout(dockRafId); dockRafId = 0; }
         }
 
-        function applyFloatingPosition(hostEl, pos) {
-            const el = hostEl || activeHost;
-            if (!el) return;
-            const p = clampBallPosition(pos ? pos.x : (currentBallPos ? currentBallPos.x : 0), pos ? pos.y : (currentBallPos ? currentBallPos.y : 0), window.innerWidth, window.innerHeight, FLOAT_BALL_SIZE);
-            currentBallPos = p;
-            el.style.left = p.x + 'px';
-            el.style.top = p.y + 'px';
-            if (activeShadowRoot) {
-                const panelEl = activeShadowRoot.querySelector('#chat-archive-panel');
-                if (panelEl) {
-                    panelEl.dataset.dir = p.x > window.innerWidth / 2 ? 'left' : 'right';
-                    panelEl.dataset.vdir = p.y > window.innerHeight / 2 ? 'above' : 'below';
-                }
+        function refreshDockPosition() {
+            if (!activeHost || !activeHost.isConnected || !document.body) return;
+            const vw = window.innerWidth || 1280;
+            const vh = window.innerHeight || 800;
+            const anchor = State.dockMode === 'screen-right' ? null : findVisibleComposerAnchor(document, State.platform);
+            const layout = computeDockLayout({
+                dockMode: State.dockMode,
+                anchor,
+                rightLimit: anchor ? anchor.rightLimit : (vw - 8),
+                leftLimit: anchor ? anchor.leftLimit : 0,
+                vw, vh
+            });
+            activeHost.dataset.dockMode = layout.effectiveMode;
+            activeHost.dataset.dockRadius = layout.radiusSide;
+            activeHost.style.left = layout.left + 'px';
+            activeHost.style.top = layout.top + 'px';
+            activeHost.style.right = layout.effectiveMode === 'screen-right' ? '0px' : 'auto';
+            const panelEl = activeShadowRoot && activeShadowRoot.querySelector('#chat-archive-panel');
+            if (panelEl) {
+                panelEl.dataset.dir = layout.panelDir;
+                panelEl.dataset.vdir = layout.panelVdir;
+            }
+            const nextTargets = anchor ? [document.documentElement, anchor.el, anchor.containerEl].filter(Boolean) : [document.documentElement];
+            if (dockResizeObserver && (nextTargets.length !== dockObservedTargets.length || nextTargets.some((t, i) => t !== dockObservedTargets[i]))) {
+                dockResizeObserver.disconnect();
+                for (const t of nextTargets) dockResizeObserver.observe(t);
+                dockObservedTargets = nextTargets;
             }
         }
 
-        function saveFloatingPosition() {
-            if (!currentBallPos) return;
-            try { localStorage.setItem(LS_KEYS.floatPos, JSON.stringify({ x: currentBallPos.x, y: currentBallPos.y })); } catch (_) {}
+        function scheduleDockPosition() {
+            if (dockRafId || !activeHost || !activeHost.isConnected || !document.body) return;
+            if (typeof requestAnimationFrame === 'function') dockRafId = requestAnimationFrame(() => { dockRafId = 0; refreshDockPosition(); });
+            else dockRafId = setTimeout(() => { dockRafId = 0; refreshDockPosition(); }, 16);
         }
 
-        function setPanelOpen(open) {
+        function setPanelOpen(open, opts = {}) {
             if (!activeHost) return;
             const next = Boolean(open);
-            State.isPanelPinned = next;
+            if (opts.pinned === true) State.isPanelPinned = true;
+            else if (opts.pinned === false) State.isPanelPinned = false;
             activeHost.classList.toggle('chat-archive-open', next);
-            applyFloatingPosition(activeHost, currentBallPos);
+            if (!next && hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
+            if (next) refreshDockPosition();
+        }
+
+        function canAutoClosePanel() {
+            if (State.isPanelPinned) return false;
+            if (collectAbortCtrl || pendingReadyArchive) return false;
+            const ae = activeShadowRoot && activeShadowRoot.activeElement;
+            if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return false;
+            return true;
+        }
+
+        function updateStatusWrapVisibility() {
+            if (!activeShadowRoot) return;
+            const wrap = activeShadowRoot.querySelector('.ca-status-wrap');
+            if (!wrap) return;
+            const show = Boolean(collectAbortCtrl) || Boolean(pendingReadyArchive) || lastStatusIsError || Date.now() < statusVisibleUntil;
+            wrap.hidden = !show;
         }
 
         function setPanelStatus(text, isError = false, percent = null) {
@@ -1984,11 +2275,20 @@
             if (!root) return;
             const st = root.querySelector('[data-role="status"]');
             const bar = root.querySelector('[data-role="progress-bar"]');
+            lastStatusIsError = Boolean(isError);
+            statusVisibleUntil = Date.now() + 3500;
             if (st) {
                 st.textContent = text;
                 st.classList.toggle('ca-error', Boolean(isError));
             }
             if (bar && Number.isFinite(percent)) bar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+            if (statusHideTimer) clearTimeout(statusHideTimer);
+            statusHideTimer = setTimeout(() => {
+                statusHideTimer = null;
+                if (!lastStatusIsError) statusVisibleUntil = 0;
+                updateStatusWrapVisibility();
+            }, 3600);
+            updateStatusWrapVisibility();
         }
 
         function syncCollectButtons() {
@@ -2001,13 +2301,18 @@
 
             const busy = Boolean(collectAbortCtrl);
             activeHost.classList.toggle('ca-collecting', busy);
+            const setLabel = (txt) => {
+                const lbl = previewBtn.querySelector('.ca-btn-label');
+                if (lbl) lbl.textContent = txt; else previewBtn.textContent = txt;
+            };
             if (busy) {
                 previewBtn.disabled = true;
                 downloadBtn.disabled = true;
                 if (previewTextBtn) { previewTextBtn.hidden = false; previewTextBtn.disabled = true; }
-                previewBtn.textContent = '正在本页采集…';
+                setLabel('正在采集…');
                 previewBtn.classList.remove('ca-ready-btn');
                 cancelBtn.hidden = false;
+                updateStatusWrapVisibility();
                 return;
             }
             previewBtn.disabled = false;
@@ -2015,12 +2320,13 @@
             cancelBtn.hidden = true;
             if (previewTextBtn) { previewTextBtn.hidden = Boolean(pendingReadyArchive); previewTextBtn.disabled = Boolean(pendingReadyArchive); }
             if (pendingReadyArchive) {
-                previewBtn.textContent = '打开工作台查看';
+                setLabel('打开工作台查看');
                 previewBtn.classList.add('ca-ready-btn');
             } else {
-                previewBtn.textContent = '预览与拆解';
+                setLabel('预览对话');
                 previewBtn.classList.remove('ca-ready-btn');
             }
+            updateStatusWrapVisibility();
         }
 
         function resolveViewerTarget() {
@@ -2101,7 +2407,7 @@
 
         function onPreviewClicked(opts = {}) {
             if (collectAbortCtrl) return;
-            const effectiveIncludeAssets = typeof opts.forceIncludeAssets === 'boolean' ? opts.forceIncludeAssets : Boolean(State.includeAssets);
+            const assetMode = opts.assetMode || (typeof opts.forceIncludeAssets === 'boolean' ? (opts.forceIncludeAssets ? 'all' : 'none') : (State.includeOtherFiles ? 'all' : 'images'));
             const target = resolveViewerTarget();
             if (target.error) { setPanelStatus(target.error, true); return; }
             const openerWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -2143,7 +2449,7 @@
                 (async () => {
                     try {
                         const archive = await buildCurrentArchive(
-                            { includeAssets: effectiveIncludeAssets, signal: ctrl.signal },
+                            { assetMode, signal: ctrl.signal },
                             (text, pct) => setPanelStatus(text, false, pct)
                         );
                         if (ctrl.signal.aborted) throw makeAbortError();
@@ -2163,10 +2469,9 @@
             (async () => {
                 let flushTimer = null;
                 try {
-                    const includeAssets = effectiveIncludeAssets;
-                    const { archive, jobs, ctx: chatCtx } = State.platform === 'gemini'
-                        ? await collectGeminiTextArchive({ includeAssets, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct))
-                        : await collectChatGPTTextArchive({ includeAssets, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct));
+                    const { archive, jobs, allJobs, ctx: chatCtx } = State.platform === 'gemini'
+                        ? await collectGeminiTextArchive({ assetMode, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct))
+                        : await collectChatGPTTextArchive({ assetMode, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct));
                     if (ctrl.signal.aborted) throw makeAbortError();
 
                     const filename = makeDefaultFilename(archive);
@@ -2178,7 +2483,7 @@
                         return;
                     }
                     try { viewerWin.focus(); } catch (_) {}
-                    activeTwoStage = { sessionId, viewerWin, targetOrigin: target.targetOrigin, jobsByAssetId: new Map(jobs.map(j => [j.assetId, j])), archive, ctx: chatCtx || {}, retrying: new Set() };
+                    activeTwoStage = { sessionId, viewerWin, targetOrigin: target.targetOrigin, jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])), archive, ctx: chatCtx || {}, retrying: new Set() };
                     if (!jobs.length) {
                         setPanelStatus('已发送到工作台（无后台附件下载任务）', false, 100);
                         return;
@@ -2284,15 +2589,18 @@
             setPanelStatus('开始采集并准备下载…', false, 1);
             (async () => {
                 try {
+                    const assetMode = State.includeOtherFiles ? 'all' : 'images';
                     const archive = await buildCurrentArchive(
-                        { includeAssets: State.includeAssets, signal: ctrl.signal },
+                        { assetMode, signal: ctrl.signal },
                         (text, pct) => setPanelStatus(text, false, pct)
                     );
                     if (ctrl.signal.aborted) throw makeAbortError();
                     const filename = makeDefaultFilename(archive);
                     Utils.downloadJSON(JSON.stringify(archive), filename);
-                    const assetCount = Object.keys(archive.assets || {}).length;
-                    setPanelStatus(`已下载 ${filename}（内嵌附件记录 ${assetCount} 项）`, false, 100);
+                    const recs = Object.values(archive.assets || {});
+                    const embeddedCount = recs.filter((r) => r && r.status === 'embedded').length;
+                    const skippedCount = recs.filter((r) => r && r.status === 'skipped').length;
+                    setPanelStatus(`已下载 ${filename}（内嵌 ${embeddedCount} 项${skippedCount ? ` · 按需跳过 ${skippedCount} 项` : ''}）`, false, 100);
                 } catch (err) {
                     if (isAbortError(err) || ctrl.signal.aborted) {
                         setPanelStatus('已取消下载', false, 0);
@@ -2308,6 +2616,10 @@
 
         function createPanel() {
             if (!State.platform) return false;
+            clearUiTimers();
+            if (dockResizeObserver) { try { dockResizeObserver.disconnect(); } catch (_) {} }
+            dockResizeObserver = null;
+            dockObservedTargets = [];
             const existing = document.getElementById('chat-archive-controls');
             if (existing) existing.remove();
 
@@ -2323,29 +2635,49 @@
             wrapEl.className = 'ca-wrap';
             shadow.appendChild(wrapEl);
 
+            const earClip = document.createElement('div');
+            earClip.className = 'ca-ear-clip';
+            wrapEl.appendChild(earClip);
+
             const toggle = document.createElement('button');
             toggle.type = 'button';
             toggle.id = 'chat-archive-toggle';
-            toggle.title = 'Chat Archive Exporter';
-            safeSetInnerHTML(toggle, collapseIcon);
-            wrapEl.appendChild(toggle);
+            toggle.title = 'Chat Archive Exporter（悬停展开，点击钉住）';
+            toggle.setAttribute('aria-label', 'Chat Archive 菜单');
+            safeSetInnerHTML(toggle, archiveBoxIcon);
+            earClip.appendChild(toggle);
 
             const panel = document.createElement('div');
             panel.id = 'chat-archive-panel';
-            const gearIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+            const previewIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M19 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h6"/></svg>';
+            const docIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg>';
+            const dlIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7.5 11.5 12 16l4.5-4.5M4 20h16"/></svg>';
+            const gearIcon = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82.33l.06.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+            const codeIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/></svg>';
             safeSetInnerHTML(panel, `
-                <div class="ca-title"><span>Chat Archive</span><span class="ca-platform"></span></div>
-                <button type="button" class="ca-main-btn ca-btn-primary" data-role="preview">预览与拆解</button>
-                <button type="button" class="ca-main-btn ca-btn-secondary" data-role="preview-text-only" title="仅拉取对话文字快速打开工作台，不下载图片与生成附件">仅预览文字</button>
-                <button type="button" class="ca-main-btn ca-btn-secondary" data-role="download">下载 JSON</button>
-                <button type="button" class="ca-main-btn ca-btn-cancel" data-role="cancel" hidden>取消采集</button>
-                <label class="ca-row"><span>含附件/图片</span><input type="checkbox" data-role="include-assets"></label>
-                <div class="ca-status" data-role="status">就绪</div>
-                <div class="ca-progress-track"><div class="ca-progress-bar" data-role="progress-bar"></div></div>
+                <div class="ca-row-main">
+                    <button type="button" class="ca-main-btn ca-btn-primary" data-role="preview" title="预览对话：秒开文字并自动加载对话图片（勾选含文件则连同大附件一起加载）">${previewIcon}<span class="ca-btn-label">预览对话</span></button>
+                    <button type="button" class="ca-main-btn ca-btn-secondary" data-role="preview-text-only" title="0 后台附件请求，纯文字秒开（图片与文件可在工作台按需加载）">${docIcon}<span>纯文字</span></button>
+                </div>
+                <div class="ca-row-tools">
+                    <button type="button" class="ca-tool-btn" data-role="download" title="下载 JSON 归档文件">${dlIcon}<span>JSON</span></button>
+                    <label class="ca-inline-toggle" title="勾选后一并下载非图片大附件（.zip / .pdf / 文档等）；未勾选时默认仅自动加载对话图片"><input type="checkbox" data-role="include-assets"><span>含文件</span></label>
+                    <button type="button" class="ca-icon-btn" data-role="toggle-advanced" aria-expanded="false" title="高级设置" aria-label="高级设置">${gearIcon}</button>
+                </div>
+                <div class="ca-status-wrap" hidden>
+                    <div class="ca-status" data-role="status">就绪</div>
+                    <div class="ca-progress-track"><div class="ca-progress-bar" data-role="progress-bar"></div></div>
+                    <button type="button" class="ca-btn-cancel" data-role="cancel" hidden>取消</button>
+                </div>
                 <details class="ca-details" data-role="advanced-details">
-                    <summary>${gearIcon}<span>连接与高级设置</span></summary>
-                    <label class="ca-label">工作台地址（Viewer URL）<small style="display:block;font-weight:400;opacity:0.82;margin-top:2px;line-height:1.4">支持本地 http://localhost:8070/ 或 GitHub Pages 在线地址（如 https://&lt;用户名&gt;.github.io/chat-archive/），自动保存（GM_setValue）</small></label>
-                    <input type="text" class="ca-input" data-role="viewer-url" placeholder="https://sgndai.github.io/chat-archive/" spellcheck="false">
+                    <summary>连接与高级设置</summary>
+                    <div class="ca-dock-seg" role="group" aria-label="停靠位置">
+                        <button type="button" data-dock-value="composer-right">输入框右</button>
+                        <button type="button" data-dock-value="composer-left">输入框左</button>
+                        <button type="button" data-dock-value="screen-right">屏幕右缘</button>
+                    </div>
+                    <label class="ca-label">工作台地址（Viewer URL）</label>
+                    <input type="text" class="ca-input" data-role="viewer-url" placeholder="https://sgndai.github.io/chat-archive/" spellcheck="false" aria-label="工作台地址 Viewer URL">
                     <div data-role="chatgpt-workspace-wrap" class="ca-field-block">
                         <label class="ca-row"><span>团队空间（ChatGPT-Account-Id）</span><input type="checkbox" data-role="team-mode"></label>
                         <div data-role="workspace-id-wrap" style="display:none;">
@@ -2353,8 +2685,8 @@
                             <input type="text" class="ca-input" data-role="workspace-id" placeholder="输入 ChatGPT-Account-Id" spellcheck="false">
                         </div>
                     </div>
-                    <button type="button" class="ca-main-btn ca-btn-secondary" data-role="download-clean-dom" style="font-size:11.5px;padding:6px 8px;margin-top:8px;margin-bottom:2px;">下载精简排障 DOM (.txt)</button>
-                    <small style="display:block;font-weight:400;opacity:0.82;line-height:1.35;color:var(--ca-muted)">仅提取主对话区结构，剔除字体/样式/侧边栏与账号信息</small>
+                    <button type="button" class="ca-main-btn ca-btn-secondary" data-role="download-clean-dom" style="width:100%;font-size:11.5px;margin-top:8px;">${codeIcon}<span>精简排障 DOM (.txt)</span></button>
+                    <small style="display:block;font-weight:400;opacity:0.82;line-height:1.35;color:var(--ca-muted);margin-top:4px">仅提取主对话区结构，剔除字体/样式/侧边栏与账号信息</small>
                 </details>
             `);
             wrapEl.appendChild(panel);
@@ -2363,8 +2695,9 @@
             activeShadowRoot = shadow;
             document.body.appendChild(container);
             State.isPanelPinned = false;
+            statusVisibleUntil = 0;
+            lastStatusIsError = false;
             applyHostAppearance();
-            applyFloatingPosition(container, readSavedBallPos());
 
             if (!hostThemeObserver && typeof MutationObserver === 'function') {
                 hostThemeObserver = new MutationObserver(() => applyHostAppearance());
@@ -2373,13 +2706,39 @@
             }
 
             const q = (sel) => panel.querySelector(sel);
-            q('.ca-platform').textContent = State.platform === 'gemini' ? 'Gemini' : 'ChatGPT';
             const includeCb = q('[data-role="include-assets"]');
-            includeCb.checked = State.includeAssets;
+            includeCb.checked = State.includeOtherFiles;
             includeCb.addEventListener('change', () => {
-                State.includeAssets = includeCb.checked;
-                localStorage.setItem(LS_KEYS.includeAssets, String(includeCb.checked));
+                State.includeOtherFiles = Boolean(includeCb.checked);
+                State.includeAssets = State.includeOtherFiles;
+                gmSetPref(LS_KEYS.includeOtherFiles, State.includeOtherFiles);
             });
+
+            const advDetails = q('[data-role="advanced-details"]');
+            const advBtn = q('[data-role="toggle-advanced"]');
+            advBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                advDetails.open = !advDetails.open;
+                advBtn.setAttribute('aria-expanded', String(advDetails.open));
+                advBtn.classList.toggle('active', advDetails.open);
+            });
+
+            const dockBtns = Array.from(panel.querySelectorAll('[data-dock-value]'));
+            const syncDockSegButtons = () => {
+                for (const b of dockBtns) b.classList.toggle('active', b.dataset.dockValue === State.dockMode);
+            };
+            syncDockSegButtons();
+            for (const b of dockBtns) {
+                b.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const val = b.dataset.dockValue;
+                    if (!DOCK_MODES.includes(val)) return;
+                    State.dockMode = val;
+                    gmSetPref(LS_KEYS.dockMode, val);
+                    syncDockSegButtons();
+                    refreshDockPosition();
+                });
+            }
 
             const wsWrap = q('[data-role="chatgpt-workspace-wrap"]');
             const wsIdWrap = q('[data-role="workspace-id-wrap"]');
@@ -2412,7 +2771,7 @@
 
             syncCollectButtons();
             q('[data-role="preview"]').addEventListener('click', () => onPreviewClicked());
-            q('[data-role="preview-text-only"]').addEventListener('click', () => onPreviewClicked({ forceIncludeAssets: false }));
+            q('[data-role="preview-text-only"]').addEventListener('click', () => onPreviewClicked({ assetMode: 'none' }));
             q('[data-role="download-clean-dom"]').addEventListener('click', () => {
                 try {
                     const content = buildCleanDebugDomSnapshot(document, State.platform, location.href);
@@ -2427,70 +2786,63 @@
                     setPanelStatus('导出精简 DOM 失败：' + (err && err.message ? err.message : String(err)), true);
                 }
             });
-            q('[data-role="cancel"]').addEventListener('click', () => {
+            q('[data-role="cancel"]').addEventListener('click', (e) => {
+                e.stopPropagation();
                 if (collectAbortCtrl) {
                     try { collectAbortCtrl.abort(); } catch (_) {}
                     setPanelStatus('正在取消采集…', false);
                 }
             });
+            q('[data-role="download"]').addEventListener('click', (e) => { e.stopPropagation(); onDownloadClicked(); });
 
-            q('[data-role="download"]').addEventListener('click', () => onDownloadClicked());
-
-            applyFloatingPosition(container, currentBallPos);
-
-            let dragStartX = 0, dragStartY = 0, originPos = null, dragging = false, suppressClick = false;
-            toggle.addEventListener('pointerdown', (e) => {
-                if (e.button !== 0) return;
-                dragStartX = e.clientX;
-                dragStartY = e.clientY;
-                originPos = currentBallPos || readSavedBallPos();
-                dragging = false;
-                try { toggle.setPointerCapture(e.pointerId); } catch (_) {}
-                const onMove = (ev) => {
-                    const dx = ev.clientX - dragStartX;
-                    const dy = ev.clientY - dragStartY;
-                    if (!dragging && Math.hypot(dx, dy) <= 5) return;
-                    dragging = true;
-                    activeHost.classList.add('ca-dragging');
-                    applyFloatingPosition(container, clampBallPosition(originPos.x + dx, originPos.y + dy, window.innerWidth, window.innerHeight, FLOAT_BALL_SIZE));
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                };
-                const onUp = (ev) => {
-                    window.removeEventListener('pointermove', onMove, true);
-                    window.removeEventListener('pointerup', onUp, true);
-                    try { toggle.releasePointerCapture(ev.pointerId); } catch (_) {}
-                    activeHost.classList.remove('ca-dragging');
-                    if (dragging) {
-                        saveFloatingPosition();
-                        suppressClick = true;
-                        setTimeout(() => { suppressClick = false; }, 200);
-                        ev.preventDefault();
-                        ev.stopPropagation();
+            container.addEventListener('pointerenter', () => {
+                if (hoverCloseTimer) { clearTimeout(hoverCloseTimer); hoverCloseTimer = null; }
+                if (container.classList.contains('chat-archive-open')) return;
+                if (hoverOpenTimer) clearTimeout(hoverOpenTimer);
+                hoverOpenTimer = setTimeout(() => {
+                    hoverOpenTimer = null;
+                    if (activeHost === container && !container.classList.contains('chat-archive-open')) setPanelOpen(true);
+                }, 45);
+            });
+            container.addEventListener('pointerleave', () => {
+                if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
+                if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
+                hoverCloseTimer = setTimeout(() => {
+                    hoverCloseTimer = null;
+                    if (activeHost === container && container.classList.contains('chat-archive-open') && canAutoClosePanel()) {
+                        setPanelOpen(false);
                     }
-                    dragging = false;
-                };
-                window.addEventListener('pointermove', onMove, true);
-                window.addEventListener('pointerup', onUp, true);
-            }, true);
+                }, 200);
+            });
 
             toggle.addEventListener('click', (e) => {
-                if (suppressClick) {
-                    suppressClick = false;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.stopImmediatePropagation();
-                    return;
-                }
                 e.stopPropagation();
-                setPanelOpen(!activeHost.classList.contains('chat-archive-open'));
-            }, true);
+                if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
+                const nextOpen = !activeHost.classList.contains('chat-archive-open');
+                setPanelOpen(nextOpen, { pinned: nextOpen });
+            });
 
-            if (!State.ballResizeBound) {
-                State.ballResizeBound = true;
-                window.addEventListener('resize', () => { if (activeHost) applyFloatingPosition(activeHost, currentBallPos); });
+            if (!State.docOutsidePinBound) {
+                State.docOutsidePinBound = true;
+                document.addEventListener('pointerdown', (e) => {
+                    if (!activeHost || !State.isPanelPinned) return;
+                    if (e.target === activeHost || (activeHost.contains && activeHost.contains(e.target))) return;
+                    setPanelOpen(false, { pinned: false });
+                }, true);
             }
 
+            if (typeof window.ResizeObserver === 'function') {
+                dockResizeObserver = new window.ResizeObserver(() => scheduleDockPosition());
+                dockObservedTargets = [document.documentElement];
+                dockResizeObserver.observe(document.documentElement);
+            }
+            if (!State.ballResizeBound) {
+                State.ballResizeBound = true;
+                window.addEventListener('resize', () => { scheduleDockPosition(); });
+            }
+
+            refreshDockPosition();
+            scheduleDockPosition();
             State.panelInjected = true;
             return true;
         }
@@ -2498,6 +2850,7 @@
         function startKeepAlive() {
             let timer = null;
             const check = () => {
+                scheduleDockPosition();
                 clearTimeout(timer);
                 timer = setTimeout(() => {
                     if (!document.body) return;
@@ -2516,6 +2869,7 @@
                         State.chatgptAccessToken = null;
                         createPanel();
                     }
+                    scheduleDockPosition();
                 }, 500);
             };
             new MutationObserver(check).observe(document.body, { childList: true, subtree: true });
@@ -2553,6 +2907,11 @@
             buildEmbeddedAssetRecord,
             buildFailedAssetRecord,
             buildPendingAssetRecord,
+            buildSkippedAssetRecord,
+            isImageAssetJob,
+            resolveAssetMode,
+            computeDockLayout,
+            findVisibleComposerAnchor,
             getGeminiCodeGeneratedFileRefs,
             planGeminiAssetJobs,
             resolveMimeType,

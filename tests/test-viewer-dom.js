@@ -223,14 +223,15 @@ async function run() {
         assert.ok(doc.querySelector('.detail-card'), 'detail restored');
     });
 
-    await test('⚙ 导出设置弹窗：设置项实时更新纯文本源码核对、底部 details 默认收起、无嵌套滚动与横向溢出', () => {
+    await test('导出设置弹窗：设置项实时更新纯文本源码核对、底部 details 默认收起、无嵌套滚动与横向溢出', () => {
         const app = win.ChatArchive.App;
         app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
         app.openExportModal();
         const modal = doc.getElementById('export-modal');
         assert.strictEqual(modal.hidden, false);
-        assert.strictEqual(doc.getElementById('export-dialog-title').textContent.trim(), '⚙ 导出设置');
-        assert.strictEqual(doc.getElementById('btn-open-export').textContent.trim(), '⚙ 导出设置');
+        assert.strictEqual(doc.getElementById('export-dialog-title').textContent.trim(), '导出设置');
+        assert.strictEqual(doc.getElementById('btn-open-export').textContent.trim(), '导出设置');
+        assert.ok(doc.getElementById('export-dialog-title').querySelector('svg') && doc.getElementById('btn-open-export').querySelector('svg'), 'export settings buttons use inline SVG icons');
         assert.ok(doc.querySelector('.export-rule-note').textContent.includes('不影响主页面阅读展示'));
         doc.getElementById('export-source-details').open = false;
         app.openExportModal();
@@ -305,10 +306,11 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
     const win2 = dom2.window;
     const doc2 = win2.document;
 
-    await test('布局调整：#view-mode-toggle 移到顶栏打开 JSON 左侧、移除 reading-toolbar、信息卡合并元数据与搜索跳转行', () => {
+    await test('布局调整：顶栏左组数据源/中组阅读布局分区、移除 reading-toolbar、信息卡合并元数据与搜索跳转行', () => {
         const toggle = doc2.getElementById('view-mode-toggle');
         assert.ok(toggle.closest('.topbar-actions'), 'view toggle inside .topbar-actions');
-        assert.ok(toggle.compareDocumentPosition(doc2.getElementById('btn-open-files')) & win2.Node.DOCUMENT_POSITION_FOLLOWING, 'view toggle before 打开 .json');
+        assert.ok(doc2.getElementById('btn-open-files').compareDocumentPosition(toggle) & win2.Node.DOCUMENT_POSITION_FOLLOWING, '导入 .json in left nav group before view toggle');
+        assert.ok(toggle.compareDocumentPosition(doc2.getElementById('btn-copy-md')) & win2.Node.DOCUMENT_POSITION_FOLLOWING, 'view toggle before export group');
         assert.strictEqual(doc2.querySelector('.reading-toolbar'), null, 'reading-toolbar removed');
         assert.ok(doc2.getElementById('info-card-body').querySelector('.info-meta-row').contains(doc2.getElementById('checked-summary')));
         assert.ok(doc2.getElementById('info-card-body').querySelector('.info-search-row').contains(doc2.getElementById('btn-jump-last')));
@@ -562,7 +564,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         const vmToggle = doc2.getElementById('view-mode-toggle');
         const widthBtn = doc2.getElementById('btn-reading-width');
         assert.strictEqual(vmToggle.nextElementSibling, widthBtn, 'width button right of view-mode toggle');
-        assert.strictEqual(widthBtn.nextElementSibling.id, 'btn-open-files', 'width button left of 打开 .json');
+        assert.strictEqual(widthBtn.parentElement, vmToggle.parentElement, 'width button grouped with view-mode toggle in layout group');
 
         const rightCol = doc2.querySelector('.right-col');
         const getVar = () => rightCol.style.getPropertyValue('--reading-max-width').trim();
@@ -1807,7 +1809,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         dom.window.close();
     });
 
-    await test('Batch1 UI：Gemini/GPT 胶囊、定时徽章与耗时悬停、紧凑行 ⏰ 时间、包含消息时间开关联动持久化且不动预设高亮', async () => {
+    await test('Batch1 UI：Gemini/GPT 胶囊、定时徽章与耗时悬停、紧凑行时钟 SVG 时间、包含消息时间开关联动持久化且不动预设高亮', async () => {
         const domB = createViewerDom('http://localhost:8070/');
         const w = domB.window, doc = w.document, app = w.ChatArchive.App;
         const S = 1767225600;
@@ -1825,7 +1827,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.ok(detail, 'detail card rendered');
         assert.strictEqual(detail.querySelector('.role-pill').textContent, 'Gemini');
         const badge = detail.querySelector('.scheduled-task-badge');
-        assert.ok(badge && badge.textContent.includes('⏰ Summarize game theory papers · 每天'), 'scheduled badge text');
+        assert.ok(badge && badge.querySelector('svg') && badge.textContent.includes('Summarize game theory papers · 每天') && !badge.textContent.includes('⏰'), 'scheduled badge clock SVG + text');
         const timeEl = detail.querySelector('.detail-time');
         assert.ok(timeEl && /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(timeEl.textContent) && timeEl.textContent.includes('耗时 2m42s'), `time & duration: ${timeEl && timeEl.textContent}`);
         assert.ok(timeEl.title.includes('发送/触发：') && timeEl.title.includes('→ 完成：'), 'hover title shows sent -> completed');
@@ -1833,7 +1835,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         const schedRow = [...doc.querySelectorAll('#msg-list .msg-row-compact')].find((r) => r.dataset.nodeId.includes('r_ui_auto1'));
         assert.ok(schedRow && schedRow.querySelector('.role-pill').textContent === 'Gemini');
         const rt = schedRow.querySelector('.row-time.is-scheduled');
-        assert.ok(rt && rt.textContent.startsWith('⏰ ') && /\d{2}-\d{2} \d{2}:\d{2}/.test(rt.textContent) && /\d{2}:\d{2}:\d{2}$/.test(rt.title), 'compact row ⏰ short time + full seconds hover');
+        assert.ok(rt && rt.querySelector('svg') && /^\d{2}-\d{2} \d{2}:\d{2}$/.test(rt.textContent.trim()) && /\d{2}:\d{2}:\d{2}$/.test(rt.title), 'compact row clock SVG + short time + full seconds hover');
 
         app.switchViewMode('stream');
         await sleep(80);
@@ -2181,6 +2183,158 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.ok(targets.every((t) => conv.marks.messages[t.id].deleted === true && ui.manualOverrides[t.id] === false), 'batch delete sets mark and unchecks override consistent with single mark');
 
         w.JSZip = origZip;
+        dom.window.close();
+    });
+
+    await test('前端视觉减噪-1 详情头三区聚类：无 detail-source-bar、source-switch 切换渲染/原文、JSON 按钮打开 #raw-modal', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        assert.strictEqual(app.loadArchiveData(JSON.stringify(loadFixture('gemini-archive-sample.json')), 'g.json'), true);
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[0];
+        showDetailNode(w, app, node.id);
+
+        assert.strictEqual(d.querySelector('.detail-source-bar'), null, 'detail-source-bar removed');
+        const sw = d.querySelector('.detail-header .detail-header-actions .source-switch');
+        assert.ok(sw, 'source-switch inside detail header actions');
+        assert.ok(sw.querySelector('[data-content-source="clean"]') && sw.querySelector('[data-content-source="clean"]').textContent === '渲染', 'clean label is 渲染');
+        const jsonBtn = sw.querySelector('.source-json-btn');
+        assert.ok(jsonBtn && jsonBtn.textContent === 'JSON', 'JSON button in source-switch');
+        assert.strictEqual(d.querySelector('.detail-header-actions').querySelectorAll('.header-sep').length, 2, 'three action groups separated by two separators');
+
+        sw.querySelector('[data-content-source="raw"]').click();
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'raw', 'switch to raw updates contentSource');
+        assert.ok(d.querySelector('.source-switch [data-content-source="raw"]').classList.contains('active'), 'raw button active');
+        d.querySelector('.source-switch [data-content-source="clean"]').click();
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'clean', 'switch back to clean');
+
+        d.querySelector('.source-switch .source-json-btn').click();
+        assert.strictEqual(d.getElementById('raw-modal').hidden, false, 'JSON click opens raw modal');
+        assert.strictEqual(app._getState().getConvUi(conv).contentSource, 'clean', 'JSON click does not change contentSource');
+        d.getElementById('btn-close-raw').click();
+        assert.strictEqual(d.getElementById('raw-modal').hidden, true);
+
+        app.switchViewMode('stream');
+        await sleep(40);
+        const streamHead = d.querySelector('.stream-item-head');
+        assert.ok(streamHead.querySelector('.stream-seq') && streamHead.querySelector('.stream-item-actions') && streamHead.querySelector('.check-inline .detail-check'), 'stream head aligned groups');
+        assert.ok(!streamHead.firstElementChild.matches('input[type="checkbox"]'), 'stream checkbox moved to right group');
+        dom.window.close();
+    });
+
+    await test('前端视觉减噪-2 信息卡防跳动与同行聚类：无 collapsed padding 覆写、meta-row 聚合勾选摘要与批量链接', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        app.loadArchiveData(JSON.stringify(loadFixture('chatgpt-archive-sample.json')), 'cg.json');
+        const css = fs.readFileSync(path.join(VIEWER_DIR, 'style.css'), 'utf8');
+        assert.ok(!/\.info-card\.collapsed\s*\{[^}]*padding/s.test(css), 'no collapsed padding override rule');
+        assert.ok(/\.info-title-row\s*\{[^}]*height:\s*30px/s.test(css), 'info-title-row fixed height');
+        assert.ok(/scrollbar-gutter:\s*stable/.test(css), 'scrollbar-gutter stable present');
+
+        const styleEl = d.createElement('style');
+        styleEl.textContent = css;
+        d.head.appendChild(styleEl);
+
+        const card = d.getElementById('info-card');
+        const row = d.querySelector('.info-title-row');
+        const metaRow = d.getElementById('info-card-body').querySelector('.info-meta-row');
+        assert.ok(metaRow.contains(d.getElementById('checked-summary')) && metaRow.contains(metaRow.querySelector('.left-compact-links')), 'meta-row holds summary and compact links');
+        assert.ok(metaRow.querySelector('.left-compact-links').contains(d.getElementById('btn-select-all-visible')) && metaRow.querySelector('.left-compact-links').contains(d.getElementById('btn-reset-overrides')), 'three batch buttons in compact links');
+        assert.strictEqual(d.getElementById('branch-scope-toggle').parentElement, d.getElementById('density-toggle').parentElement, 'scope and density share same row');
+        assert.ok(d.getElementById('branch-scope-toggle').parentElement.classList.contains('info-seg-pair'));
+
+        const before = {
+          padding: w.getComputedStyle(card).padding,
+          rowH: w.getComputedStyle(row).height,
+          rowTop: row.getBoundingClientRect().top
+        };
+        d.getElementById('btn-toggle-info').click();
+        assert.ok(card.classList.contains('collapsed') && d.getElementById('info-card-body').hidden);
+        const after = {
+          padding: w.getComputedStyle(card).padding,
+          rowH: w.getComputedStyle(row).height,
+          rowTop: row.getBoundingClientRect().top
+        };
+        assert.strictEqual(after.padding, before.padding, 'card padding identical across collapse');
+        assert.strictEqual(after.rowH, before.rowH, 'title row height identical across collapse');
+        d.getElementById('btn-toggle-info').click();
+        dom.window.close();
+    });
+
+    await test('前端视觉减噪-3 代码块整条标题栏点击折叠：箭头左置、点标签/空白可切换、右侧按钮不误触', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document, app = w.ChatArchive.App;
+        app.loadArchiveData(JSON.stringify(loadFixture('gemini-archive-sample.json')), 'g.json');
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[0];
+        const codeLines = Array.from({ length: 14 }, (_, i) => `const line${i + 1} = ${i + 1};`).join('\n');
+        node.blocks = [{ type: 'text', text: '```javascript\n' + codeLines + '\n```' }];
+        showDetailNode(w, app, node.id);
+
+        const bar = d.querySelector('#reading-pane .code-block-bar');
+        assert.ok(bar, 'code bar rendered');
+        const collapseBtn = bar.querySelector('.code-collapse-btn');
+        assert.ok(bar.firstElementChild.classList.contains('code-bar-left') && bar.firstElementChild.firstElementChild === collapseBtn, 'collapse arrow at far left');
+        assert.ok(bar.querySelector('.code-bar-label').textContent.startsWith('javascript'), 'label next to arrow');
+        assert.ok(!bar.querySelector('.card-icon-actions').contains(collapseBtn), 'collapse button not inside right actions');
+
+        const wrap = bar.closest('.code-wrap');
+        const label = bar.querySelector('.code-bar-label');
+        label.click();
+        assert.strictEqual(wrap.dataset.collapsed, 'true', 'click label collapses');
+        assert.strictEqual(wrap.querySelector('.code-body').hidden, true, 'body hidden after collapse');
+        bar.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+        assert.strictEqual(wrap.dataset.collapsed, 'false', 'click bar blank area expands again');
+        assert.strictEqual(wrap.querySelector('.code-body').hidden, false);
+
+        bar.querySelector('.code-wrap-btn').click();
+        assert.strictEqual(wrap.dataset.collapsed, 'false', 'right-side wrap button does not toggle collapse');
+        collapseBtn.click();
+        assert.strictEqual(wrap.dataset.collapsed, 'true', 'arrow button still toggles once');
+        dom.window.close();
+    });
+
+    await test('前端视觉减噪-4 skipped 附件：不计入失败统计，显示加载按钮并可在线发送 LOOMINARY_RETRY_ASSET', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const sent = [];
+        const fakeOpener = {
+            closed: false,
+            postMessage: (msg, origin) => { sent.push({ msg, origin }); }
+        };
+        Object.defineProperty(w, 'opener', { configurable: true, value: fakeOpener });
+
+        const arch = JSON.parse(JSON.stringify(loadFixture('gemini-archive-sample.json')));
+        arch.assets = arch.assets || {};
+        const skipId = 'asset_skipped_demo_1';
+        arch.assets[skipId] = { filename: 'skipped.pdf', mime_type: 'application/pdf', size: 0, encoding: 'base64', data: '', status: 'skipped', error: null, remote_url: 'https://example.com/skipped.pdf', message_refs: [] };
+
+        const app = w.ChatArchive.App;
+        app.setExportOptions({ confirmDownloadName: false });
+        const msg = (data, origin) => w.dispatchEvent(new w.MessageEvent('message', { data, origin: origin || 'https://gemini.google.com' }));
+        msg({ type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess-skip-1', data: { content: arch, filename: 'skip.json', deferredAssets: true } });
+        assert.strictEqual(app._getState().state.activeSessionId, 'sess-skip-1');
+
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[0];
+        node.blocks = (node.blocks || []).concat([
+            { type: 'attachment', assetId: skipId, filename: 'skipped.pdf', remoteUrl: 'https://example.com/skipped.pdf', status: 'skipped' }
+        ]);
+        showDetailNode(w, app, node.id);
+
+        const statusEl = d.getElementById('asset-sync-status');
+        assert.ok(!statusEl.textContent.includes('未内嵌 1') && !statusEl.textContent.includes('未内嵌 2'), `skipped not counted as failed: ${statusEl.textContent}`);
+
+        const card = d.querySelector(`.attachment-card[data-asset-id="${skipId}"]`);
+        assert.ok(card && !card.classList.contains('is-failed'), 'skipped card rendered without is-failed');
+        const btn = card.querySelector('.attachment-retry-btn');
+        assert.ok(btn && btn.textContent.includes('加载到工作台') && btn.querySelector('svg'), 'load-to-workbench button with download SVG');
+
+        btn.click();
+        assert.strictEqual(sent.length, 1, 'one retry message posted');
+        assert.strictEqual(JSON.stringify(sent[0].msg), JSON.stringify({ type: 'LOOMINARY_RETRY_ASSET', sessionId: 'sess-skip-1', assetId: skipId }));
+        assert.strictEqual(sent[0].origin, 'https://gemini.google.com', 'exact opener origin, never *');
+        assert.strictEqual(btn.textContent, '加载中…', 'button shows loading state');
         dom.window.close();
     });
 

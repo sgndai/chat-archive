@@ -6,17 +6,17 @@
     <title>Chat Archive Reader</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=20270102">
     <script defer src="vendor/marked.min.js"></script>
     <script defer src="vendor/purify.min.js"></script>
     <script defer src="vendor/katex/katex.min.js"></script>
     <script defer src="vendor/prism/prism.min.js"></script>
     <script defer src="vendor/jszip.min.js"></script>
-    <script defer src="content-normalizer.js"></script>
-    <script defer src="adapters.js"></script>
-    <script defer src="markdown-builder.js"></script>
-    <script defer src="library-store.js"></script>
-    <script defer src="app.js"></script>
+    <script defer src="content-normalizer.js?v=20270102"></script>
+    <script defer src="adapters.js?v=20270102"></script>
+    <script defer src="markdown-builder.js?v=20270102"></script>
+    <script defer src="library-store.js?v=20270102"></script>
+    <script defer src="app.js?v=20270102"></script>
 </head>
 <body>
     <section id="library-view" class="library-view" hidden aria-label="总库首页">
@@ -26,7 +26,7 @@
             <span class="lib-brand-sub">多会话本地归档 · 离线 IndexedDB 存储</span>
         </div>
         <div class="lib-actions">
-            <button type="button" class="btn" id="lib-btn-starred" aria-pressed="false" title="仅看会话级星标的对话">★ Starred</button>
+            <button type="button" class="btn" id="lib-btn-starred" aria-pressed="false" title="仅看会话级星标的对话"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2.6 15 8.7 21.6 9.6 16.8 14.3 17.9 20.9 12 17.8 6.1 20.9 7.2 14.3 2.4 9.6 9 8.7"/></svg><span>星标</span></button>
             <button type="button" class="btn btn-primary" id="lib-btn-import-json">导入 JSON</button>
             <button type="button" class="btn" id="lib-btn-import-zip">导入 ZIP</button>
             <button type="button" class="btn" id="lib-btn-import-dir">导入文件夹</button>
@@ -65,9 +65,9 @@
             <select id="lib-filter-status" class="setting-select lib-select">
                 <option value="all">全部（隐藏已归档删除）</option>
                 <option value="unprocessed">未处理</option>
-                <option value="starred">★ 星标</option>
-                <option value="completed">✓ 已完成</option>
-                <option value="deleted">🗑 已归档删除</option>
+                <option value="starred">星标</option>
+                <option value="completed">已完成</option>
+                <option value="deleted">已归档删除</option>
             </select>
         </label>
         <label class="lib-field">
@@ -97,56 +97,75 @@
 
 <div class="app-shell" id="workbench-shell">
         <header class="topbar">
-            <button type="button" class="btn" id="btn-back-library" title="返回总库首页（保留总库筛选条件）">← 总库 (<span id="lib-back-count">0</span>)</button>
-            <div class="brand">
-                <span class="brand-mark" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/><path d="M8 7h8M8 11h5"/></svg>
-                </span>
-                <span class="brand-name">Chat Archive</span>
-            </div>
             <div class="topbar-actions">
-                <div class="seg-group topbar-view-toggle" id="view-mode-toggle">
-                    <button type="button" class="seg-btn active" data-view-mode="detail" title="单条详情（快捷键：↑ / ↓ 切换消息）">单条详情</button>
-                    <button type="button" class="seg-btn" data-view-mode="stream" title="当前分支连续阅读流（快捷键：↑ / ↓ 切换消息）">当前分支连续阅读流</button>
+                <div class="topbar-group topbar-nav-group">
+                    <button type="button" class="btn" id="btn-back-library" title="返回总库首页（保留总库筛选条件）">← 总库 (<span id="lib-back-count">0</span>)</button>
+                    <button type="button" class="btn btn-subtle" id="btn-open-files" title="导入本地 .json 归档文件">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+                        <span>导入 .json</span>
+                    </button>
+                    <input type="file" id="file-input" accept=".json,application/json" multiple hidden>
+                    <select id="conv-selector" class="conv-selector" title="切换会话" hidden></select>
                 </div>
-                <button type="button" class="btn btn-icon" id="btn-reading-width" title="切换满宽 / 适中页宽（也可拖拽正文左右边缘调节，双击边缘复位）" aria-label="切换满宽或适中页宽" aria-pressed="false">
-                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6v12M20 6v12"/><path d="M7 12h10M7 12l3-3M7 12l3 3M17 12l-3-3M17 12l-3 3"/></svg>
-                </button>
-                <button type="button" class="btn btn-primary" id="btn-open-files">打开 .json</button>
-                <input type="file" id="file-input" accept=".json,application/json" multiple hidden>
-                <select id="conv-selector" class="conv-selector" title="切换会话" hidden></select>
-                <span class="asset-sync-status" id="asset-sync-status" role="status" hidden></span>
-                <div class="topbar-spacer"></div>
-                <button type="button" class="btn" id="btn-copy-md" title="按当前勾选与导出设置复制 Markdown">复制 Markdown</button>
-                <button type="button" class="btn" id="btn-download-md" title="下载当前勾选的 Markdown (.md)">下载 Markdown</button>
-                <button type="button" class="btn" id="btn-download-zip" title="下载当前勾选的 Markdown 与内嵌附件 (.zip)">下载 ZIP</button>
-                <button type="button" class="btn" id="btn-download-json" title="另存当前会话归档 JSON (.json)">下载 JSON</button>
-                <div class="download-split" id="download-split">
-                    <button type="button" class="btn" id="btn-download-menu" aria-haspopup="menu" aria-expanded="false" title="按标记无损直出与批量标记管理">标记与管理 <span aria-hidden="true">▾</span></button>
-                    <div class="copy-menu download-menu" id="download-menu" role="menu" hidden>
-                        <div class="copy-menu-label" id="copy-menu-scope-label">当前范围标记直出（不改勾选）</div>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="undeleted" data-mode="copy"><span>复制：全部未删</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="starred" data-mode="copy"><span>复制：仅星标</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="completed" data-mode="copy"><span>复制：仅已完成</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
-                        <div class="copy-menu-sep" role="separator"></div>
-                        <div class="copy-menu-label">无损按标记直下载（不改勾选）</div>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="md"><span>全部未删：下载 .md</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="zip"><span>全部未删：下载 .zip</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="md"><span>仅星标：下载 .md</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="zip"><span>仅星标：下载 .zip</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="md"><span>仅已完成：下载 .md</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="zip"><span>仅已完成：下载 .zip</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
-                        <div class="copy-menu-sep" role="separator"></div>
-                        <div class="copy-menu-label">当前勾选批量标记管理</div>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="completed"><span>将已选标为 ✓ 已完成</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="starred"><span>将已选标为 ★ 星标</span></button>
-                        <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="deleted"><span>将已选标为 🗑 删除</span></button>
+                <span class="topbar-sep" aria-hidden="true"></span>
+                <div class="topbar-group topbar-layout-group">
+                    <div class="seg-group topbar-view-toggle" id="view-mode-toggle">
+                        <button type="button" class="seg-btn active" data-view-mode="detail" title="单条详情（快捷键：↑ / ↓ 切换消息）">单条详情</button>
+                        <button type="button" class="seg-btn" data-view-mode="stream" title="当前分支连续阅读流（快捷键：↑ / ↓ 切换消息）">连续阅读流</button>
                     </div>
+                    <button type="button" class="btn btn-icon" id="btn-reading-width" title="切换满宽 / 适中页宽（也可拖拽正文左右边缘调节，双击边缘复位）" aria-label="切换满宽或适中页宽" aria-pressed="false">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6v12M20 6v12"/><path d="M7 12h10M7 12l3-3M7 12l3 3M17 12l-3-3M17 12l-3 3"/></svg>
+                    </button>
                 </div>
-                <button type="button" class="btn btn-accent" id="btn-open-export">⚙ 导出设置</button>
-                <button type="button" class="btn btn-icon" id="btn-theme" title="切换深色 / 浅色暖色主题" aria-label="切换主题">
-                    <svg id="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
-                </button>
+                <div class="topbar-spacer"></div>
+                <span class="asset-sync-status" id="asset-sync-status" role="status" hidden></span>
+                <div class="topbar-group topbar-export-group">
+                    <button type="button" class="btn" id="btn-copy-md" title="按当前勾选与导出设置复制 Markdown">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                        <span>复制 Markdown</span>
+                    </button>
+                    <button type="button" class="btn" id="btn-download-md" title="下载当前勾选的 Markdown (.md)">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg>
+                        <span>下载 Markdown</span>
+                    </button>
+                    <button type="button" class="btn" id="btn-download-zip" title="下载当前勾选的 Markdown 与内嵌附件 (.zip)">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></svg>
+                        <span>下载 ZIP</span>
+                    </button>
+                    <button type="button" class="btn" id="btn-download-json" title="另存当前会话归档 JSON (.json)">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
+                        <span>下载 JSON</span>
+                    </button>
+                    <div class="download-split" id="download-split">
+                        <button type="button" class="btn" id="btn-download-menu" aria-haspopup="menu" aria-expanded="false" title="按标记无损直出与批量标记管理">标记与管理 <span aria-hidden="true">▾</span></button>
+                        <div class="copy-menu download-menu" id="download-menu" role="menu" hidden>
+                            <div class="copy-menu-label" id="copy-menu-scope-label">当前范围标记直出（不改勾选）</div>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="undeleted" data-mode="copy"><span>复制：全部未删</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="starred" data-mode="copy"><span>复制：仅星标</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-mark-export="completed" data-mode="copy"><span>复制：仅已完成</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
+                            <div class="copy-menu-sep" role="separator"></div>
+                            <div class="copy-menu-label">无损按标记直下载（不改勾选）</div>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="md"><span>全部未删：下载 .md</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="undeleted" data-dl-format="zip"><span>全部未删：下载 .zip</span><span class="menu-count" data-mark-count="undeleted">(0)</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="md"><span>仅星标：下载 .md</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="starred" data-dl-format="zip"><span>仅星标：下载 .zip</span><span class="menu-count" data-mark-count="starred">(0)</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="md"><span>仅已完成：下载 .md</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-dl-export="completed" data-dl-format="zip"><span>仅已完成：下载 .zip</span><span class="menu-count" data-mark-count="completed">(0)</span></button>
+                            <div class="copy-menu-sep" role="separator"></div>
+                            <div class="copy-menu-label">当前勾选批量标记管理</div>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="completed"><span class="menu-inline-label"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.7 2.7L16.2 9"/></svg>将已选标为已完成</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="starred"><span class="menu-inline-label"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2.6 15 8.7 21.6 9.6 16.8 14.3 17.9 20.9 12 17.8 6.1 20.9 7.2 14.3 2.4 9.6 9 8.7"/></svg>将已选标为星标</span></button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-batch-mark="deleted"><span class="menu-inline-label"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>将已选标为删除</span></button>
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-accent" id="btn-open-export" title="导出设置">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></svg>
+                        <span>导出设置</span>
+                    </button>
+                    <button type="button" class="btn btn-icon" id="btn-theme" title="切换深色 / 浅色暖色主题" aria-label="切换主题">
+                        <svg id="theme-icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+                    </button>
+                </div>
             </div>
         </header>
 
@@ -178,6 +197,13 @@
                             <code id="conv-model" class="model-code">—</code>
                             <span id="conv-count" class="meta-count">0 条</span>
                             <span id="checked-summary" class="meta-checked">已选 0 / 0 条</span>
+                            <div class="left-compact-links" aria-label="批量勾选快捷操作">
+                                <button type="button" class="link-btn" id="btn-select-all-visible">全选</button>
+                                <span class="link-sep" aria-hidden="true">·</span>
+                                <button type="button" class="link-btn" id="btn-select-none-visible">清空</button>
+                                <span class="link-sep" aria-hidden="true">·</span>
+                                <button type="button" class="link-btn" id="btn-reset-overrides">恢复默认</button>
+                            </div>
                         </div>
                         <div class="info-search-row">
                             <input type="search" id="msg-search" class="search-input" placeholder="搜索当前列表摘要…" aria-label="搜索消息摘要">
@@ -185,34 +211,22 @@
                             <button type="button" class="btn btn-small jump-btn" id="btn-jump-last" title="跳至最新">最新</button>
                         </div>
                         <div class="info-seg-row">
-                            <span class="seg-label">范围</span>
-                            <div class="seg-group flex-1" id="branch-scope-toggle">
-                                <button type="button" class="seg-btn active" data-scope="current">当前分支</button>
-                                <button type="button" class="seg-btn" data-scope="all">全部分支</button>
-                            </div>
-                        </div>
-                        <div class="info-seg-row">
-                            <span class="seg-label">密度</span>
-                            <div class="seg-group flex-1" id="density-toggle">
-                                <button type="button" class="seg-btn active" data-density="compact">紧凑</button>
-                                <button type="button" class="seg-btn" data-density="comfortable">宽松</button>
-                            </div>
-                        </div>
-                        <div class="info-seg-row">
-                            <span class="seg-label">筛选</span>
-                            <div class="seg-group flex-1" id="mark-filter-toggle">
+                            <div class="seg-group flex-full" id="mark-filter-toggle">
                                 <button type="button" class="seg-btn active" data-mark-filter="all">全部</button>
                                 <button type="button" class="seg-btn" data-mark-filter="starred">星标</button>
                                 <button type="button" class="seg-btn" data-mark-filter="completed">完成</button>
                                 <button type="button" class="seg-btn" data-mark-filter="undeleted">未删</button>
                             </div>
                         </div>
-                        <div class="left-compact-links" aria-label="批量勾选快捷操作">
-                            <button type="button" class="link-btn" id="btn-select-all-visible">全选</button>
-                            <span class="link-sep" aria-hidden="true">·</span>
-                            <button type="button" class="link-btn" id="btn-select-none-visible">清空</button>
-                            <span class="link-sep" aria-hidden="true">·</span>
-                            <button type="button" class="link-btn" id="btn-reset-overrides">恢复默认</button>
+                        <div class="info-seg-pair">
+                            <div class="seg-group" id="branch-scope-toggle">
+                                <button type="button" class="seg-btn active" data-scope="current">当前分支</button>
+                                <button type="button" class="seg-btn" data-scope="all">全部分支</button>
+                            </div>
+                            <div class="seg-group" id="density-toggle">
+                                <button type="button" class="seg-btn active" data-density="compact">紧凑</button>
+                                <button type="button" class="seg-btn" data-density="comfortable">宽松</button>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -230,7 +244,7 @@
     <div class="modal-backdrop" id="export-modal" hidden>
         <div class="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-dialog-title">
             <div class="dialog-header">
-                <h2 id="export-dialog-title">⚙ 导出设置</h2>
+                <h2 id="export-dialog-title"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></svg><span>导出设置</span></h2>
                 <button type="button" class="btn btn-icon" id="btn-close-export" aria-label="关闭导出设置">
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
                 </button>
