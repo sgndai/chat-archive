@@ -2688,12 +2688,25 @@
         });
     }
 
+    function isCrossSiteGeminiPrivatePendingUrl(remote) {
+        try {
+            const u = new URL(remote);
+            const h = u.hostname.toLowerCase();
+            if (h !== 'lh3.google.com' && h !== 'lh3.googleusercontent.com') return false;
+            if (!/^(?:\/u\/\d+)?\/(?:rd-)?gg(?:-[a-z0-9]+|mp)?\//i.test(u.pathname)) return false;
+            const ownHost = String((typeof location !== 'undefined' && location.hostname) || '').toLowerCase();
+            return !(ownHost === 'google.com' || ownHost.endsWith('.google.com'));
+        } catch (_) {
+            return false;
+        }
+    }
+
     function buildPendingImageElement(conv, b, rec) {
         const box = document.createElement('div');
         box.className = 'media-block asset-pending-image';
         if (b.assetId) box.dataset.pendingAsset = b.assetId;
         const remote = b.remoteUrl || rec?.remote_url || b.url || '';
-        if (isSafeHttpUrl(remote)) {
+        if (isSafeHttpUrl(remote) && !isCrossSiteGeminiPrivatePendingUrl(remote)) {
             const img = document.createElement('img');
             img.className = 'msg-image';
             img.src = remote;
@@ -4439,7 +4452,9 @@
         const origLink = $('lightbox-orig-link');
         if (origLink) {
             let orig = '';
-            if (curRec && curRec.status !== 'failed' && ((curRec.encoding === 'utf8' && curRec.data) || hasAssetBinary(curRec))) {
+            if (curRec && curRec.quality !== 'full' && isSafeHttpUrl(curRec.full_url || '')) {
+                orig = curRec.full_url;
+            } else if (curRec && curRec.status !== 'failed' && ((curRec.encoding === 'utf8' && curRec.data) || hasAssetBinary(curRec))) {
                 orig = curRec.encoding === 'utf8' ? curRec.data : getEmbeddedImageSrc(curRec, curRec.mime_type);
             } else {
                 const remote = isSafeHttpUrl(item.origUrl || '') ? item.origUrl : (item.src || '');

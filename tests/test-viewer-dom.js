@@ -2644,15 +2644,15 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.ok(sItem && sItem.querySelector('.msg-file-strip') && sItem.querySelectorAll('.msg-file-strip .file-chip').length === 3 && sItem.querySelector('.msg-image-gallery[data-count="2"]'), 'stream card groups file strip and 2-col image gallery identically');
 
         // Pending image: compact box + non-flow badge + error stays compact + embedded replaces in place
-        conv.assets.fc_pend = { status: 'pending', mime_type: 'image/png', filename: 'pend.png', remote_url: 'https://lh3.google.com/gg/pend-remote.png' };
-        node.blocks = node.blocks.concat([{ type: 'image', assetId: 'fc_pend', filename: 'pend.png', mimeType: 'image/png', remoteUrl: 'https://lh3.google.com/gg/pend-remote.png', status: 'pending' }]);
+        conv.assets.fc_pend = { status: 'pending', mime_type: 'image/png', filename: 'pend.png', remote_url: 'https://lh3.google.com/img/pend-remote.png' };
+        node.blocks = node.blocks.concat([{ type: 'image', assetId: 'fc_pend', filename: 'pend.png', mimeType: 'image/png', remoteUrl: 'https://lh3.google.com/img/pend-remote.png', status: 'pending' }]);
         app._getState().state.activeSessionId = 'sess-pend-dom';
         showDetailNode(w, app, node.id);
         const pSlot = () => d.querySelector('[data-asset-slot="fc_pend"]');
         assert.ok(pSlot().querySelector('.asset-pending-image') && !pSlot().querySelector('.asset-pending'), 'pending image uses compact placeholder not wide text bar');
         assert.strictEqual(pSlot().querySelector('.asset-pending-badge').textContent, '离线转存中…');
         const pendImg = pSlot().querySelector('img.msg-image');
-        assert.strictEqual(pendImg.getAttribute('src'), 'https://lh3.google.com/gg/pend-remote.png');
+        assert.strictEqual(pendImg.getAttribute('src'), 'https://lh3.google.com/img/pend-remote.png');
         pendImg.dispatchEvent(new w.Event('error'));
         assert.ok(pSlot().querySelector('.asset-pending-image') && !pSlot().querySelector('.attachment-card.is-failed'), 'failed remote while pending keeps soft compact box without failed card');
         assert.ok(pendImg.classList.contains('is-load-failed'), 'broken image hidden softly inside placeholder');
@@ -3429,6 +3429,64 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
             assert.strictEqual(w.__hlXss, undefined, 'script/onclick not executed');
             assert.strictEqual(mb.querySelector('script'), null);
             void selectedStr;
+        } finally { dom.window.close(); }
+    });
+
+    await test('v1.1.6 跨站工作台 Gemini /gg* pending 不挂外链 img 只渲染离线转存中占位，二进制更新原位替换 blob: 图', () => {
+        const dom = createViewerDom('https://sgndai.github.io/chat-archive/');
+        try {
+            const w = dom.window, d = w.document, app = w.ChatArchive.App;
+            assert.strictEqual(app.loadArchiveData(loadFixture('gemini-archive-sample.json'), 'gg-pend.json'), true);
+            app.switchViewMode('detail');
+            const conv = app._getState().currentConv();
+            const nodes = conv.defaultActivePathIds.map((id) => conv.nodesById.get(id)).filter((n) => n && !n.isHidden && !w.ChatArchive.Adapters.PROCESS_KINDS.has(n.kind));
+            const n1 = nodes[0], n2 = nodes[2] || nodes[1];
+            conv.assets.gg_a = { status: 'pending', mime_type: 'image/png', filename: 'a.png', remote_url: 'https://lh3.googleusercontent.com/gg/RealTokA=s0' };
+            conv.assets.gg_b = { status: 'pending', mime_type: 'image/png', filename: 'b.png', remote_url: 'https://lh3.google.com/u/2/gg/RealTokB=w800' };
+            conv.assets.gg_c = { status: 'pending', mime_type: 'image/png', filename: 'c.png', remote_url: 'https://lh3.googleusercontent.com/rd-gg/RdTokC' };
+            conv.assets.non_gg = { status: 'pending', mime_type: 'image/png', filename: 'd.png', remote_url: 'https://lh3.googleusercontent.com/img/normalTok=s0' };
+            n1.blocks = [
+                { type: 'image', assetId: 'gg_a', filename: 'a.png', mimeType: 'image/png', remoteUrl: 'https://lh3.googleusercontent.com/gg/RealTokA=s0', status: 'pending' },
+                { type: 'image', assetId: 'gg_b', filename: 'b.png', mimeType: 'image/png', remoteUrl: 'https://lh3.google.com/u/2/gg/RealTokB=w800', status: 'pending' },
+                { type: 'image', assetId: 'gg_c', filename: 'c.png', mimeType: 'image/png', remoteUrl: 'https://lh3.googleusercontent.com/rd-gg/RdTokC', status: 'pending' }
+            ];
+            n2.blocks = [
+                { type: 'image', assetId: 'non_gg', filename: 'd.png', mimeType: 'image/png', remoteUrl: 'https://lh3.googleusercontent.com/img/normalTok=s0', status: 'pending' }
+            ];
+            app._getState().state.activeSessionId = 'sess-gg-pend';
+            app.jumpToNode(n1.id);
+            app.switchViewMode('detail', n1.id);
+
+            for (const aid of ['gg_a', 'gg_b', 'gg_c']) {
+                const slot = d.querySelector(`[data-asset-slot="${aid}"]`);
+                assert.ok(slot && slot.querySelector('.asset-pending-image'), aid + ' renders .asset-pending-image placeholder');
+                assert.strictEqual(slot.querySelector('img'), null, aid + ' mounts NO external <img> on non-google workbench origin');
+                assert.strictEqual(slot.querySelector('.asset-pending-badge').textContent, '离线转存中…', aid + ' shows clean 离线转存中… badge');
+            }
+            app.jumpToNode(n2.id);
+            app.switchViewMode('detail', n2.id);
+            const nonGgSlot = d.querySelector('[data-asset-slot="non_gg"]');
+            assert.ok(nonGgSlot.querySelector('img.msg-image'), 'non-gg path keeps remote preview on non-google origin');
+
+            // Back to n1 and deliver binary rawBuffer for gg_a -> slot wrapper preserved, blob: <img> mounted
+            app.jumpToNode(n1.id);
+            app.switchViewMode('detail', n1.id);
+            const beforeSlot = d.querySelector('[data-asset-slot="gg_a"]');
+            const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: {
+                    type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-gg-pend',
+                    updates: [{ assetId: 'gg_a', record: { status: 'embedded', encoding: 'binary', data: '', rawBuffer: png.buffer.slice(0), byte_size: png.length, mime_type: 'image/png', mime: 'image/png', filename: 'a.png', quality: 'preview', full_url: 'https://lh3.google.com/gg/RealTokA=s0' } }],
+                    progress: { done: 1, total: 3 }
+                },
+                origin: 'https://gemini.google.com'
+            }));
+            const afterSlot = d.querySelector('[data-asset-slot="gg_a"]');
+            assert.strictEqual(afterSlot, beforeSlot, 'slot wrapper node preserved for in-place replacement');
+            assert.strictEqual(afterSlot.querySelector('.asset-pending-badge'), null, 'pending badge removed after binary arrives');
+            const img = afterSlot.querySelector('img.msg-image');
+            assert.ok(img && img.src.startsWith('blob:'), 'embedded binary renders local blob: <img>: ' + (img && img.src));
+            assert.strictEqual(afterSlot.querySelector('.asset-pending-image'), null, 'pending placeholder container replaced');
         } finally { dom.window.close(); }
     });
 

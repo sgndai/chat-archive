@@ -366,7 +366,7 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(hdr.includes('// @version      1.1.5'), 'version bumped to 1.1.5');
+        assert.ok(hdr.includes('// @version      1.1.6'), 'version bumped to 1.1.6');
         assert.strictEqual(us.CONCURRENCY, 6, 'CONCURRENCY raised to 6');
         assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
         assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
@@ -1513,6 +1513,249 @@ async function run() {
             assert.strictEqual(fullRec.quality, 'full');
             assert.ok(fullRec.rawBuffer && fullRec.rawBuffer.byteLength === pngBytes.length);
             assert.ok(gmUrls.some((u) => /BinPicToken.*=s0$/.test(u.split('?')[0])), 'fullRes fetched =s0: ' + gmUrls.join(','));
+        } finally {
+            dom.window.close();
+            viewerDom.window.close();
+        }
+    });
+
+    await test('v1.1.6 真实 hNvQHb A[3] lh3.googleusercontent.com/gg 载荷：无 DOM 静态合成 lh3.google.com 并置顶', () => {
+        const tok = 'AATV_realHNvqHb_Tok-123';
+        const job = { url: `https://lh3.googleusercontent.com/gg/${tok}=s0`, rawUrl: `https://lh3.googleusercontent.com/gg/${tok}`, downloadUrl: '', mime: 'image/png', filename: 'gg.png' };
+        const firstUcIdx = (arr) => arr.findIndex((u) => u.includes('lh3.googleusercontent.com'));
+        const lastGoogleIdx = (arr) => arr.reduce((m, u, i) => u.startsWith('https://lh3.google.com/') ? i : m, -1);
+
+        const c1 = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', pathname: '/app/0123456789abcdef' });
+        assert.strictEqual(c1[0], `https://lh3.google.com/gg/${tok}=s0`, 'empty DOM on /app/xxx: synthesized lh3.google.com =s0 ranks first');
+        const gS0Last = c1.reduce((m, u, i) => u.startsWith('https://lh3.google.com/') && /=s0$/.test(u.split('?')[0]) ? i : m, -1);
+        const uS0First = c1.findIndex((u) => u.includes('lh3.googleusercontent.com') && /=s0$/.test(u.split('?')[0]));
+        assert.ok(gS0Last >= 0 && uS0First > gS0Last, 'lh3.google.com =s0 precedes lh3.googleusercontent.com =s0: ' + JSON.stringify(c1));
+        assert.ok(c1.indexOf(job.rawUrl) > uS0First, 'raw-fallback stays after all =s0 candidates');
+        assert.ok(c1.includes(`https://lh3.googleusercontent.com/gg/${tok}=s0`), 'lh3.googleusercontent.com =s0 kept as lower fallback');
+        assert.ok(c1.includes(job.rawUrl), 'raw non-s0 URL kept at tail');
+
+        const c2 = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', pathname: '/u/2/app/0123456789abcdef' });
+        assert.strictEqual(c2[0], `https://lh3.google.com/u/2/gg/${tok}=s0`, 'empty DOM on /u/2/app/xxx: statically synthesizes /u/2/gg =s0 from lh3.googleusercontent.com');
+        assert.strictEqual(c2[1], `https://lh3.google.com/gg/${tok}=s0`, 'direct lh3.google.com =s0 follows account-s0');
+        const uS0Idx2 = c2.findIndex((u) => u.includes('lh3.googleusercontent.com') && /=s0$/.test(u.split('?')[0]));
+        assert.ok(uS0Idx2 > c2.indexOf(`https://lh3.google.com/gg/${tok}=s0`), '/u/2 page: /u/2 and direct google =s0 both precede usercontent =s0');
+
+        const domTok = 'DifferentLiveDomToken';
+        const c3 = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', pathname: '/app/0123456789abcdef', domUrl: `https://lh3.google.com/gg/${domTok}=w400` });
+        const domS0Idx = c3.indexOf(`https://lh3.google.com/gg/${domTok}=s0`);
+        assert.ok(domS0Idx > 0 && domS0Idx < firstUcIdx(c3), 'different domUrl token also placed in direct-s0 lh3.google.com tier ahead of usercontent');
+
+        assert.strictEqual(us.isGeminiGgPrivateUrl('https://lh3.googleusercontent.com/rd-gg/AbC=w1280'), true);
+        assert.strictEqual(us.isGeminiGgPrivateUrl('https://lh3.google.com/u/3/ggmp/AbC'), true);
+        assert.strictEqual(us.isGeminiGgPrivateUrl('https://lh3.googleusercontent.com/gg-xy9/AbC'), true);
+        assert.strictEqual(us.isGeminiGgPrivateUrl('https://lh3.google.com/img/notgg'), false);
+        assert.strictEqual(us.candidateHostStrategy(`https://lh3.google.com/u/2/gg/${tok}=w1280`), 'lh3-google-account');
+        assert.strictEqual(us.candidateHostStrategy(`https://lh3.google.com/gg/${tok}=s0`), 'lh3-google-direct');
+        assert.strictEqual(us.candidateHostStrategy(`https://lh3.google.com/gg/${tok}`), 'lh3-google-direct');
+        assert.strictEqual(us.candidateHostStrategy(`https://lh3.googleusercontent.com/gg/${tok}=w1280`), 'lh3-usercontent');
+        assert.strictEqual(us.candidateHostStrategy('https://contribution.usercontent.google.com/download?c=x'), 'download-alt');
+    });
+
+    await test('v1.1.6 fetchViaGM 超时与断连立即 break 不乘 3，403/登录页仍重试 cookiePartition 且 preview 超时收紧 6s', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const walkStrip = (root) => {
+            if (!Array.isArray(root)) return;
+            for (let i = root.length - 1; i >= 0; i--) {
+                if (us.isGeminiGeneratedImageLeaf(root[i])) root.splice(i, 1);
+                else walkStrip(root[i]);
+            }
+        };
+        const baseTurn = JSON.parse(JSON.stringify(pageInner[0][0]));
+        walkStrip(baseTurn);
+        const t1 = JSON.parse(JSON.stringify(baseTurn));
+        const t2 = JSON.parse(JSON.stringify(baseTurn));
+        t1[0][1] = 'r_to_1'; t2[0][1] = 'r_to_2';
+        const att = (tok, cId) => [0, 1, tok + '.png', `https://lh3.googleusercontent.com/gg/${tok}`, 0,0,0,[null, `https://contribution.usercontent.google.com/download?c=${cId}`],0,0,0,'image/png'];
+        t1[2][0][4] = [[null, null, null, [att('ToTimeout1', 'bad1')]]];
+        t2[2][0][4] = [[null, null, null, [att('NetErr2', 'bad2')]]];
+        pageInner[0] = [t1, t2];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7, 7, 7]);
+
+        const dom = new JSDOM('<!doctype html><html><body><main><p>chat</p></main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        const postedLoads = [];
+        const postedUpdates = [];
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+            else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') postedUpdates.push({ msg, origin });
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('no cross-origin pageFetch expected'));
+        };
+        const gmCalls = [];
+        w.GM_xmlhttpRequest = (opts) => {
+            const u = new URL(opts.url);
+            const host = u.hostname;
+            gmCalls.push({ url: opts.url, host, timeout: opts.timeout, partition: opts.cookiePartition ? opts.cookiePartition.topLevelSite : null });
+            if (host === 'lh3.google.com') {
+                setTimeout(() => opts.onload({ status: 403, response: new TextEncoder().encode('forbidden').buffer, responseHeaders: 'Content-Type: text/plain' }), 2);
+                return { abort() {} };
+            }
+            if (host === 'lh3.googleusercontent.com') {
+                if (opts.url.includes('ToTimeout1')) {
+                    setTimeout(() => { if (opts.ontimeout) opts.ontimeout(); }, 3);
+                    return { abort() {} };
+                }
+                setTimeout(() => { if (opts.onerror) opts.onerror({ statusText: 'net::ERR_CONNECTION_RESET' }); }, 3);
+                return { abort() {} };
+            }
+            if (host === 'contribution.usercontent.google.com') {
+                setTimeout(() => opts.onload({ status: 404, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }), 3);
+                return { abort() {} };
+            }
+            setTimeout(() => opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }), 2);
+            return { abort() {} };
+        };
+        try {
+            w.eval(src);
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const until = async (fn, label) => { for (let i = 0; i < 200; i++) { if (fn()) return; await sleep(20); } throw new Error('timeout waiting: ' + label); };
+            await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+            w.document.getElementById('chat-archive-controls').shadowRoot.querySelector('[data-role="preview"]').click();
+            await until(() => postedLoads.length === 1, 'initial archive pushed');
+            const sessionId = postedLoads[0].msg.sessionId;
+            const assetKeys = Object.keys(postedLoads[0].msg.data.content.assets || {});
+            await until(() => assetKeys.filter((k) => postedUpdates.some((u) => u.msg.sessionId === sessionId && u.msg.updates.some((x) => x.assetId === k))).length >= 2, 'both image jobs reached terminal update');
+
+            const ucCalls = gmCalls.filter((c) => c.host === 'lh3.googleusercontent.com');
+            assert.ok(ucCalls.length >= 2, 'lh3.googleusercontent.com candidates reached after google.com 403s');
+            assert.ok(ucCalls.some((c) => c.url.includes('ToTimeout1')) && ucCalls.some((c) => c.url.includes('NetErr2')), 'both timeout and connection-error hosts exercised');
+            const ucByUrl = new Map();
+            for (const c of ucCalls) ucByUrl.set(c.url, (ucByUrl.get(c.url) || 0) + 1);
+            for (const [url, count] of ucByUrl) assert.strictEqual(count, 1, 'timed-out / connection-error URL requested only ONCE (no 3x cookiePartition retry): ' + url);
+            assert.ok(ucCalls.some((c) => c.url.includes('ToTimeout1') && c.timeout === 6000), 'preview usercontent timeout attempt used tightened 6000ms budget');
+
+            const g403 = gmCalls.filter((c) => c.host === 'lh3.google.com' && c.url.includes('ToTimeout1'));
+            const g403ByUrl = new Map();
+            for (const c of g403) g403ByUrl.set(c.url, (g403ByUrl.get(c.url) || 0) + 1);
+            assert.ok(Array.from(g403ByUrl.values()).some((n) => n === 3), 'HTTP 403 auth failures still try default + 2 cookiePartitions');
+        } finally {
+            dom.window.close();
+            viewerDom.window.close();
+        }
+    });
+
+    await test('v1.1.6 多图 streamAssetsToOpener 真实 A[3] 载荷零试错命中 lh3.google.com =w1280 且 fullRes 首枪 =s0', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const walkStrip = (root) => {
+            if (!Array.isArray(root)) return;
+            for (let i = root.length - 1; i >= 0; i--) {
+                if (us.isGeminiGeneratedImageLeaf(root[i])) root.splice(i, 1);
+                else walkStrip(root[i]);
+            }
+        };
+        const baseTurn = JSON.parse(JSON.stringify(pageInner[0][0]));
+        walkStrip(baseTurn);
+        const toks = ['HnvqhbRealTok_A', 'HnvqhbRealTok_B', 'HnvqhbRealTok_C', 'HnvqhbRealTok_D'];
+        const mkTurn = (idx, pair) => {
+            const t = JSON.parse(JSON.stringify(baseTurn));
+            t[0][1] = `r_hnvqhb_${idx}`;
+            t[2][0][4] = [[null, null, null, pair.map((tok) => [0, 1, tok + '.png', `https://lh3.googleusercontent.com/gg/${tok}`, 0,0,0,[null, ''],0,0,0,'image/png'])]];
+            return t;
+        };
+        pageInner[0] = [mkTurn(0, [toks[2], toks[3]]), mkTurn(1, [toks[0], toks[1]])];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9, 9, 8, 8]);
+
+        const dom = new JSDOM('<!doctype html><html><body><main><p>virtual scroll empty DOM</p></main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        const postedLoads = [];
+        const postedUpdates = [];
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+            else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') postedUpdates.push({ msg, origin });
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('no cross-origin pageFetch expected'));
+        };
+        let gmLog = [];
+        w.GM_xmlhttpRequest = (opts) => {
+            gmLog.push({ url: opts.url, timeout: opts.timeout, partition: opts.cookiePartition || null });
+            const u = new URL(opts.url);
+            if (u.hostname === 'lh3.google.com') {
+                setTimeout(() => opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png\r\n' }), 4);
+            }
+            // lh3.googleusercontent.com (or any other host) intentionally hangs like real cross-site 302 stall.
+            return { abort() {} };
+        };
+        try {
+            w.eval(src);
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const until = async (fn, label) => { for (let i = 0; i < 250; i++) { if (fn()) return; await sleep(20); } throw new Error('timeout waiting: ' + label); };
+            await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+            w.document.getElementById('chat-archive-controls').shadowRoot.querySelector('[data-role="preview"]').click();
+            await until(() => postedLoads.length === 1, 'initial archive pushed');
+            const sessionId = postedLoads[0].msg.sessionId;
+            await until(() => postedUpdates.flatMap((u) => u.msg.updates).filter((x) => x.record.status === 'embedded').length >= 4, 'all 4 images embedded without touching hanging usercontent');
+
+            assert.strictEqual(gmLog.length, 4, 'exactly 4 GM calls (1 probe + 3 concurrent, zero failed trial requests): ' + JSON.stringify(gmLog));
+            for (const c of gmLog) {
+                assert.strictEqual(new URL(c.url).hostname, 'lh3.google.com', 'every stream request on lh3.google.com');
+                assert.ok(/\/gg\/HnvqhbRealTok_[A-D]=w1280$/.test(new URL(c.url).pathname), 'preview request directly =w1280: ' + c.url);
+                assert.strictEqual(c.timeout, 6000, 'preview GM timeout is 6000ms');
+            }
+            for (const tok of toks) {
+                const upd = postedUpdates.flatMap((u) => u.msg.updates).find((x) => x.record.full_url && x.record.full_url.includes(`/gg/${tok}=s0`));
+                assert.ok(upd, tok + ' binary record full_url on lh3.google.com =s0');
+                assert.strictEqual(upd.record.remote_url, `https://lh3.google.com/gg/${tok}=s0`, tok + ' remote_url rewritten to lh3.google.com');
+                assert.strictEqual(upd.record.encoding, 'binary');
+                assert.strictEqual(upd.record.quality, 'preview');
+            }
+
+            // fullRes:true retry via LOOMINARY_RETRY_ASSET -> first shot lh3.google.com/gg/<TOKEN>=s0 with 12000ms timeout
+            const targetTok = toks[1];
+            const targetAid = postedUpdates.flatMap((u) => u.msg.updates).find((x) => x.record.full_url && x.record.full_url.includes(`/gg/${targetTok}=s0`)).assetId;
+            gmLog = [];
+            postedUpdates.length = 0;
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: targetAid, fullRes: true },
+                origin: 'https://sgndai.github.io', source: vWin
+            }));
+            await until(() => postedUpdates.flatMap((u) => u.msg.updates).some((x) => x.assetId === targetAid && x.record.quality === 'full'), 'fullRes upgrade pushed');
+            assert.strictEqual(gmLog.length, 1, 'fullRes upgrade made zero trial requests: ' + JSON.stringify(gmLog));
+            assert.strictEqual(gmLog[0].url, `https://lh3.google.com/gg/${targetTok}=s0`, 'fullRes first shot directly lh3.google.com/gg/<TOKEN>=s0');
+            assert.strictEqual(gmLog[0].timeout, 12000, 'fullRes GM timeout stays 12000ms');
+            const fullRec = postedUpdates.flatMap((u) => u.msg.updates).find((x) => x.assetId === targetAid).record;
+            assert.strictEqual(fullRec.rawBuffer.byteLength, pngBytes.length);
+            assert.strictEqual(fullRec.full_url, `https://lh3.google.com/gg/${targetTok}=s0`);
         } finally {
             dom.window.close();
             viewerDom.window.close();
