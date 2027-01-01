@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.2.0
+// @version      1.2.1
 // @description  将 ChatGPT 与 Gemini 对话后台静默同步到工作台，支持聊天页直下纯文本/带图 Markdown、全量 ZIP 与 JSON 归档。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -24,9 +24,9 @@
 // @grant        window.focus
 // @grant        unsafeWindow
 // @require      https://sgndai.github.io/chat-archive/vendor/jszip.min.js
-// @require      https://sgndai.github.io/chat-archive/content-normalizer.js?v=20270112
-// @require      https://sgndai.github.io/chat-archive/adapters.js?v=20270112
-// @require      https://sgndai.github.io/chat-archive/markdown-builder.js?v=20270112
+// @require      https://sgndai.github.io/chat-archive/content-normalizer.js?v=20270113
+// @require      https://sgndai.github.io/chat-archive/adapters.js?v=20270113
+// @require      https://sgndai.github.io/chat-archive/markdown-builder.js?v=20270113
 // @connect      contribution.usercontent.google.com
 // @connect      usercontent.google.com
 // @connect      googleusercontent.com
@@ -377,7 +377,7 @@
             }
             return { job, idx, isImg, order };
         }).sort((a, b) => {
-            if (a.isImg !== b.isImg) return a.isImg ? -1 : 1;
+            if (a.isImg !== b.isImg) return a.isImg ? 1 : -1;
             if (a.isImg && b.isImg && a.order !== b.order) return b.order - a.order;
             return a.idx - b.idx;
         }).map((x) => x.job);
@@ -713,32 +713,6 @@
         }
     }
 
-    function buildBinaryEmbeddedRecord(bytesInput, meta = {}) {
-        const bytes = bytesInput instanceof Uint8Array
-            ? bytesInput
-            : (ArrayBuffer.isView(bytesInput) ? new Uint8Array(bytesInput.buffer, bytesInput.byteOffset, bytesInput.byteLength) : new Uint8Array(bytesInput || 0));
-        const filename = meta.filename || 'attachment';
-        const mimeType = resolveMimeType(meta.mimeType, bytes, filename);
-        const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-        return {
-            filename,
-            mime: mimeType,
-            mime_type: mimeType,
-            size: ab.byteLength,
-            byte_size: ab.byteLength,
-            encoding: 'binary',
-            data: '',
-            rawBuffer: ab,
-            quality: meta.quality === 'full' ? 'full' : 'preview',
-            full_url: meta.fullUrl || meta.full_url || '',
-            origin: meta.origin || 'user_upload',
-            status: 'embedded',
-            error: null,
-            remote_url: meta.url || meta.remoteUrl || '',
-            message_refs: normalizeRefs(meta.messageRefs || meta.messageRef)
-        };
-    }
-
     const HL_COLOR_NAMES = ['yellow', 'green', 'blue', 'pink', 'purple'];
     const HL_COLOR_HUES = { yellow: 48, green: 138, blue: 204, pink: 332, purple: 272 };
 
@@ -1041,16 +1015,22 @@
     }
 
     function planGeminiAssetJobs(allTurnsOldestFirst, modeOrBool = true, originBase = 'https://gemini.google.com', warnings = null) {
+        const totalTurns = (allTurnsOldestFirst || []).length;
         const rawJobs = [];
         (allTurnsOldestFirst || []).forEach((T, turnIdx) => {
             const responseId = T?.[0]?.[1];
             if (!responseId) return;
             const userRef = `user:${responseId}`;
-            for (const att of getGeminiUserAttachmentRefs(T, originBase, warnings)) rawJobs.push({ ...att, turnIndex: turnIdx, messageRef: userRef });
+            let userImgSeq = 0;
+            for (const att of getGeminiUserAttachmentRefs(T, originBase, warnings)) {
+                const uImg = Boolean(att.isImage || isImageAssetJob(att));
+                rawJobs.push({ ...att, turnIndex: turnIdx, totalTurns, turnRole: 'user', ...(uImg ? { intraRoleImageIndex: userImgSeq++ } : {}), messageRef: userRef });
+            }
+            let assistantImgSeq = 0;
             for (const cand of getGeminiCandidateList(T)) {
                 const candRef = `cand:${responseId}:${cand[0]}`;
                 for (const img of extractGeminiGeneratedImages(cand)) {
-                    rawJobs.push({ ...img, turnIndex: turnIdx, origin: 'assistant_generated', messageRef: candRef });
+                    rawJobs.push({ ...img, turnIndex: turnIdx, totalTurns, turnRole: 'assistant', intraRoleImageIndex: assistantImgSeq++, origin: 'assistant_generated', messageRef: candRef });
                 }
                 for (const f of getGeminiCodeGeneratedFileRefs(cand)) {
                     rawJobs.push({ ...f, turnIndex: turnIdx, origin: 'assistant_generated', messageRef: candRef });
@@ -1082,6 +1062,9 @@
                     sizeBytes: Number(job.sizeBytes) || 0,
                     isImage: Boolean(job.isImage),
                     turnIndex: Number.isFinite(job.turnIndex) ? job.turnIndex : 0,
+                    totalTurns,
+                    turnRole: job.turnRole || '',
+                    intraRoleImageIndex: Number.isInteger(job.intraRoleImageIndex) ? job.intraRoleImageIndex : -1,
                     messageRefs: normalizeRefs(job.messageRef || job.messageRefs)
                 });
             }
@@ -1134,37 +1117,32 @@
             seen.add(full);
             out.push(full);
         };
-        const withLh3Tail = (urlStr, tail) => {
-            try {
-                const u = new URL(urlStr, originBase);
-                if (!isLh3HostName(u.hostname)) return '';
-                u.pathname = tail
-                    ? (LH3_FIFE_TAIL_RE.test(u.pathname) ? u.pathname.replace(LH3_FIFE_TAIL_RE, tail) : `${u.pathname}${tail}`)
-                    : u.pathname.replace(LH3_FIFE_TAIL_RE, '');
-                return u.toString();
-            } catch (_) { return ''; }
-        };
+        let rawPathname = '';
+        for (const raw of [job.rawUrl, job.url, env.domUrl]) {
+            if (typeof raw !== 'string' || !raw) continue;
+            try { const u = new URL(raw, originBase); rawPathname = u.pathname; if (rawPathname) break; } catch (_) {}
+        }
+        const noAcctP = rawPathname.replace(LH3_FIFE_TAIL_RE, '').replace(/^\/u\/\d+(?=\/)/i, '');
+        const isGgPrivate = GEMINI_GG_PATH_RE.test(noAcctP);
 
         if (env.domUrl) {
-            push(env.domUrl);
-            push(withLh3Tail(env.domUrl, targetTail));
-            push(withLh3Tail(env.domUrl, ''));
-        }
-
-        const lhPaths = [];
-        for (const raw of [job.url, job.rawUrl, env.domUrl]) {
-            if (typeof raw !== 'string' || !raw) continue;
             try {
-                const u = new URL(raw, originBase);
-                if (!isLh3HostName(u.hostname)) continue;
-                const baseP = u.pathname.replace(LH3_FIFE_TAIL_RE, '');
-                const noAcctP = baseP.replace(/^\/u\/\d+(?=\/)/i, '');
-                for (const p of [baseP, noAcctP]) if (p && !lhPaths.includes(p)) lhPaths.push(p);
+                const du = new URL(env.domUrl, originBase);
+                const domNoAcct = du.pathname.replace(LH3_FIFE_TAIL_RE, '').replace(/^\/u\/\d+(?=\/)/i, '');
+                if (domNoAcct) {
+                    for (const tail of [targetTail, '']) {
+                        push(`https://lh3.google.com${domNoAcct}${tail}`);
+                        if (acctNum) push(`https://lh3.google.com/u/${acctNum}${domNoAcct}${tail}`);
+                    }
+                }
             } catch (_) {}
         }
-        for (const p of lhPaths) {
-            push(`https://lh3.googleusercontent.com${p}${targetTail}`);
-            push(`https://lh3.googleusercontent.com${p}`);
+
+        if (noAcctP) {
+            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}${targetTail}`);
+            push(`https://lh3.google.com${noAcctP}${targetTail}`);
+            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}`);
+            push(`https://lh3.google.com${noAcctP}`);
         }
 
         for (const raw of [job.downloadUrl].filter(Boolean)) {
@@ -1179,34 +1157,44 @@
             } catch (_) {}
         }
 
-        for (const p of lhPaths) {
-            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${p}${targetTail}`);
-            push(`https://lh3.google.com${p}${targetTail}`);
-        }
-        for (const p of lhPaths) {
-            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${p}`);
-            push(`https://lh3.google.com${p}`);
+        if (!isGgPrivate && noAcctP) {
+            push(`https://lh3.googleusercontent.com${noAcctP}${targetTail}`);
+            push(`https://lh3.googleusercontent.com${noAcctP}`);
         }
 
         return out;
     }
 
     function collectGeminiDomImageHints(doc) {
-        const hints = [];
-        if (!doc || typeof doc.querySelectorAll !== 'function') return hints;
-        const root = doc.querySelector('main') || doc.querySelector('chat-window') || doc;
-        for (const img of root.querySelectorAll('img[src^="https://lh3.google"]')) {
-            const url = img.currentSrc || img.src || img.getAttribute('src') || '';
-            if (!/^https:\/\/lh3\.google/i.test(url)) continue;
+        const makeHint = (img) => {
+            const url = (img && (img.currentSrc || img.src || img.getAttribute('src'))) || '';
+            if (!/^https:\/\/lh3\.google/i.test(url)) return null;
+            try {
+                const p = new URL(url).pathname.replace(/^\/u\/\d+(?=\/)/i, '');
+                if (p.startsWith('/a/') || p.startsWith('/ogw/')) return null;
+            } catch (_) { return null; }
             const alt = String(img.getAttribute('alt') || '').trim();
             let ariaName = '';
             const holder = (typeof img.closest === 'function' && img.closest('button')) ||
                 (img.parentElement && typeof img.parentElement.querySelector === 'function' ? img.parentElement.querySelector('button[aria-label]') : null) ||
                 (img.parentElement && img.parentElement.parentElement && typeof img.parentElement.parentElement.querySelector === 'function' ? img.parentElement.parentElement.querySelector('button[aria-label]') : null);
             if (holder) ariaName = String(holder.getAttribute('aria-label') || '').trim();
-            hints.push({ url, alt, ariaName, img, ready: Boolean(img.complete && img.naturalWidth > 0) });
-        }
-        return hints;
+            return { url, alt, ariaName, img, ready: Boolean(img.complete && img.naturalWidth > 0) };
+        };
+        const hintsFromRoot = (rootEl) => {
+            const arr = [];
+            if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return arr;
+            for (const img of rootEl.querySelectorAll('img[src^="https://lh3.google"]')) {
+                const h = makeHint(img);
+                if (h) arr.push(h);
+            }
+            return arr;
+        };
+        if (!doc || typeof doc.querySelectorAll !== 'function') return { flatHints: [], userTurnImgs: [], modelTurnImgs: [] };
+        const root = doc.querySelector('main') || doc.querySelector('chat-window') || doc;
+        const userTurnImgs = Array.from(doc.querySelectorAll('user-query')).map((el) => hintsFromRoot(el));
+        const modelTurnImgs = Array.from(doc.querySelectorAll('model-response')).map((el) => hintsFromRoot(el));
+        return { flatHints: hintsFromRoot(root), userTurnImgs, modelTurnImgs };
     }
 
     function geminiLh3BasePath(url) {
@@ -1219,17 +1207,41 @@
         }
     }
 
-    function matchGeminiDomImageHint(job, hints) {
-        if (!Array.isArray(hints) || !hints.length) return null;
-        const jobPaths = [job.rawUrl, job.url].map(geminiLh3BasePath).filter(Boolean);
-        for (const h of hints) {
-            const hp = geminiLh3BasePath(h.url);
-            if (hp && jobPaths.some((jp) => jp === hp || jp.endsWith(hp.slice(hp.indexOf('.com') + 4)) || hp.endsWith(jp.slice(jp.indexOf('.com') + 4)))) return h;
+    function matchGeminiDomImageHint(job, hintsBundle) {
+        const flatHints = (hintsBundle && Array.isArray(hintsBundle.flatHints))
+            ? hintsBundle.flatHints
+            : (Array.isArray(hintsBundle) ? hintsBundle : []);
+        if (flatHints.length) {
+            const jobPaths = [job.rawUrl, job.url].map(geminiLh3BasePath).filter(Boolean);
+            for (const h of flatHints) {
+                const hp = geminiLh3BasePath(h.url);
+                if (hp && jobPaths.some((jp) => jp === hp || jp.endsWith(hp.slice(hp.indexOf('.com') + 4)) || hp.endsWith(jp.slice(jp.indexOf('.com') + 4)))) return h;
+            }
+            const fname = String(job.filename || '').trim();
+            if (fname && fname !== 'attachment') {
+                for (const h of flatHints) {
+                    if (h.alt === fname || h.ariaName === fname || (h.ariaName && h.ariaName.includes(fname))) return h;
+                }
+            }
         }
-        const fname = String(job.filename || '').trim();
-        if (fname && fname !== 'attachment') {
-            for (const h of hints) {
-                if (h.alt === fname || h.ariaName === fname || (h.ariaName && h.ariaName.includes(fname))) return h;
+        if (job && Number.isFinite(Number(job.turnIndex)) && Number.isFinite(Number(job.totalTurns)) && Number.isInteger(job.intraRoleImageIndex) && job.intraRoleImageIndex >= 0) {
+            const turnImgs = job.turnRole === 'user'
+                ? (hintsBundle && Array.isArray(hintsBundle.userTurnImgs) ? hintsBundle.userTurnImgs : [])
+                : (hintsBundle && Array.isArray(hintsBundle.modelTurnImgs) ? hintsBundle.modelTurnImgs : []);
+            const domTurnIdx = Number(job.turnIndex) - (Number(job.totalTurns) - turnImgs.length);
+            const inner = (domTurnIdx >= 0 && domTurnIdx < turnImgs.length) ? turnImgs[domTurnIdx] : null;
+            const h = Array.isArray(inner) ? inner[job.intraRoleImageIndex] : null;
+            if (h && h.ready && h.url) {
+                try {
+                    const u = new URL(h.url);
+                    const p = u.pathname.replace(/^\/u\/\d+(?=\/)/i, '');
+                    if (p.startsWith('/gg/')) {
+                        u.protocol = 'https:';
+                        u.hostname = 'lh3.google.com';
+                        u.port = '';
+                        return { ...h, url: u.toString() };
+                    }
+                } catch (_) {}
             }
         }
         return null;
@@ -1240,6 +1252,7 @@
             const mergedEnv = { ...env };
             const hint = env.domHints ? matchGeminiDomImageHint(job, env.domHints) : null;
             if (!mergedEnv.domUrl && hint) mergedEnv.domUrl = hint.url;
+            job.geminiEnv = mergedEnv;
             job.domImgHint = hint && hint.ready ? { url: hint.url, img: hint.img } : null;
             job.candidateUrls = buildGeminiCandidateUrls(job, mergedEnv);
         }
@@ -1587,122 +1600,95 @@
         return `${GM_BRIDGE_PREFIX}bell.${dir}.${sessionId}`;
     }
 
-    function arrayBufferToDataUrlViaFileReader(buf) {
-        return new Promise((resolve, reject) => {
-            const fr = new FileReader();
-            fr.onload = () => resolve(String(fr.result || ''));
-            fr.onerror = () => reject(fr.error || new Error('FileReader 编码失败'));
-            fr.readAsDataURL(new Blob([buf]));
-        });
+    function gmBridgeSerialize(msg) {
+        return JSON.stringify(msg);
     }
 
-    async function gmBridgeSerialize(msg) {
-        const rawList = [];
-        const m = JSON.parse(JSON.stringify(msg, (key, val) => {
-            if (key === 'rawBuffer' && val && typeof val.byteLength === 'number') {
-                const idx = rawList.length;
-                rawList.push(val);
-                return { __caRawRef: idx };
-            }
-            return val;
-        }));
-        const b = [];
-        for (const buf of rawList) b.push(await arrayBufferToDataUrlViaFileReader(buf));
-        return JSON.stringify({ m, b });
+    function gmBridgeDeserialize(json) {
+        return JSON.parse(json);
     }
 
-    async function gmBridgeDeserialize(json) {
-        const parsed = JSON.parse(json);
-        const bufs = [];
-        for (const dUrl of (Array.isArray(parsed.b) ? parsed.b : [])) {
-            bufs.push(dUrl ? await fetch(dUrl).then((r) => r.arrayBuffer()) : new ArrayBuffer(0));
-        }
-        const walk = (node) => {
-            if (!node || typeof node !== 'object') return;
-            if (Array.isArray(node)) {
-                for (let i = 0; i < node.length; i++) {
-                    const v = node[i];
-                    if (v && typeof v === 'object' && typeof v.__caRawRef === 'number') node[i] = bufs[v.__caRawRef] || new ArrayBuffer(0);
-                    else walk(v);
-                }
-                return;
-            }
-            for (const k of Object.keys(node)) {
-                const v = node[k];
-                if (v && typeof v === 'object' && typeof v.__caRawRef === 'number') node[k] = bufs[v.__caRawRef] || new ArrayBuffer(0);
-                else walk(v);
-            }
-        };
-        walk(parsed.m);
-        return { msg: parsed.m, buffers: bufs };
-    }
-
-    const gmBridgeWriteChains = new Map();
+    const gmBridgeWriteStates = new Map();
 
     function gmBridgePost(dir, sessionId, msg) {
         if (typeof GM_setValue !== 'function') return Promise.resolve(false);
         const chainKey = `${dir}:${sessionId}`;
-        const prev = gmBridgeWriteChains.get(chainKey) || Promise.resolve();
-        const next = prev.then(async () => {
+        let st = gmBridgeWriteStates.get(chainKey);
+        if (!st) {
+            st = { tail: Promise.resolve(), nextSeq: 1 };
+            gmBridgeWriteStates.set(chainKey, st);
+        }
+        const next = st.tail.then(async () => {
             try {
-                const json = await gmBridgeSerialize(msg);
+                const seq = st.nextSeq++;
+                const json = gmBridgeSerialize(msg);
                 const ts = Date.now();
-                const id = `${ts.toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-                const msgKey = `${GM_BRIDGE_PREFIX}msg.${ts}.${dir}.${sessionId}.${id}`;
+                const qKey = `${GM_BRIDGE_PREFIX}q.${dir}.${sessionId}.${seq}`;
                 let envelope;
                 if (json.length <= GM_BRIDGE_CHUNK_CHARS) {
-                    envelope = { ts, json };
+                    envelope = { ts, seq, json };
                 } else {
                     const partKeys = [];
                     const partCount = Math.ceil(json.length / GM_BRIDGE_CHUNK_CHARS);
                     for (let i = 0; i < partCount; i++) {
-                        const pk = `${GM_BRIDGE_PREFIX}part.${ts}.${id}.${i}`;
+                        const pk = `${GM_BRIDGE_PREFIX}part.${ts}.${sessionId}.${seq}.${i}`;
                         partKeys.push(pk);
                         await Promise.resolve(GM_setValue(pk, json.slice(i * GM_BRIDGE_CHUNK_CHARS, (i + 1) * GM_BRIDGE_CHUNK_CHARS)));
                     }
-                    envelope = { ts, partKeys };
+                    envelope = { ts, seq, partKeys };
                 }
-                await Promise.resolve(GM_setValue(msgKey, envelope));
-                await Promise.resolve(GM_setValue(gmBridgeBellKey(dir, sessionId), { key: msgKey, ts }));
+                await Promise.resolve(GM_setValue(qKey, envelope));
+                await Promise.resolve(GM_setValue(gmBridgeBellKey(dir, sessionId), { lastSeq: seq, ts }));
                 return true;
             } catch (_) { return false; }
         });
-        gmBridgeWriteChains.set(chainKey, next.catch(() => false));
+        st.tail = next.catch(() => false);
         return next;
     }
 
     function gmBridgeListen(dir, sessionId, handler) {
         if (typeof GM_addValueChangeListener !== 'function' || typeof GM_getValue !== 'function') return () => {};
         const bellKey = gmBridgeBellKey(dir, sessionId);
-        const processing = new Set();
-        const readAndDispatch = async (bellVal) => {
-            const key = bellVal && typeof bellVal === 'object' ? bellVal.key : null;
-            if (!key || typeof key !== 'string' || key.indexOf(GM_BRIDGE_PREFIX) !== 0 || processing.has(key)) return;
-            processing.add(key);
-            try {
-                const entry = await Promise.resolve(GM_getValue(key, null));
-                await Promise.resolve(GM_deleteValue(key));
-                let json = entry && typeof entry.json === 'string' ? entry.json : '';
-                if (!json && entry && Array.isArray(entry.partKeys)) {
+        let consumedSeq = 0;
+        let stopped = false;
+        const readAndDispatch = async (targetLastSeq) => {
+            const target = Number(targetLastSeq);
+            if (!Number.isFinite(target)) return;
+            while (!stopped && consumedSeq < target) {
+                const nextSeq = consumedSeq + 1;
+                const qKey = `${GM_BRIDGE_PREFIX}q.${dir}.${sessionId}.${nextSeq}`;
+                let entry = null;
+                try { entry = await Promise.resolve(GM_getValue(qKey, null)); } catch (_) { break; }
+                if (!entry || typeof entry !== 'object') break;
+                let json = typeof entry.json === 'string' ? entry.json : '';
+                if (!json && Array.isArray(entry.partKeys)) {
                     const parts = [];
+                    let missingPart = false;
                     for (const pk of entry.partKeys) {
-                        try { parts.push(String(await Promise.resolve(GM_getValue(pk, '')) || '')); } catch (_) { parts.push(''); }
-                        try { await Promise.resolve(GM_deleteValue(pk)); } catch (_) {}
+                        let pv = null;
+                        try { pv = await Promise.resolve(GM_getValue(pk, null)); } catch (_) { pv = null; }
+                        if (pv === null || pv === undefined) { missingPart = true; break; }
+                        parts.push(String(pv));
                     }
+                    if (missingPart) break;
                     json = parts.join('');
                 }
-                if (!json) return;
-                const decoded = await gmBridgeDeserialize(json);
-                await handler(decoded.msg, decoded.buffers);
-            } catch (_) {
-            } finally {
-                processing.delete(key);
+                if (Array.isArray(entry.partKeys)) {
+                    for (const pk of entry.partKeys) { try { await Promise.resolve(GM_deleteValue(pk)); } catch (_) {} }
+                }
+                try { await Promise.resolve(GM_deleteValue(qKey)); } catch (_) {}
+                consumedSeq = nextSeq;
+                if (!json) continue;
+                let parsedMsg;
+                try { parsedMsg = gmBridgeDeserialize(json); } catch (_) { continue; }
+                await handler(parsedMsg);
             }
         };
         let dispatchChain = Promise.resolve();
-        const enqueueBell = (val) => {
-            if (!val) return;
-            dispatchChain = dispatchChain.then(() => readAndDispatch(val)).catch(() => {});
+        const enqueueBell = (bellVal) => {
+            if (stopped || bellVal === null || bellVal === undefined) return;
+            const targetLastSeq = typeof bellVal === 'object' ? bellVal.lastSeq : bellVal;
+            dispatchChain = dispatchChain.then(() => readAndDispatch(targetLastSeq)).catch(() => {});
         };
         const listener = (_name, _oldVal, newVal) => { enqueueBell(newVal); };
         const listenerId = GM_addValueChangeListener(bellKey, listener);
@@ -1712,6 +1698,7 @@
             else enqueueBell(current);
         } catch (_) {}
         return () => {
+            stopped = true;
             try {
                 if (listenerId !== undefined && listenerId !== null && typeof GM_removeValueChangeListener === 'function') {
                     GM_removeValueChangeListener(listenerId);
@@ -1727,14 +1714,14 @@
             const cutoff = Date.now() - GM_BRIDGE_STALE_MS;
             for (const k of keys || []) {
                 if (typeof k !== 'string' || k.indexOf(GM_BRIDGE_PREFIX) !== 0) continue;
-                const m = k.match(/^chatArchive\.gmBridge\.v1\.(?:msg|part)\.(\d+)\./);
-                if (m) {
-                    if (Number(m[1]) < cutoff) { try { await Promise.resolve(GM_deleteValue(k)); } catch (_) {} }
-                } else if (k.indexOf(`${GM_BRIDGE_PREFIX}bell.`) === 0 && typeof GM_getValue === 'function') {
+                if (k.indexOf(`${GM_BRIDGE_PREFIX}q.`) === 0 || k.indexOf(`${GM_BRIDGE_PREFIX}bell.`) === 0) {
                     try {
-                        const v = await Promise.resolve(GM_getValue(k, null));
-                        if (v && typeof v.ts === 'number' && v.ts < cutoff) await Promise.resolve(GM_deleteValue(k));
+                        const v = typeof GM_getValue === 'function' ? await Promise.resolve(GM_getValue(k, null)) : null;
+                        if (!v || typeof v.ts !== 'number' || v.ts < cutoff) await Promise.resolve(GM_deleteValue(k));
                     } catch (_) {}
+                } else {
+                    const m = k.match(/^chatArchive\.gmBridge\.v1\.part\.(\d+)\./);
+                    if (m && Number(m[1]) < cutoff) { try { await Promise.resolve(GM_deleteValue(k)); } catch (_) {} }
                 }
             }
         } catch (_) {}
@@ -1786,17 +1773,12 @@
         const pageQueue = [];
         gmBridgeSweepStaleKeys();
 
-        const postToPage = (msg, bufs) => {
+        const postToPage = (msg) => {
             const payload = Object.assign({}, msg, { __caBridgeInject: true, viaBridge: true });
-            try {
-                if (bufs && bufs.length) { window.postMessage(payload, location.origin, bufs); return; }
-                window.postMessage(payload, location.origin);
-            } catch (_) {
-                try { window.postMessage(payload, location.origin); } catch (__) {}
-            }
+            try { window.postMessage(payload, location.origin); } catch (_) {}
         };
-        const deliverToPage = (item) => postToPage(item.msg, item.bufs);
-        const handleSourceGm = (msg, bufs) => {
+        const deliverToPage = (item) => postToPage(item.msg);
+        const handleSourceGm = (msg) => {
             if (stopped || !msg || typeof msg !== 'object') return;
             if (msg.type === 'CA_ACTIVATE_TAB') {
                 if (msg.sessionId === sessionId) { try { window.focus(); } catch (_) {} }
@@ -1807,7 +1789,7 @@
                 if (initialReceived) return;
                 initialReceived = true;
             }
-            const item = { msg: Object.assign({}, msg), bufs };
+            const item = { msg: Object.assign({}, msg) };
             if (appReady) deliverToPage(item); else pageQueue.push(item);
         };
         const onPageMessage = (event) => {
@@ -2086,9 +2068,9 @@
                     ontimeout: () => finish(reject, new Error(`下载超时（${Math.round(timeoutMs / 1000)} 秒）`)),
                     onabort: () => finish(reject, makeAbortError())
                 };
-                if (details.responseType !== null) opts.responseType = details.responseType || 'arraybuffer';
+                if (details.responseType) opts.responseType = details.responseType;
                 if (details.cookiePartition) opts.cookiePartition = details.cookiePartition;
-                if (details.overrideMimeType) opts.overrideMimeType = details.overrideMimeType;
+                opts.overrideMimeType = details.overrideMimeType || 'text/plain; charset=x-user-defined';
                 try {
                     reqHandle = GM_xmlhttpRequest(opts);
                 } catch (err) {
@@ -2099,24 +2081,15 @@
 
         function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null) {
             const TEXT_OVERRIDE = 'text/plain; charset=x-user-defined';
-            if (State.preferGmTextBinary || (ctx && ctx.preferGmTextBinary)) {
-                return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal);
-            }
-            return gmRequestOnce(url, { ...baseDetails, responseType: 'arraybuffer' }, timeoutMs, signal).then(async (first) => {
-                const rawIsEmptyObj = first.raw && typeof first.raw === 'object' && Object.prototype.toString.call(first.raw) !== '[object ArrayBuffer]' &&
-                    !ArrayBuffer.isView(first.raw) && !(typeof first.raw.arrayBuffer === 'function') && Object.keys(first.raw).length === 0;
-                if (first.status === 200 && (first.bytes.byteLength === 0 || rawIsEmptyObj)) {
+            return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal).then(async (first) => {
+                if (first.status === 200 && first.bytes.byteLength === 0) {
                     try {
                         const fallback = await gmRequestOnce(url, {
                             ...baseDetails,
-                            responseType: null,
+                            responseType: 'blob',
                             overrideMimeType: TEXT_OVERRIDE
                         }, timeoutMs, signal);
-                        if (fallback.bytes.byteLength > 0) {
-                            writePreferGmTextBinary(true);
-                            if (ctx) ctx.preferGmTextBinary = true;
-                            return fallback;
-                        }
+                        if (fallback.bytes.byteLength > 0) return fallback;
                     } catch (err) {
                         if (signal && signal.aborted) throw err;
                     }
@@ -2142,10 +2115,9 @@
                 'partition-google': { key: 'partition-google', cookiePartition: { topLevelSite: 'https://google.com' }, headers: baseHeaders },
                 'partition-origin': { key: 'partition-origin', cookiePartition: { topLevelSite: location.origin }, headers: baseHeaders }
             };
-            const baseOrder = ['partition-google', 'partition-origin', 'default'];
+            const baseOrder = ['partition-origin', 'partition-google', 'default'];
             const prefRaw = ctx ? (ctx.preferredGmMode || (ctx.winningStrategy && ctx.winningStrategy.gmMode) || State.preferredGmMode) : State.preferredGmMode;
             const pref = typeof prefRaw === 'string' && byMode[prefRaw] ? prefRaw : '';
-            const orderedKeys = pref ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder.slice();
             const perAttemptTimeout = timeoutMs === ASSET_TIMEOUT_MS ? 12000 : timeoutMs;
 
             const rememberMode = (modeKey) => {
@@ -2167,27 +2139,103 @@
                 throw new Error(`HTTP ${res.status}`);
             };
 
-            return (async () => {
-                const attempts = isGoogleCookieHost(url)
-                    ? orderedKeys.map((k) => byMode[k])
-                    : [byMode.default];
-                let lastError = new Error('下载失败');
-                for (const attempt of attempts) {
-                    if (signal && signal.aborted) throw makeAbortError();
-                    try {
-                        const res = await runOneMode(attempt, signal);
-                        rememberMode(res.gmMode);
-                        if (ctx) {
-                            ctx.winningStrategy = { hostStrategy: candidateHostStrategy(url), gmMode: res.gmMode, variantKind: candidateVariantKind(url) };
-                        }
-                        return res;
-                    } catch (err) {
-                        if (signal && signal.aborted) throw makeAbortError();
-                        lastError = err;
-                    }
+            const recordWinStrategy = (res) => {
+                rememberMode(res.gmMode);
+                if (ctx) {
+                    ctx.winningStrategy = { hostStrategy: candidateHostStrategy(url), gmMode: res.gmMode, variantKind: candidateVariantKind(url) };
                 }
-                throw lastError;
-            })();
+            };
+
+            let urlHost = '';
+            try { urlHost = new URL(url).hostname.toLowerCase(); } catch (_) {}
+            const useHedged = isGoogleCookieHost(url) && urlHost !== 'lh3.googleusercontent.com';
+
+            if (!useHedged) {
+                const orderedKeys = pref ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder.slice();
+                return (async () => {
+                    const attempts = isGoogleCookieHost(url) ? orderedKeys.map((k) => byMode[k]) : [byMode.default];
+                    let lastError = new Error('下载失败');
+                    for (const attempt of attempts) {
+                        if (signal && signal.aborted) throw makeAbortError();
+                        try {
+                            const res = await runOneMode(attempt, signal);
+                            recordWinStrategy(res);
+                            return res;
+                        } catch (err) {
+                            if (signal && signal.aborted) throw makeAbortError();
+                            lastError = err;
+                        }
+                    }
+                    throw lastError;
+                })();
+            }
+
+            return new Promise((resolve, reject) => {
+                const probeCtrl = new AbortController();
+                const modes = pref ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder.slice();
+                const timers = [];
+                let settled = false, startedCount = 0, inFlight = 0;
+                let lastError = new Error('下载失败');
+
+                const cleanup = () => {
+                    for (const t of timers) clearTimeout(t);
+                    timers.length = 0;
+                    if (signal && signal.removeEventListener) signal.removeEventListener('abort', onOuterAbort);
+                };
+                const finishWin = (res) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    recordWinStrategy(res);
+                    try { probeCtrl.abort(); } catch (_) {}
+                    resolve(res);
+                };
+                const checkAllDone = () => {
+                    if (!settled && startedCount >= modes.length && inFlight === 0) {
+                        settled = true;
+                        cleanup();
+                        reject(lastError);
+                    }
+                };
+                const onOuterAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    try { probeCtrl.abort(); } catch (_) {}
+                    reject(makeAbortError());
+                };
+                const startMode = (modeKey) => {
+                    if (settled || probeCtrl.signal.aborted) return;
+                    startedCount += 1;
+                    inFlight += 1;
+                    const attempt = byMode[modeKey];
+                    runOneMode(attempt, probeCtrl.signal).then((res) => {
+                        finishWin(res);
+                    }, (err) => {
+                        lastError = err || lastError;
+                    }).finally(() => {
+                        inFlight -= 1;
+                        checkAllDone();
+                    });
+                };
+
+                if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
+                if (signal && signal.aborted) { onOuterAbort(); return; }
+
+                if (pref) {
+                    startMode(modes[0]);
+                    const remaining = modes.slice(1);
+                    timers.push(setTimeout(() => {
+                        if (settled) return;
+                        for (const mk of remaining) startMode(mk);
+                    }, 2000));
+                } else {
+                    modes.forEach((mk, idx) => {
+                        if (idx === 0) startMode(mk);
+                        else timers.push(setTimeout(() => { if (!settled) startMode(mk); }, idx * 900));
+                    });
+                }
+            });
         }
 
         const ChatGPTAuth = {
@@ -2293,32 +2341,38 @@
             for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
                 if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
             }
-            const useGeminiDualChannel = job.candidateUrls || urls.some(isGeminiAssetHostUrl);
+            const isGeminiJob = Boolean(job.geminiEnv || Array.isArray(job.candidateUrls));
+            const useGeminiDualChannel = isGeminiJob || urls.some(isGeminiAssetHostUrl);
             if (!useGeminiDualChannel) {
                 return downloadUrlToBuffer(job.url, null, 12000, signal);
             }
             let orderedUrls = urls;
             const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
-            if (isImgJob && (opts.preview || opts.fullRes)) {
-                const mapped = [];
-                for (const u of urls) {
-                    const mu = opts.fullRes ? toLh3FullResUrl(u) : toLh3PreviewUrl(u, 800);
-                    if (mu && !mapped.includes(mu)) mapped.push(mu);
+            if (isGeminiJob) {
+                const rebuilt = buildGeminiCandidateUrls(job, { ...(job.geminiEnv || {}), fullRes: Boolean(opts.fullRes) });
+                if (rebuilt.length) orderedUrls = rebuilt;
+            } else {
+                if (isImgJob && (opts.preview || opts.fullRes)) {
+                    const mapped = [];
+                    for (const u of urls) {
+                        const mu = opts.fullRes ? toLh3FullResUrl(u) : toLh3PreviewUrl(u, 800);
+                        if (mu && !mapped.includes(mu)) mapped.push(mu);
+                    }
+                    orderedUrls = [...mapped, ...urls.filter((u) => !mapped.includes(u))];
                 }
-                orderedUrls = [...mapped, ...urls.filter((u) => !mapped.includes(u))];
-            }
-            if (ctx && ctx.winningStrategy && (ctx.winningStrategy.hostStrategy || ctx.winningStrategy.variantKind)) {
-                const winHost = ctx.winningStrategy.hostStrategy || '';
-                const winKind = ctx.winningStrategy.variantKind || '';
-                const rank = (u) => {
-                    if (winHost && candidateHostStrategy(u) === winHost) return 0;
-                    if (!winHost && winKind && candidateVariantKind(u) === winKind) return 0;
-                    return 1;
-                };
-                orderedUrls = orderedUrls
-                    .map((u, i) => ({ u, i }))
-                    .sort((a, b) => (rank(a.u) - rank(b.u)) || (a.i - b.i))
-                    .map((x) => x.u);
+                if (ctx && ctx.winningStrategy && (ctx.winningStrategy.hostStrategy || ctx.winningStrategy.variantKind)) {
+                    const winHost = ctx.winningStrategy.hostStrategy || '';
+                    const winKind = ctx.winningStrategy.variantKind || '';
+                    const rank = (u) => {
+                        if (winHost && candidateHostStrategy(u) === winHost) return 0;
+                        if (!winHost && winKind && candidateVariantKind(u) === winKind) return 0;
+                        return 1;
+                    };
+                    orderedUrls = orderedUrls
+                        .map((u, i) => ({ u, i }))
+                        .sort((a, b) => (rank(a.u) - rank(b.u)) || (a.i - b.i))
+                        .map((x) => x.u);
+                }
             }
             let lastErr = new Error('无可用下载地址');
             let lastHost = '';
@@ -2327,7 +2381,7 @@
                 let candidateHost = '';
                 try { candidateHost = new URL(candidateUrl).hostname.toLowerCase(); } catch (_) {}
                 lastHost = candidateHost || lastHost;
-                const gmTimeoutMs = opts.preview === true ? 6000 : 12000;
+                const gmTimeoutMs = 12000;
                 // Channel 1 only for same-origin URLs; cross-origin image hosts go straight to GM.
                 if (isSameOriginResourceUrl(candidateUrl)) {
                     try {
@@ -2858,17 +2912,7 @@
                     return buffer.byteLength ? { buffer, mimeType: resp.headers.get('content-type') || 'image/png' } : null;
                 }
             } catch (_) {}
-            try {
-                const canvas = document.createElement('canvas');
-                canvas.width = img.naturalWidth;
-                canvas.height = img.naturalHeight;
-                const c2d = canvas.getContext('2d');
-                if (!c2d) return null;
-                c2d.drawImage(img, 0, 0);
-                return parseDataUrlBytes(canvas.toDataURL('image/png'));
-            } catch (_) {
-                return null;
-            }
+            return null;
         }
 
         async function runTwoStageAssetJob(job, ctx, signal, opts = {}) {
@@ -2906,32 +2950,31 @@
                     });
                 }
                 const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
-                if (isImgJob && !opts.fullRes) {
+                const isFull = Boolean(opts.fullRes);
+                const origUrl = job.url || job.rawUrl || '';
+                const finishImageRec = (rec, urlBase) => {
+                    if (rec && rec.status === 'embedded' && isImgJob) {
+                        rec.quality = isFull ? 'full' : 'preview';
+                        rec.full_url = toLh3FullResUrl(candidateForFull(urlBase || origUrl, job));
+                    }
+                    return rec;
+                };
+                if (isImgJob && !isFull) {
                     const domRes = await readLoadedDomImageBytes(job);
                     if (domRes && domRes.buffer && domRes.buffer.byteLength > 0) {
                         const domUrl = preferredGeminiRemoteUrl(job) || job.url || '';
-                        return opts.binaryTransport
-                            ? buildBinaryEmbeddedRecord(domRes.buffer, {
-                                ...commonMeta, mimeType: domRes.mimeType || commonMeta.mimeType, url: domUrl, quality: 'preview'
-                            })
-                            : buildEmbeddedAssetRecord(domRes.buffer, {
-                                ...commonMeta, mimeType: domRes.mimeType || commonMeta.mimeType, url: domUrl
-                            });
+                        return finishImageRec(buildEmbeddedAssetRecord(domRes.buffer, {
+                            ...commonMeta, mimeType: domRes.mimeType || commonMeta.mimeType, url: domUrl
+                        }), domUrl);
                     }
                 }
-                if (opts.binaryTransport && isImgJob) {
-                    const isFull = Boolean(opts.fullRes);
-                    const downloaded = await downloadJobWithFallbacks(job, signal, ctx, { preview: !isFull, fullRes: isFull });
-                    const origUrl = job.url || job.rawUrl || '';
-                    return buildBinaryEmbeddedRecord(downloaded.buffer, {
-                        ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: preferredGeminiRemoteUrl(job) || origUrl, fullUrl: toLh3FullResUrl(candidateForFull(origUrl, job)), quality: isFull ? 'full' : 'preview'
-                    });
-                }
-                const downloaded = await downloadJobWithFallbacks(job, signal, ctx, opts);
+                const downloaded = await downloadJobWithFallbacks(job, signal, ctx, { ...opts, fullRes: isFull, preview: !isFull });
                 if (isOversizeTextPayload(downloaded.buffer && downloaded.buffer.byteLength, job, downloaded.mimeType)) {
                     return skippedWithSize(downloaded.buffer.byteLength);
                 }
-                return buildEmbeddedAssetRecord(downloaded.buffer, { ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: job.url });
+                return finishImageRec(buildEmbeddedAssetRecord(downloaded.buffer, {
+                    ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: preferredGeminiRemoteUrl(job) || job.url
+                }), origUrl);
             } catch (err) {
                 if (isAbortError(err) || (signal && signal.aborted)) return null;
                 return buildFailedAssetRecord({ ...commonMeta, url: job.url || '', error: formatErrorMessage(err) });
@@ -3054,8 +3097,8 @@
             .ca-details summary { display: none; }
             .ca-details[open] { margin-top: 6px; border-top: 1px solid var(--ca-border); padding-top: 6px; }
             .ca-dock-seg { display: flex; gap: 3px; padding: 2px; border: 1px solid var(--ca-border); border-radius: 6px; background: var(--ca-sub-bg); margin-bottom: 6px; }
-            .ca-dock-seg button { flex: 1; height: 22px; border: none; border-radius: 4px; background: transparent; color: var(--ca-muted); font-size: 11px; cursor: pointer; padding: 0; white-space: nowrap; }
-            .ca-dock-seg button.active { background: var(--ca-panel); color: var(--ca-text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
+            .ca-dock-seg button { flex: 1; height: 22px; border: none; border-radius: 4px; background: transparent; color: var(--ca-muted); font-size: 11px; font-weight: 500; cursor: pointer; padding: 0; white-space: nowrap; }
+            .ca-dock-seg button.active { background: var(--ca-panel); color: var(--ca-text); font-weight: 500; box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
             .ca-field-block { border-top: 1px solid var(--ca-border); padding-top: 4px; margin-top: 4px; }
         `;
 
@@ -3229,16 +3272,13 @@
             return `${plat}_${title}_${new Date().toISOString().slice(0, 10)}.json`;
         }
 
-        function postMessageToViewer(viewerWin, msg, targetOrigin, transferableBuffer) {
+        function postMessageToViewer(viewerWin, msg, targetOrigin) {
             if (!viewerWin || viewerWin.closed) return;
-            if (transferableBuffer && typeof transferableBuffer.byteLength === 'number') {
-                try { viewerWin.postMessage(msg, targetOrigin, [transferableBuffer]); return; } catch (_) {}
-            }
             try { viewerWin.postMessage(msg, targetOrigin); } catch (_) {}
         }
 
         async function streamAssetsToOpener(opts = {}) {
-            const { viewerWin, targetOrigin, sessionId, jobs = [], archive, binaryTransport = true } = opts;
+            const { viewerWin, targetOrigin, sessionId, jobs = [], archive } = opts;
             const assetCtx = opts.assetCtx || {};
             if (!assetCtx.preferredGmMode && State.preferredGmMode) assetCtx.preferredGmMode = State.preferredGmMode;
             if (!assetCtx.preferGmTextBinary && State.preferGmTextBinary) assetCtx.preferGmTextBinary = true;
@@ -3252,7 +3292,7 @@
 
             const sendMsg = typeof opts.sendMessage === 'function'
                 ? opts.sendMessage
-                : (msg, rawBuf) => postMessageToViewer(viewerWin, msg, targetOrigin, rawBuf);
+                : (msg) => postMessageToViewer(viewerWin, msg, targetOrigin);
             const flushQueue = () => {
                 if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
                 if (!queue.length || (ctrl.signal && ctrl.signal.aborted)) return;
@@ -3261,10 +3301,9 @@
                 sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: batch, progress: { done, total } }, null);
             };
             const enqueueUpdate = (assetId, record, isImageJob) => {
-                const rb = record && record.encoding === 'binary' && record.rawBuffer ? record.rawBuffer : null;
-                if (isImageJob || rb) {
+                if (isImageJob) {
                     flushQueue();
-                    sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: [{ assetId, record }], progress: { done, total } }, rb);
+                    sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: [{ assetId, record }], progress: { done, total } }, null);
                     return;
                 }
                 queue.push({ assetId, record });
@@ -3275,23 +3314,43 @@
             try {
                 const orderedJobs = prioritizeTwoStageJobs(jobs);
                 const qState = { arr: orderedJobs.slice(), idx: 0 };
-                const processJob = async (job) => {
-                    const isImg = Boolean(job && (job.isImage || isImageAssetJob(job)));
+                let imageGateResolve = null;
+                const imageGate = new Promise((r) => { imageGateResolve = r; });
+                let firstImageClaimed = Boolean(assetCtx.preferredGmMode);
+                if (firstImageClaimed) imageGateResolve();
+
+                const downloadOneJob = async (job, isImg) => {
                     const getFullSet = () => (activeTwoStage && activeTwoStage.sessionId === sessionId ? activeTwoStage.fullQualityAssetIds : null);
                     const fullBefore = getFullSet();
                     const wantFull = Boolean(isImg && fullBefore && fullBefore.has(job.assetId));
-                    let record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, wantFull ? { binaryTransport, fullRes: true } : { binaryTransport });
+                    let record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, wantFull ? { fullRes: true } : {});
                     const fullAfter = getFullSet();
                     if (record && !wantFull && isImg && fullAfter && fullAfter.has(job.assetId)) {
-                        record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { binaryTransport, fullRes: true }) || record;
+                        record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { fullRes: true }) || record;
                     }
                     if ((ctrl.signal && ctrl.signal.aborted) || !record) return;
                     archive.assets[job.assetId] = record;
                     if (record.status === 'embedded') okCount += 1;
                     else if (record.status !== 'skipped') failCount += 1;
                     done += 1;
-                    enqueueUpdate(job.assetId, record, Boolean(job.isImage || isImageAssetJob(job)));
+                    enqueueUpdate(job.assetId, record, isImg);
                     onProgress(done, total);
+                };
+
+                const processJob = async (job) => {
+                    const isImg = Boolean(job && (job.isImage || isImageAssetJob(job)));
+                    if (isImg && !assetCtx.preferredGmMode) {
+                        if (!firstImageClaimed) {
+                            firstImageClaimed = true;
+                            try { await downloadOneJob(job, isImg); } finally { imageGateResolve(); }
+                            return;
+                        }
+                        await imageGate;
+                        if (ctrl.signal && ctrl.signal.aborted) return;
+                        await downloadOneJob(job, isImg);
+                        return;
+                    }
+                    await downloadOneJob(job, isImg);
                 };
                 if (activeTwoStage && activeTwoStage.sessionId === sessionId) {
                     activeTwoStage.prioritize = (assetIds) => prioritizePendingJobsInPlace(qState.arr, qState.idx, assetIds);
@@ -3302,14 +3361,6 @@
                     }
                 }
 
-                const imageCount = qState.arr.reduce((n, j) => n + (j && (j.isImage || isImageAssetJob(j)) ? 1 : 0), 0);
-                if (!assetCtx.winningStrategy && imageCount > 0) {
-                    const probePos = qState.arr.findIndex((j) => j && (j.isImage || isImageAssetJob(j)));
-                    if (probePos >= qState.idx && probePos >= 0) {
-                        const probeJob = qState.arr.splice(probePos, 1)[0];
-                        await processJob(probeJob);
-                    }
-                }
                 const runWorkerLoop = async () => {
                     while (!(ctrl.signal && ctrl.signal.aborted) && qState.idx < qState.arr.length) {
                         const job = qState.arr[qState.idx++];
@@ -3490,7 +3541,7 @@
                     }
                     const res = await streamAssetsToOpener({
                         viewerWin: null, targetOrigin: target.targetOrigin, sessionId, jobs, archive, assetCtx,
-                        ctrl, binaryTransport: true, silentStatus: true,
+                        ctrl, silentStatus: true,
                         sendMessage: (msg) => { gmBridgePost('s2w', sessionId, msg); },
                         onProgress: (done, total) => {
                             if (!ctrl.signal.aborted) {
@@ -3522,26 +3573,25 @@
             })();
         }
 
-        async function runSingleAssetRetry(s, assetId, fullRes, sendMsg, binaryTransport) {
+        async function runSingleAssetRetry(s, assetId, fullRes, sendMsg) {
             if (!s || !assetId || s !== activeTwoStage) return;
             const job = s.jobsByAssetId.get(assetId);
             const busyKey = fullRes ? assetId + ':full' : assetId;
             if (!job || s.retrying.has(busyKey)) return;
             s.retrying.add(busyKey);
             try {
-                    const signal = new AbortController().signal;
-                const record = await runTwoStageAssetJob(job, s.ctx, signal, { binaryTransport, fullRes });
+                const signal = new AbortController().signal;
+                const record = await runTwoStageAssetJob(job, s.ctx, signal, { fullRes });
                 if (record) {
                     s.archive.assets[assetId] = record;
-                    sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: s.sessionId, updates: [{ assetId, record }], retry: true },
-                        record.encoding === 'binary' ? record.rawBuffer : null);
+                    sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: s.sessionId, updates: [{ assetId, record }], retry: true });
                 }
             } catch (err) {
                 const failedRecord = buildFailedAssetRecord({
                     filename: job.filename, mimeType: job.mime, origin: job.origin, url: job.url || '',
                     messageRefs: job.messageRefs, error: formatErrorMessage(err)
                 });
-                sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: s.sessionId, updates: [{ assetId, record: failedRecord }], retry: true }, null);
+                sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: s.sessionId, updates: [{ assetId, record: failedRecord }], retry: true });
             } finally {
                 s.retrying.delete(busyKey);
             }
@@ -3579,11 +3629,10 @@
                     const job = s.jobsByAssetId.get(item.assetId);
                     let record = null;
                     if (job && !signal?.aborted) {
-                        record = await runTwoStageAssetJob(job, s.ctx, signal, { binaryTransport: true, fullRes: item.fullRes });
+                        record = await runTwoStageAssetJob(job, s.ctx, signal, { fullRes: item.fullRes });
                         if (record) {
-                            if (item.fullRes && (job.isImage || isImageAssetJob(job)) && record.status === 'embedded') {
-                                record.quality = 'full';
-                                if (s.fullQualityAssetIds) s.fullQualityAssetIds.add(job.assetId);
+                            if (item.fullRes && (job.isImage || isImageAssetJob(job)) && record.status === 'embedded' && s.fullQualityAssetIds) {
+                                s.fullQualityAssetIds.add(job.assetId);
                             }
                             s.archive.assets[job.assetId] = record;
                         }
@@ -3605,7 +3654,7 @@
         function handleSourceGmControlMessage(s, msg, sendGm) {
             if (!s || s !== activeTwoStage || !msg || msg.sessionId !== s.sessionId) return;
             if (msg.type === 'LOOMINARY_RETRY_ASSET') {
-                runSingleAssetRetry(s, String(msg.assetId || ''), msg.fullRes === true, sendGm, true);
+                runSingleAssetRetry(s, String(msg.assetId || ''), msg.fullRes === true, sendGm);
             } else if (msg.type === 'LOOMINARY_PRIORITIZE_ASSETS') {
                 prioritizeIdsForSession(s, msg.assetIds);
             } else if (msg.type === 'CA_FETCH_ASSETS_BATCH') {
@@ -3621,7 +3670,7 @@
             const assetId = String(event.data.assetId || (innerD && innerD.assetId) || '');
             const fullRes = event.data.fullRes === true || (innerD && innerD.fullRes === true);
             const dest = (s.viewerWin && !s.viewerWin.closed) ? s.viewerWin : event.source;
-            await runSingleAssetRetry(s, assetId, fullRes, (msg, rb) => postMessageToViewer(dest, msg, s.targetOrigin, rb), fullRes);
+            await runSingleAssetRetry(s, assetId, fullRes, (msg) => postMessageToViewer(dest, msg, s.targetOrigin));
         }
         function handlePrioritizeAssetsMessage(event) {
             const s = activeTwoStage;
@@ -3690,11 +3739,8 @@
                     let done = 0;
                     const workers = archive.metadata?.platform === 'gemini' ? GEMINI_STREAM_CONCURRENCY : CONCURRENCY;
                     await mapWithConcurrency(orderedJobs, workers, async (job) => {
-                        const rec = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { binaryTransport: false, fullRes: cfg.fullRes });
-                        if (rec) {
-                            archive.assets[job.assetId] = rec;
-                            if (cfg.fullRes && (job.isImage || isImageAssetJob(job)) && rec.status === 'embedded') rec.quality = 'full';
-                        }
+                        const rec = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { fullRes: cfg.fullRes });
+                        if (rec) archive.assets[job.assetId] = rec;
                         done += 1;
                         if (!ctrl.signal.aborted) {
                             setPanelStatus(`${cfg.label}：${done}/${total}…`, false, total ? Math.round(45 + (done / total) * 50) : 95);

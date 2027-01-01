@@ -55,8 +55,7 @@
             includeTextAttachments: true,
             includeArtifactContent: true,
             includeTimestamps: false,
-            codeWrap: true,
-            mdEmbedImages: false
+            codeWrap: true
         },
         convUi: new Map()
     };
@@ -4643,7 +4642,6 @@
     function syncExportSettingsControls() {
         document.querySelectorAll('input[name="opt-commentary"]').forEach((r) => { r.checked = r.value === state.settings.commentaryMode; });
         document.querySelectorAll('input[name="opt-citation"]').forEach((r) => { r.checked = r.value === state.settings.citationMode; });
-        document.querySelectorAll('input[name="opt-md-embed-images"]').forEach((r) => { r.checked = (r.value === 'true') === Boolean(state.settings.mdEmbedImages); });
         $('opt-include-thinking').checked = Boolean(state.settings.includeThinking);
         $('opt-include-tools').checked = Boolean(state.settings.includeTools);
         $('opt-include-text-attachments').checked = Boolean(state.settings.includeTextAttachments);
@@ -4674,7 +4672,7 @@
     async function downloadMarkdown(embedImages) {
         const conv = currentConv();
         if (!conv) { showToast('请先打开归档'); return false; }
-        const embed = embedImages === undefined ? Boolean(state.settings.mdEmbedImages) : Boolean(embedImages);
+        const embed = embedImages === true;
         const targetNodes = getExportTargetNodes(conv);
         const chosen = `${sanitizeFilename(conv.title || 'conversation')}.md`;
         return runWithExportLock('md:current', () =>
@@ -4872,12 +4870,6 @@
         if (btn) btn.setAttribute('aria-expanded', 'false');
     }
 
-    function closeMdDownloadMenu() {
-        const menu = $('md-download-menu'), btn = $('btn-download-md-menu');
-        if (menu) menu.hidden = true;
-        if (btn) btn.setAttribute('aria-expanded', 'false');
-    }
-
     function buildMarkedExportPlan(conv, markType, imageMode = 'relative') {
         const ids = getMarkedTargetIds(conv, markType);
         if (!ids.length) return { ids, plan: null };
@@ -4938,10 +4930,9 @@
         }
         if (mode === 'md') {
             const base = `${sanitizeFilename(conv.title || 'conversation')}_${tagMap[markType] || label}`;
-            return runWithExportLock(`md:mark:${markType}`, async () => {
-                const res = await performMarkdownDownload(conv, targetNodes, Boolean(state.settings.mdEmbedImages), (m) => buildMarkedExportPlan(conv, markType, m).plan, `${base}.md`);
-                return res;
-            });
+            return runWithExportLock(`md:mark:${markType}`, () =>
+                performMarkdownDownload(conv, targetNodes, false, (m) => buildMarkedExportPlan(conv, markType, m).plan, `${base}.md`)
+            );
         }
         if (mode === 'zip') {
             const base = `${sanitizeFilename(conv.title || 'conversation')}_${tagMap[markType] || label}`;
@@ -6063,7 +6054,6 @@
                 for (const k of Object.keys(state.settings)) {
                     if (saved[k] !== undefined) state.settings[k] = saved[k];
                 }
-                state.settings.mdEmbedImages = Boolean(state.settings.mdEmbedImages);
             }
         } catch (_) {}
 
@@ -6091,23 +6081,8 @@
         });
 
         onClick('btn-copy-md', () => { copyMarkdown().catch((err) => showToast('复制失败：' + (err.message || err))); });
-        onClick('btn-download-md', () => { downloadMarkdown(state.settings.mdEmbedImages); });
-        onClick('btn-download-md-menu', (e) => {
-            e.stopPropagation();
-            const menu = $('md-download-menu');
-            if (!menu) return;
-            const nextHidden = !menu.hidden;
-            menu.hidden = nextHidden;
-            $('btn-download-md-menu').setAttribute('aria-expanded', String(!nextHidden));
-            if (!nextHidden) closeDownloadMenu();
-        });
-        document.querySelectorAll('#md-download-menu [data-md-image-mode]').forEach((item) => {
-            item.addEventListener('click', (e) => {
-                e.stopPropagation();
-                closeMdDownloadMenu();
-                downloadMarkdown(item.dataset.mdImageMode === 'embed');
-            });
-        });
+        onClick('btn-download-md-text', () => { downloadMarkdown(false); });
+        onClick('btn-download-md-images', () => { downloadMarkdown(true); });
         onClick('btn-download-zip', () => { downloadExportZip(); });
         onClick('btn-download-json', () => { downloadCurrentJson(); });
         onClick('btn-download-menu', (e) => {
@@ -6118,13 +6093,11 @@
             menu.hidden = nextHidden;
             const menuBtn = $('btn-download-menu');
             if (menuBtn) menuBtn.setAttribute('aria-expanded', String(!nextHidden));
-            if (!nextHidden) { refreshMarkExportCounts(); closeMdDownloadMenu(); }
+            if (!nextHidden) refreshMarkExportCounts();
         });
         document.addEventListener('click', (e) => {
             const dSplit = $('download-split');
             if (dSplit && !dSplit.contains(e.target)) closeDownloadMenu();
-            const mdSplit = $('md-download-split');
-            if (mdSplit && !mdSplit.contains(e.target)) closeMdDownloadMenu();
         });
         document.querySelectorAll('#download-menu [data-mark-export]').forEach((btn) => {
             btn.addEventListener('click', (e) => {
@@ -6271,13 +6244,6 @@
                 persistSettings();
                 renderLeftList({ keepListScroll: true });
                 renderReadingPane();
-            });
-        });
-        document.querySelectorAll('input[name="opt-md-embed-images"]').forEach((r) => {
-            r.addEventListener('change', () => {
-                if (!r.checked) return;
-                state.settings.mdEmbedImages = r.value === 'true';
-                persistSettings();
             });
         });
         const toggleMap = [
@@ -6558,7 +6524,6 @@
                 if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); stepLightbox(1); return; }
             }
             if (e.key === 'Escape') {
-                if ($('md-download-menu') && !$('md-download-menu').hidden) { closeMdDownloadMenu(); return; }
                 if ($('download-menu') && !$('download-menu').hidden) { closeDownloadMenu(); return; }
                 if (!$('lightbox').hidden) { closeLightbox(); return; }
                 if (!$('export-modal').hidden) { closeExportModal(); return; }

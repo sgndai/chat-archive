@@ -747,15 +747,6 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; width: 14
 .download-split-toggle { border-radius: var(--radius, 8px); }
 .download-menu { min-width: 268px; max-height: 70vh; overflow-y: auto; }
 .copy-menu-item { justify-content: space-between; gap: 14px; }
-#md-download-split > .md-download-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
-#md-download-split > .md-download-toggle {
-    width: 28px; min-width: 28px; padding: 0; margin-left: -1px;
-    border-top-left-radius: 0; border-bottom-left-radius: 0;
-    border-left-color: var(--border);
-}
-#md-download-split > #btn-download-md-menu[aria-expanded="true"] { color: var(--text-main); background: var(--bg-card-hover); }
-.md-download-menu { min-width: 248px; }
-.md-download-menu .copy-menu-item { justify-content: flex-start; font-family: inherit; }
 
 .export-dialog { width: min(780px, 94vw); height: auto; max-height: 90vh; }
 .export-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
