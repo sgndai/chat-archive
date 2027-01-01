@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.6
+// @version      1.1.7
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -1747,6 +1747,8 @@
             viewerUrl: gmGetPref(LS_KEYS.viewerUrl, DEFAULT_VIEWER_URL),
             workspaceType: localStorage.getItem(LS_KEYS.workspaceType) || 'personal',
             workspaceId: localStorage.getItem(LS_KEYS.workspaceId) || '',
+            preferredGmMode: '',
+            preferGmTextBinary: false,
             lastKnownUrl: location.href
         };
         if (State.workspaceType === 'team' && !String(State.workspaceId || '').trim()) {
@@ -1890,7 +1892,11 @@
             });
         }
 
-        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal) {
+        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null) {
+            const TEXT_OVERRIDE = 'text/plain; charset=x-user-defined';
+            if (State.preferGmTextBinary || (ctx && ctx.preferGmTextBinary)) {
+                return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal);
+            }
             return gmRequestOnce(url, { ...baseDetails, responseType: 'arraybuffer' }, timeoutMs, signal).then(async (first) => {
                 const rawIsEmptyObj = first.raw && typeof first.raw === 'object' && Object.prototype.toString.call(first.raw) !== '[object ArrayBuffer]' &&
                     !ArrayBuffer.isView(first.raw) && !(typeof first.raw.arrayBuffer === 'function') && Object.keys(first.raw).length === 0;
@@ -1899,9 +1905,13 @@
                         const fallback = await gmRequestOnce(url, {
                             ...baseDetails,
                             responseType: null,
-                            overrideMimeType: 'text/plain; charset=x-user-defined'
+                            overrideMimeType: TEXT_OVERRIDE
                         }, timeoutMs, signal);
-                        if (fallback.bytes.byteLength > 0) return fallback;
+                        if (fallback.bytes.byteLength > 0) {
+                            State.preferGmTextBinary = true;
+                            if (ctx) ctx.preferGmTextBinary = true;
+                            return fallback;
+                        }
                     } catch (err) {
                         if (signal && signal.aborted) throw err;
                     }
@@ -1909,6 +1919,8 @@
                 return first;
             });
         }
+
+        const GM_HEDGE_DELAY_MS = 1800;
 
         function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null, ctx = null) {
             if (signal && signal.aborted) return Promise.reject(makeAbortError());
@@ -1920,52 +1932,153 @@
             const referer = headers.Referer || `${location.origin}/`;
             const acceptHeader = 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
             const baseHeaders = { Accept: acceptHeader, ...headers, Referer: referer };
-            let attempts;
-            if (isGoogleCookieHost(url)) {
-                const byMode = {
-                    'default': { key: 'default', cookiePartition: null, headers: baseHeaders },
-                    'partition-google': { key: 'partition-google', cookiePartition: { topLevelSite: 'https://google.com' }, headers: baseHeaders },
-                    'partition-origin': { key: 'partition-origin', cookiePartition: { topLevelSite: location.origin }, headers: baseHeaders }
-                };
-                const baseOrder = ['default', 'partition-google', 'partition-origin'];
-                const prefRaw = ctx && (ctx.preferredGmMode || (ctx.winningStrategy && ctx.winningStrategy.gmMode));
-                const pref = typeof prefRaw === 'string' ? prefRaw : '';
-                const orderedKeys = byMode[pref] ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder;
-                attempts = orderedKeys.map((k) => byMode[k]);
-            } else {
-                attempts = [{ key: 'default', cookiePartition: null, headers: baseHeaders }];
-            }
+            if (ctx && !ctx.preferredGmMode && State.preferredGmMode) ctx.preferredGmMode = State.preferredGmMode;
 
-            return (async () => {
+            const byMode = {
+                'default': { key: 'default', cookiePartition: null, headers: baseHeaders },
+                'partition-google': { key: 'partition-google', cookiePartition: { topLevelSite: 'https://google.com' }, headers: baseHeaders },
+                'partition-origin': { key: 'partition-origin', cookiePartition: { topLevelSite: location.origin }, headers: baseHeaders }
+            };
+            const baseOrder = ['partition-google', 'partition-origin', 'default'];
+            const prefRaw = ctx ? (ctx.preferredGmMode || (ctx.winningStrategy && ctx.winningStrategy.gmMode) || State.preferredGmMode) : State.preferredGmMode;
+            const pref = typeof prefRaw === 'string' && byMode[prefRaw] ? prefRaw : '';
+            const orderedKeys = pref ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder.slice();
+
+            let urlHost = '';
+            try { urlHost = new URL(url).hostname.toLowerCase(); } catch (_) {}
+
+            const rememberMode = (modeKey) => {
+                if (modeKey) {
+                    State.preferredGmMode = modeKey;
+                    if (ctx) ctx.preferredGmMode = modeKey;
+                }
+            };
+
+            const runOneMode = async (attempt, sig) => {
+                const details = { headers: attempt.headers, anonymous: false };
+                if (attempt.cookiePartition) details.cookiePartition = attempt.cookiePartition;
+                const res = await gmRequestWithTextFallback(url, details, timeoutMs, sig, ctx);
+                if (res.status >= 200 && res.status < 300) {
+                    if (res.bytes.byteLength === 0) throw new Error('返回空字节');
+                    if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) throw new Error('返回 HTML 登录页而非资源数据');
+                    return { buffer: res.buffer, mimeType: res.mimeType, gmMode: attempt.key };
+                }
+                throw new Error(`HTTP ${res.status}`);
+            };
+
+            const runSequentialAuthModes = async (attempts) => {
                 let lastError = new Error('下载失败');
                 for (const attempt of attempts) {
                     if (signal && signal.aborted) throw makeAbortError();
                     try {
-                        const details = { headers: attempt.headers, anonymous: false };
-                        if (attempt.cookiePartition) details.cookiePartition = attempt.cookiePartition;
-                        const res = await gmRequestWithTextFallback(url, details, timeoutMs, signal);
-                        if (res.status >= 200 && res.status < 300) {
-                            if (res.bytes.byteLength === 0) {
-                                lastError = new Error('返回空字节');
-                                continue;
-                            }
-                            if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) {
-                                lastError = new Error('返回 HTML 登录页而非资源数据');
-                                continue;
-                            }
-                            return { buffer: res.buffer, mimeType: res.mimeType, gmMode: attempt.key };
-                        }
-                        lastError = new Error(`HTTP ${res.status}`);
-                        if (res.status !== 401 && res.status !== 403) break;
+                        return await runOneMode(attempt, signal);
                     } catch (err) {
                         if (signal && signal.aborted) throw makeAbortError();
                         if (isAbortError(err)) throw err;
                         lastError = err;
-                        break;
+                        const msg = formatErrorMessage(err);
+                        const authRetry = /返回空字节|返回 HTML 登录页|HTTP 401|HTTP 403/.test(msg);
+                        if (!authRetry) break;
                     }
                 }
                 throw lastError;
-            })();
+            };
+
+            const runHedgedRace = (modeAttempts) => new Promise((resolve, reject) => {
+                if (!modeAttempts.length) { reject(new Error('无可用分区模式')); return; }
+                const localCtrl = new AbortController();
+                let settled = false;
+                let hedgeTimer = null;
+                let nextIdx = 0;
+                let inFlight = 0;
+                let lastError = new Error('下载失败');
+
+                const onOuterAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+                    try { localCtrl.abort(); } catch (_) {}
+                    reject(makeAbortError());
+                };
+                if (signal) {
+                    if (signal.aborted) { onOuterAbort(); return; }
+                    signal.addEventListener('abort', onOuterAbort, { once: true });
+                }
+                const cleanupOuter = () => {
+                    if (signal && signal.removeEventListener) signal.removeEventListener('abort', onOuterAbort);
+                };
+                const scheduleHedge = () => {
+                    if (hedgeTimer) clearTimeout(hedgeTimer);
+                    hedgeTimer = null;
+                    if (settled || nextIdx >= modeAttempts.length) return;
+                    hedgeTimer = setTimeout(() => {
+                        hedgeTimer = null;
+                        launchNext();
+                    }, GM_HEDGE_DELAY_MS);
+                };
+                const launchNext = () => {
+                    if (settled || nextIdx >= modeAttempts.length) return;
+                    const attempt = modeAttempts[nextIdx++];
+                    inFlight += 1;
+                    scheduleHedge();
+                    runOneMode(attempt, localCtrl.signal).then((res) => {
+                        inFlight -= 1;
+                        if (settled) return;
+                        settled = true;
+                        if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+                        cleanupOuter();
+                        try { localCtrl.abort(); } catch (_) {}
+                        resolve(res);
+                    }, (err) => {
+                        inFlight -= 1;
+                        if (settled) return;
+                        if (signal && signal.aborted) { onOuterAbort(); return; }
+                        if (!isAbortError(err)) lastError = err;
+                        if (nextIdx < modeAttempts.length && inFlight === 0) {
+                            launchNext();
+                        } else if (nextIdx >= modeAttempts.length && inFlight === 0) {
+                            settled = true;
+                            if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+                            cleanupOuter();
+                            reject(lastError);
+                        }
+                    });
+                };
+                launchNext();
+            });
+
+            if (urlHost === 'lh3.google.com') {
+                return (async () => {
+                    if (pref) {
+                        try {
+                            const res = await runOneMode(byMode[pref], signal);
+                            rememberMode(pref);
+                            return res;
+                        } catch (err) {
+                            if (signal && signal.aborted) throw makeAbortError();
+                            if (State.preferredGmMode === pref) State.preferredGmMode = '';
+                            if (ctx && ctx.preferredGmMode === pref) ctx.preferredGmMode = '';
+                            const restAttempts = baseOrder.filter((k) => k !== pref).map((k) => byMode[k]);
+                            const res = await runHedgedRace(restAttempts);
+                            rememberMode(res.gmMode);
+                            return res;
+                        }
+                    }
+                    const res = await runHedgedRace(orderedKeys.map((k) => byMode[k]));
+                    rememberMode(res.gmMode);
+                    return res;
+                })();
+            }
+
+            if (urlHost === 'lh3.googleusercontent.com') {
+                const firstAttempt = byMode[pref || orderedKeys[0]] || byMode[baseOrder[0]];
+                return runOneMode(firstAttempt, signal).then((res) => { rememberMode(res.gmMode); return res; });
+            }
+
+            const attempts = isGoogleCookieHost(url)
+                ? orderedKeys.map((k) => byMode[k])
+                : [{ key: 'default', cookiePartition: null, headers: baseHeaders }];
+            return runSequentialAuthModes(attempts).then((res) => { if (isGoogleCookieHost(url)) rememberMode(res.gmMode); return res; });
         }
 
         async function processImageElement(imgElement, accessToken = null) {
@@ -2099,6 +2212,7 @@
         }
 
         async function downloadJobWithFallbacks(job, signal = null, ctx = null, opts = {}) {
+            if (ctx && !ctx.preferredGmMode && State.preferredGmMode) ctx.preferredGmMode = State.preferredGmMode;
             const urls = [];
             for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
                 if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
@@ -2132,10 +2246,16 @@
                     .sort((a, b) => (rank(a.u) - rank(b.u)) || (a.i - b.i))
                     .map((x) => x.u);
             }
-            const gmTimeoutMs = opts.preview === true ? 6000 : 12000;
             let lastErr = new Error('无可用下载地址');
+            let lastHost = '';
             for (const candidateUrl of orderedUrls) {
                 if (signal && signal.aborted) throw makeAbortError();
+                let candidateHost = '';
+                try { candidateHost = new URL(candidateUrl).hostname.toLowerCase(); } catch (_) {}
+                lastHost = candidateHost || lastHost;
+                const gmTimeoutMs = candidateHost === 'lh3.google.com'
+                    ? 15000
+                    : (candidateHost === 'lh3.googleusercontent.com' ? 6000 : (opts.preview === true ? 6000 : 12000));
                 // Channel 1 only for same-origin URLs; cross-origin image hosts go straight to GM.
                 if (isSameOriginResourceUrl(candidateUrl)) {
                     try {
@@ -2161,7 +2281,14 @@
                     lastErr = err;
                 }
             }
-            throw lastErr;
+            const rawMsg = formatErrorMessage(lastErr);
+            let finalMsg = rawMsg;
+            if (lastHost) {
+                const tm = rawMsg.match(/下载超时（(\d+)\s*秒）/);
+                if (tm) finalMsg = `下载超时（${tm[1]} 秒 · ${lastHost}）`;
+                else if (!rawMsg.includes(lastHost)) finalMsg = `${rawMsg} · ${lastHost}`;
+            }
+            throw new Error(finalMsg);
         }
 
         function filenameFromUrl(url, fallbackMime) {
@@ -3288,7 +3415,10 @@
         async function streamAssetsToOpener(opts = {}) {
             const { viewerWin, targetOrigin, sessionId, jobs = [], archive, binaryTransport = true } = opts;
             const assetCtx = opts.assetCtx || {};
+            if (!assetCtx.preferredGmMode && State.preferredGmMode) assetCtx.preferredGmMode = State.preferredGmMode;
+            if (!assetCtx.preferGmTextBinary && State.preferGmTextBinary) assetCtx.preferGmTextBinary = true;
             const ctrl = opts.ctrl || { signal: null };
+            const streamStartMs = Date.now();
             const total = jobs.length;
             let done = 0, okCount = 0, failCount = 0;
             let queue = [], flushTimer = null;
@@ -3353,7 +3483,21 @@
                     setPanelStatus(`已取消剩余附件下载（正文保留，已同步 ${done}/${total}）`, false, 0);
                     return { done, okCount, failCount, aborted: true };
                 }
-                sendMsg({ type: 'LOOMINARY_ASSETS_DONE', sessionId, stats: { total, ok: okCount, failed: failCount } }, null);
+                sendMsg({
+                    type: 'LOOMINARY_ASSETS_DONE',
+                    sessionId,
+                    stats: {
+                        total,
+                        ok: okCount,
+                        failed: failCount,
+                        diag: {
+                            winningHost: (assetCtx.winningStrategy && assetCtx.winningStrategy.hostStrategy) || '',
+                            winningGmMode: assetCtx.preferredGmMode || State.preferredGmMode || '',
+                            textBinaryFallback: Boolean(State.preferGmTextBinary),
+                            elapsedMs: Date.now() - streamStartMs
+                        }
+                    }
+                }, null);
                 setPanelStatus(`全部完成：正文与 ${okCount}/${total} 项附件已同步${failCount ? `（${failCount} 项失败，已保留原链接回退）` : ''}`, false, 100);
                 return { done, okCount, failCount, aborted: false };
             } finally {

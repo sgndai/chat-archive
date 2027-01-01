@@ -6636,6 +6636,7 @@
                 const updMsg = msg.type === 'LOOMINARY_ASSET_BATCH' && !msg.updates ? Object.assign({}, msg, { updates: msg.batch }) : msg;
                 applyAssetUpdates(updMsg);
             } else if (msg.type === 'LOOMINARY_ASSETS_DONE') {
+                console.info('[ChatArchive] ASSETS_DONE', msg.stats);
                 if (state.activeSessionId && msg.sessionId === state.activeSessionId) {
                     lastAssetProgress = null;
                     updateAssetSyncStatus(msg);

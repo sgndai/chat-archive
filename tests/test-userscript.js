@@ -366,7 +366,7 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(hdr.includes('// @version      1.1.6'), 'version bumped to 1.1.6');
+        assert.ok(hdr.includes('// @version      1.1.7'), 'version bumped to 1.1.7');
         assert.strictEqual(us.CONCURRENCY, 6, 'CONCURRENCY raised to 6');
         assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
         assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
@@ -987,7 +987,8 @@ async function run() {
         const T0 = pageInner[0][0];
         T0[2][0][4] = [[null, null, null, [
             [0, 1, 'cookie-a.avif', 'https://lh3.google.com/gg/cookieA', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=ca'],0,0,0,'image/avif'],
-            [0, 1, 'cookie-b.png', 'https://lh3.google.com/gg/cookieB', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=cb'],0,0,0,'image/png']
+            [0, 1, 'cookie-b.png', 'https://lh3.google.com/gg/cookieB', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=cb'],0,0,0,'image/png'],
+            [0, 1, 'cookie-c.png', 'https://lh3.google.com/gg/cookieC', 0,0,0,[null,'https://contribution.usercontent.google.com/download?c=cc'],0,0,0,'image/png']
         ]]];
         const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
         const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 11, 22, 33, 44]);
@@ -1029,15 +1030,15 @@ async function run() {
             gmCalls.push({ url: opts.url, cookiePartition: opts.cookiePartition || null, responseType: opts.responseType || null, overrideMimeType: opts.overrideMimeType || null, anonymous: opts.anonymous, accept: opts.headers && opts.headers.Accept });
             setTimeout(() => {
                 if (opts.url.includes('cookieA')) {
-                    if (!opts.overrideMimeType && !opts.cookiePartition) {
+                    if (!opts.cookiePartition) {
+                        opts.onload({ status: 200, response: foreignAvifAbFrom(avifBytes), responseHeaders: 'Content-Type: image/avif' });
+                    } else if (opts.cookiePartition.topLevelSite === 'https://google.com') {
                         const htmlBuf = new TextEncoder().encode('<!DOCTYPE html><html><body>Sign in</body></html>').buffer;
                         opts.onload({ status: 200, response: htmlBuf, responseHeaders: 'Content-Type: text/html; charset=UTF-8' });
-                    } else if (!opts.overrideMimeType && opts.cookiePartition.topLevelSite === 'https://google.com') {
-                        opts.onload({ status: 403, response: {}, responseHeaders: 'Content-Type: text/html' });
                     } else {
-                        opts.onload({ status: 200, response: foreignAvifAbFrom(avifBytes), responseHeaders: 'Content-Type: image/avif' });
+                        opts.onload({ status: 403, response: {}, responseHeaders: 'Content-Type: text/html' });
                     }
-                } else if (opts.url.includes('cookieB')) {
+                } else if (opts.url.includes('cookieB') || opts.url.includes('cookieC')) {
                     if (opts.overrideMimeType === 'text/plain; charset=x-user-defined') {
                         opts.onload({ status: 200, response: '', responseText: pngBinaryText, responseHeaders: 'Content-Type: application/octet-stream' });
                     } else {
@@ -1068,20 +1069,21 @@ async function run() {
         const assets = postedLoads[0].msg.data.content.assets;
         const aidA = Object.keys(assets).find((k) => assets[k].filename === 'cookie-a.avif');
         const aidB = Object.keys(assets).find((k) => assets[k].filename === 'cookie-b.png');
-        assert.ok(aidA && aidB);
+        const aidC = Object.keys(assets).find((k) => assets[k].filename === 'cookie-c.png');
+        assert.ok(aidA && aidB && aidC);
 
         w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: aidA }, origin: 'https://sgndai.github.io', source: vWin }));
         await until(() => postedUpdates.some((u) => u.msg.updates[0].assetId === aidA), 'cookieA embedded');
         const recA = postedUpdates.find((u) => u.msg.updates[0].assetId === aidA).msg.updates[0].record;
-        assert.strictEqual(recA.status, 'embedded', 'cookieA embedded via second cookiePartition after 403: ' + recA.error);
+        assert.strictEqual(recA.status, 'embedded', 'cookieA embedded after partition-google/partition-origin fail and default succeeds: ' + recA.error);
         assert.strictEqual(recA.mime_type, 'image/avif', 'AVIF embedded with image/avif mime (not utf8)');
         assert.strictEqual(recA.encoding, 'base64');
         assert.deepStrictEqual(Array.from(Buffer.from(recA.data, 'base64')), Array.from(avifBytes), 'AVIF bytes extracted from cross-realm ArrayBuffer intact');
         const gmA = gmCalls.filter((c) => c.url.includes('cookieA'));
-        assert.strictEqual(gmA.length, 3, 'cookieA tried default + two CHIPS partitions then succeeded');
-        assert.strictEqual(gmA[0].cookiePartition, null, 'first GM attempt is default without cookiePartition');
-        assert.strictEqual(gmA[1].cookiePartition && gmA[1].cookiePartition.topLevelSite, 'https://google.com', 'second attempt falls back to google.com CHIPS after HTML login page');
-        assert.strictEqual(gmA[2].cookiePartition && gmA[2].cookiePartition.topLevelSite, 'https://gemini.google.com', 'third attempt falls back to location.origin CHIPS after 403');
+        assert.strictEqual(gmA.length, 3, 'cookieA tried all 3 modes then succeeded on default');
+        assert.strictEqual(gmA[0].cookiePartition && gmA[0].cookiePartition.topLevelSite, 'https://google.com', 'new default first mode is partition-google (https://google.com CHIPS)');
+        assert.strictEqual(gmA[1].cookiePartition && gmA[1].cookiePartition.topLevelSite, 'https://gemini.google.com', 'second mode is partition-origin after partition-google HTML login failure');
+        assert.strictEqual(gmA[2].cookiePartition, null, 'third mode is default (no cookiePartition) after partition-origin 403');
         assert.strictEqual(gmA[0].responseType, 'arraybuffer');
         assert.strictEqual(gmA[0].anonymous, false);
         assert.ok(gmA[0].accept && gmA[0].accept.includes('image/avif'), 'image Accept header included');
@@ -1093,8 +1095,20 @@ async function run() {
         assert.strictEqual(recB.status, 'embedded', 'cookieB embedded via overrideMimeType fallback: ' + recB.error);
         assert.deepStrictEqual(Array.from(Buffer.from(recB.data, 'base64')), Array.from(pngBytes), 'responseText low-8-bit fallback bytes match exact PNG bytes');
         const gmB = gmCalls.filter((c) => c.url.includes('cookieB'));
-        assert.ok(gmB.length >= 2 && gmB.every((c) => c.cookiePartition && c.cookiePartition.topLevelSite === 'https://gemini.google.com'), 'preferredGmMode remembered across session: cookieB starts directly on partition-origin with zero cross-mode retries');
-        assert.ok(gmB.some((c) => c.overrideMimeType === 'text/plain; charset=x-user-defined' && c.responseType === null), 'overrideMimeType binary text request issued without arraybuffer responseType');
+        assert.strictEqual(gmB.length, 2, 'cookieB issued arraybuffer then overrideMimeType fallback on locked default mode');
+        assert.strictEqual(gmB[0].overrideMimeType, null, 'cookieB first request is arraybuffer');
+        assert.strictEqual(gmB[1].overrideMimeType, 'text/plain; charset=x-user-defined', 'cookieB second request is overrideMimeType text fallback');
+        assert.strictEqual(gmB[1].responseType, null, 'overrideMimeType request has responseType null');
+
+        w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: aidC }, origin: 'https://sgndai.github.io', source: vWin }));
+        await until(() => postedUpdates.some((u) => u.msg.updates[0].assetId === aidC), 'cookieC embedded via one-step text binary');
+        const recC = postedUpdates.find((u) => u.msg.updates[0].assetId === aidC).msg.updates[0].record;
+        assert.strictEqual(recC.status, 'embedded', 'cookieC embedded: ' + recC.error);
+        assert.deepStrictEqual(Array.from(Buffer.from(recC.data, 'base64')), Array.from(pngBytes), 'cookieC bytes match PNG');
+        const gmC = gmCalls.filter((c) => c.url.includes('cookieC'));
+        assert.strictEqual(gmC.length, 1, 'after State.preferGmTextBinary latched, 3rd image issues exactly ONE GM request');
+        assert.strictEqual(gmC[0].overrideMimeType, 'text/plain; charset=x-user-defined', '3rd image goes straight to overrideMimeType text binary');
+        assert.strictEqual(gmC[0].responseType, null, '3rd image skips responseType arraybuffer entirely');
 
         dom.window.close();
         viewerDom.window.close();
@@ -1191,7 +1205,7 @@ async function run() {
         assert.ok(!heldGm.has('older'), 'older image held back while single-image strategy probe is in flight');
         const imgStarts = gmStartUrls.filter((c) => c.url.includes('TurnImg'));
         assert.ok(imgStarts[0].url.includes('newerTurnImg'), 'newest message image scheduled before older image: ' + imgStarts[0].url);
-        assert.strictEqual(imgStarts[0].partition, null, 'default first GM request has no cookiePartition');
+        assert.strictEqual(imgStarts[0].partition && imgStarts[0].partition.topLevelSite, 'https://google.com', 'first GM request starts on partition-google CHIPS partition');
         assert.strictEqual(imgStarts[0].responseType, 'arraybuffer');
 
         // Complete ONLY newer image -> immediate single-record update before older image finishes.
@@ -1646,11 +1660,16 @@ async function run() {
             for (const c of ucCalls) ucByUrl.set(c.url, (ucByUrl.get(c.url) || 0) + 1);
             for (const [url, count] of ucByUrl) assert.strictEqual(count, 1, 'timed-out / connection-error URL requested only ONCE (no 3x cookiePartition retry): ' + url);
             assert.ok(ucCalls.some((c) => c.url.includes('ToTimeout1') && c.timeout === 6000), 'preview usercontent timeout attempt used tightened 6000ms budget');
+            assert.ok(ucCalls.every((c) => c.timeout === 6000), 'all lh3.googleusercontent.com fallback GM calls use 6000ms fast-skip timeout');
+            const gTimeouts = gmCalls.filter((c) => c.host === 'lh3.google.com').map((c) => c.timeout);
+            assert.ok(gTimeouts.length > 0 && gTimeouts.every((t) => t === 15000), 'all lh3.google.com GM calls use 15000ms timeout budget: ' + JSON.stringify(gTimeouts));
 
             const g403 = gmCalls.filter((c) => c.host === 'lh3.google.com' && c.url.includes('ToTimeout1'));
             const g403ByUrl = new Map();
             for (const c of g403) g403ByUrl.set(c.url, (g403ByUrl.get(c.url) || 0) + 1);
-            assert.ok(Array.from(g403ByUrl.values()).some((n) => n === 3), 'HTTP 403 auth failures still try default + 2 cookiePartitions');
+            assert.ok(Array.from(g403ByUrl.values()).some((n) => n === 3), 'HTTP 403 auth failures still try all 3 partitions');
+            const failedRecs = postedUpdates.flatMap((u) => u.msg.updates).map((x) => x.record).filter((r) => r && r.status === 'failed');
+            assert.ok(failedRecs.length >= 2 && failedRecs.every((r) => /· [a-z0-9.-]+\.[a-z]{2,}(?:）)?$/i.test(r.error || '')), 'failed asset error carries short host suffix: ' + JSON.stringify(failedRecs.map((r) => r.error)));
         } finally {
             dom.window.close();
             viewerDom.window.close();
@@ -1730,7 +1749,7 @@ async function run() {
             for (const c of gmLog) {
                 assert.strictEqual(new URL(c.url).hostname, 'lh3.google.com', 'every stream request on lh3.google.com');
                 assert.ok(/\/gg\/HnvqhbRealTok_[A-D]=w1280$/.test(new URL(c.url).pathname), 'preview request directly =w1280: ' + c.url);
-                assert.strictEqual(c.timeout, 6000, 'preview GM timeout is 6000ms');
+                assert.strictEqual(c.timeout, 15000, 'lh3.google.com preview GM timeout widened to 15000ms');
             }
             for (const tok of toks) {
                 const upd = postedUpdates.flatMap((u) => u.msg.updates).find((x) => x.record.full_url && x.record.full_url.includes(`/gg/${tok}=s0`));
@@ -1752,10 +1771,139 @@ async function run() {
             await until(() => postedUpdates.flatMap((u) => u.msg.updates).some((x) => x.assetId === targetAid && x.record.quality === 'full'), 'fullRes upgrade pushed');
             assert.strictEqual(gmLog.length, 1, 'fullRes upgrade made zero trial requests: ' + JSON.stringify(gmLog));
             assert.strictEqual(gmLog[0].url, `https://lh3.google.com/gg/${targetTok}=s0`, 'fullRes first shot directly lh3.google.com/gg/<TOKEN>=s0');
-            assert.strictEqual(gmLog[0].timeout, 12000, 'fullRes GM timeout stays 12000ms');
+            assert.strictEqual(gmLog[0].timeout, 15000, 'lh3.google.com fullRes GM timeout is 15000ms');
             const fullRec = postedUpdates.flatMap((u) => u.msg.updates).find((x) => x.assetId === targetAid).record;
             assert.strictEqual(fullRec.rawBuffer.byteLength, pngBytes.length);
             assert.strictEqual(fullRec.full_url, `https://lh3.google.com/gg/${targetTok}=s0`);
+        } finally {
+            dom.window.close();
+            viewerDom.window.close();
+        }
+    });
+
+    await test('v1.1.7 Tampermonkey 5.4.1 挂死场景：1800ms 错峰对冲主动 abort 败者锁定 partition-origin，后续首枪直达且跨点击继承', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const walkStrip = (root) => {
+            if (!Array.isArray(root)) return;
+            for (let i = root.length - 1; i >= 0; i--) {
+                if (us.isGeminiGeneratedImageLeaf(root[i])) root.splice(i, 1);
+                else walkStrip(root[i]);
+            }
+        };
+        const baseTurn = JSON.parse(JSON.stringify(pageInner[0][0]));
+        walkStrip(baseTurn);
+        const toks = ['HedgeHangTok_01', 'HedgeHangTok_02', 'HedgeHangTok_03', 'HedgeHangTok_04'];
+        const t = JSON.parse(JSON.stringify(baseTurn));
+        t[2][0][4] = [[null, null, null, toks.map((tok) => [0, 1, tok + '.png', `https://lh3.googleusercontent.com/gg/${tok}`, 0,0,0,[null, ''],0,0,0,'image/png'])]];
+        pageInner[0] = [t];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42, 42, 42, 42]);
+
+        const dom = new JSDOM('<!doctype html><html><body><main><p>chat</p></main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef',
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        let tClick = 0;
+        let firstEmbeddedMs = -1;
+        const postedLoads = [];
+        const updates = [];
+        let lastDone = null;
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+            else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') {
+                for (const u of msg.updates || []) {
+                    updates.push(u);
+                    if (firstEmbeddedMs < 0 && u.record && u.record.status === 'embedded') firstEmbeddedMs = Date.now() - tClick;
+                }
+            } else if (msg && msg.type === 'LOOMINARY_ASSETS_DONE') {
+                lastDone = msg;
+            }
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('no cross-origin pageFetch expected'));
+        };
+        const handles = [];
+        let ucCalls = 0;
+        w.GM_xmlhttpRequest = (opts) => {
+            const u = new URL(opts.url);
+            const top = opts.cookiePartition ? opts.cookiePartition.topLevelSite : null;
+            const rec = { url: opts.url, host: u.hostname, partition: top, timeout: opts.timeout, aborted: false };
+            handles.push(rec);
+            let timer = null;
+            if (u.hostname === 'lh3.google.com') {
+                if (top === 'https://google.com' || top === null) {
+                    // partition-google and default hang forever like Tampermonkey 5.4.1 unpartitioned stall
+                    return { abort() { rec.aborted = true; } };
+                }
+                timer = setTimeout(() => {
+                    opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
+                }, 50);
+                return { abort() { if (timer) clearTimeout(timer); rec.aborted = true; } };
+            }
+            ucCalls += 1;
+            timer = setTimeout(() => { if (opts.ontimeout) opts.ontimeout(); }, 5);
+            return { abort() { if (timer) clearTimeout(timer); rec.aborted = true; } };
+        };
+        try {
+            w.eval(src);
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const until = async (fn, label) => { for (let i = 0; i < 200; i++) { if (fn()) return; await sleep(20); } throw new Error('timeout waiting: ' + label); };
+            await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+            const sr = w.document.getElementById('chat-archive-controls').shadowRoot;
+
+            tClick = Date.now();
+            sr.querySelector('[data-role="preview"]').click();
+            await until(() => lastDone && lastDone.stats, 'first stream ASSETS_DONE');
+            assert.strictEqual(lastDone.stats.ok, 4, 'all 4 images embedded via partition-origin: ' + JSON.stringify(lastDone.stats));
+            assert.strictEqual(lastDone.stats.failed, 0);
+            assert.ok(firstEmbeddedMs > 0 && firstEmbeddedMs < 3000, 'first image locked and embedded via hedge in < 3s: ' + firstEmbeddedMs + 'ms');
+
+            const gPartCalls = handles.filter((h) => h.host === 'lh3.google.com' && h.partition === 'https://google.com');
+            assert.strictEqual(gPartCalls.length, 1, 'only probe touched hung partition-google once (subsequent images locked): ' + gPartCalls.length);
+            assert.strictEqual(gPartCalls[0].aborted, true, 'hanging partition-google request handle was actively abort()ed after hedge win');
+            const defCalls = handles.filter((h) => h.host === 'lh3.google.com' && h.partition === null);
+            assert.strictEqual(defCalls.length, 0, 'default mode never launched because partition-origin won the hedge');
+            const origCalls = handles.filter((h) => h.host === 'lh3.google.com' && h.partition === w.location.origin);
+            assert.strictEqual(origCalls.length, 4, 'exactly 4 partition-origin calls (1 hedge winner + 3 direct locked workers): ' + origCalls.length);
+            for (const tok of toks) {
+                const tokOrig = origCalls.filter((c) => c.url.includes(tok));
+                assert.strictEqual(tokOrig.length, 1, tok + ' needed exactly 1 partition-origin request');
+                assert.ok(/=w1280$/.test(tokOrig[0].url.split('?')[0]), tok + ' preview uses =w1280');
+            }
+            assert.strictEqual(ucCalls, 0, 'zero usercontent fallback requests needed');
+
+            const diag = lastDone.stats.diag;
+            assert.ok(diag && diag.winningGmMode === 'partition-origin', 'diag.winningGmMode records partition-origin: ' + JSON.stringify(diag));
+            assert.strictEqual(diag.winningHost, 'lh3-google-direct', 'diag.winningHost is lh3-google-direct');
+            assert.strictEqual(diag.textBinaryFallback, false, 'diag.textBinaryFallback false');
+            assert.ok(typeof diag.elapsedMs === 'number' && diag.elapsedMs < 3000, 'diag.elapsedMs tracks fast hedge stream duration: ' + (diag && diag.elapsedMs));
+
+            // Cross-click inheritance: second preview creates a fresh ctx but must inherit State.preferredGmMode
+            await sleep(40);
+            handles.length = 0;
+            lastDone = null;
+            const t2 = Date.now();
+            sr.querySelector('[data-role="preview"]').click();
+            await until(() => lastDone && lastDone.stats, 'second stream ASSETS_DONE');
+            const secondElapsed = Date.now() - t2;
+            assert.strictEqual(lastDone.stats.ok, 4, 'second click all 4 embedded');
+            assert.ok(secondElapsed < 1000, 'second click reuses State.preferredGmMode with zero 1800ms hedge wait: ' + secondElapsed + 'ms');
+            assert.strictEqual(handles.length, 4, 'second click exactly 4 GM calls (1 per image, zero retries)');
+            assert.ok(handles.every((h) => h.partition === w.location.origin && h.host === 'lh3.google.com'), 'second click every GM call directly on inherited partition-origin');
         } finally {
             dom.window.close();
             viewerDom.window.close();

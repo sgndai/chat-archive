@@ -1156,7 +1156,13 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
             progress: { done: 2, total: 2 }
         });
         assert.strictEqual(streamSlot2.querySelector('.asset-pending-image'), null, 'asset_p2 placeholder replaced after failed/final update');
-        msg({ type: 'LOOMINARY_ASSETS_DONE', sessionId: 'sess-two', stats: { failed: 0, total: 2 } });
+        const origInfo = w.console.info;
+        const infoLogs = [];
+        w.console.info = (...args) => { infoLogs.push(args); };
+        try {
+            msg({ type: 'LOOMINARY_ASSETS_DONE', sessionId: 'sess-two', stats: { failed: 0, total: 2, diag: { winningGmMode: 'partition-origin' } } });
+        } finally { w.console.info = origInfo; }
+        assert.ok(infoLogs.some((a) => a[0] === '[ChatArchive] ASSETS_DONE' && a[1] && a[1].diag && a[1].diag.winningGmMode === 'partition-origin'), 'LOOMINARY_ASSETS_DONE logs [ChatArchive] ASSETS_DONE stats via console.info');
         const syncChip = d.getElementById('asset-sync-status');
         assert.strictEqual(syncChip.hidden, false);
         assert.ok(syncChip.textContent.includes('附件已同步完成') || syncChip.textContent.includes('附件同步完成'));
