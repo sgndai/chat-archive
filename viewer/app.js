@@ -2484,8 +2484,7 @@
         if (failedStatus && !embedded) {
             metaEl.classList.add('attachment-meta-failed');
             metaEl.textContent = '未离线内嵌（' + rawError.slice(0, 42) + '）';
-            const timeoutHint = /超时|timeout/i.test(rawError) ? '；请检查 Tampermonkey 跨域权限是否已允许' : '';
-            metaEl.title = `具体错误：${rawError}${timeoutHint}`;
+            metaEl.title = `具体错误：${rawError}`;
             nameEl.title = `${fullName} · 未离线内嵌（${rawError}）`;
             box.appendChild(metaEl);
 

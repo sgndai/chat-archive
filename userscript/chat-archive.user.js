@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.2.2
+// @version      1.2.3
 // @description  将 ChatGPT 与 Gemini 对话后台静默同步到工作台，支持聊天页直下纯文本/带图 Markdown、全量 ZIP 与 JSON 归档。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -36,10 +36,10 @@
 // @connect      gstatic.com
 // @connect      storage.googleapis.com
 // @connect      google.com
+// @connect      files.oaiusercontent.com
 // @connect      oaiusercontent.com
 // @connect      oaistatic.com
 // @connect      chatgpt.com
-// @connect      *
 // @run-at       document-start
 // @license      MIT
 // ==/UserScript==
@@ -198,6 +198,37 @@
         return true;
     }
 
+    const AUTHORIZED_HOSTS_KEY = 'chatArchive.authorizedHosts.v1';
+    let authorizedHostsMem = null;
+    function readAuthorizedHostsMap() {
+        if (authorizedHostsMem) return authorizedHostsMem;
+        let map = {};
+        try {
+            if (typeof GM_getValue === 'function') {
+                const raw = GM_getValue(AUTHORIZED_HOSTS_KEY, {});
+                if (raw && typeof raw === 'string') { try { map = JSON.parse(raw) || {}; } catch (_) { map = {}; } }
+                else if (raw && typeof raw === 'object') map = { ...raw };
+            }
+        } catch (_) {}
+        authorizedHostsMem = map && typeof map === 'object' ? map : {};
+        return authorizedHostsMem;
+    }
+    function isHostAuthorized(host) {
+        if (!host) return false;
+        const map = readAuthorizedHostsMap();
+        return Boolean(map[String(host).toLowerCase()]);
+    }
+    function markHostAuthorized(host) {
+        if (!host) return;
+        try {
+            const map = readAuthorizedHostsMap();
+            const key = String(host).toLowerCase();
+            if (map[key]) return;
+            map[key] = Date.now();
+            if (typeof GM_setValue === 'function') GM_setValue(AUTHORIZED_HOSTS_KEY, map);
+        } catch (_) {}
+    }
+
     function isGoogleCookieHost(url) {
         try {
             const h = new URL(url).hostname.toLowerCase();
@@ -213,6 +244,48 @@
             for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
             return out;
         };
+        if (resp && typeof resp === 'object' && typeof resp.size === 'number' && typeof resp.slice === 'function') {
+            if (resp.size === 0) return Promise.resolve(new Uint8Array(0));
+            const readViaFileReader = (blob) => new Promise((resolve, reject) => {
+                const ctors = [];
+                if (typeof FileReader !== 'undefined') ctors.push(FileReader);
+                try {
+                    const w = typeof pw !== 'undefined' ? pw : (typeof unsafeWindow !== 'undefined' ? unsafeWindow : null);
+                    if (w && typeof w.FileReader === 'function' && !ctors.includes(w.FileReader)) ctors.push(w.FileReader);
+                } catch (_) {}
+                const tryAt = (idx) => {
+                    if (idx >= ctors.length) { reject(new Error('FileReader 读取 Blob 失败')); return; }
+                    try {
+                        const fr = new ctors[idx]();
+                        fr.onload = () => {
+                            try {
+                                const b64 = String(fr.result || '');
+                                const bytes = base64ToBytes(b64);
+                                if (bytes.byteLength > 0 || blob.size === 0) resolve(bytes);
+                                else tryAt(idx + 1);
+                            } catch (e) { tryAt(idx + 1); }
+                        };
+                        fr.onerror = () => tryAt(idx + 1);
+                        fr.onabort = () => tryAt(idx + 1);
+                        fr.readAsDataURL(blob);
+                    } catch (_) { tryAt(idx + 1); }
+                };
+                tryAt(0);
+            });
+            const tryArrayBuffer = async () => {
+                try {
+                    if (typeof resp.arrayBuffer !== 'function') return null;
+                    const ab = await resp.arrayBuffer();
+                    const out = new Uint8Array(ab.byteLength || 0);
+                    if (out.byteLength) out.set(new Uint8Array(ab));
+                    return out.byteLength > 0 ? out : null;
+                } catch (_) { return null; }
+            };
+            return tryArrayBuffer().then((u8) => (u8 ? u8 : readViaFileReader(resp))).catch(() => {
+                if (typeof responseText === 'string' && responseText.length > 0) return fromBinaryString(responseText);
+                return new Uint8Array(0);
+            });
+        }
         try {
             if (resp && typeof resp.arrayBuffer === 'function') {
                 return Promise.resolve(resp.arrayBuffer()).then((ab) => new Uint8Array(ab));
@@ -220,7 +293,6 @@
             if (Object.prototype.toString.call(resp) === '[object ArrayBuffer]' ||
                 (resp && typeof resp === 'object' && typeof resp.byteLength === 'number' && !('byteOffset' in resp))) {
                 const u8 = new Uint8Array(resp);
-                if (u8.byteLength === 0 && resp.byteLength > 0) return Promise.resolve(new Uint8Array(resp.byteLength));
                 return Promise.resolve(u8);
             }
             if (ArrayBuffer.isView(resp) || (resp && resp.buffer && typeof resp.byteLength === 'number')) {
@@ -377,8 +449,8 @@
             }
             return { job, idx, isImg, order };
         }).sort((a, b) => {
-            if (a.isImg !== b.isImg) return a.isImg ? 1 : -1;
-            if (a.isImg && b.isImg && a.order !== b.order) return b.order - a.order;
+            if (a.isImg !== b.isImg) return a.isImg ? -1 : 1;
+            if (a.order !== b.order) return a.order - b.order;
             return a.idx - b.idx;
         }).map((x) => x.job);
     }
@@ -1961,10 +2033,10 @@
             try { localStorage.setItem(key, value); } catch (_) {}
         }
 
-        const GM_MODE_KEY = 'chatArchive.preferredGmMode.gemini.v2';
+        const GM_MODE_KEY = 'chatArchive.preferredGmTransport.gemini.v3';
         const GM_TEXT_BIN_KEY = 'chatArchive.preferGmTextBinary.v1';
         const gmChannelMem = { mode: '', text: false };
-        const VALID_GM_MODES = ['partition-google', 'default'];
+        const VALID_GM_MODES = ['sw-fetch-default', 'sw-fetch-partition', 'xhr-arraybuffer-default', 'xhr-text-default'];
         function readInitialGmMode() {
             try {
                 if (typeof GM_getValue === 'function') {
@@ -2090,14 +2162,17 @@
         function gmRequestOnce(url, details, timeoutMs = ASSET_TIMEOUT_MS, signal = null, attempts = null) {
             return new Promise((resolve, reject) => {
                 const t0 = performance.now();
-                const host = (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })();
-                const gmMode = details.gmMode || (details.cookiePartition ? 'partition-google' : 'default');
+                const urlStr = String(url || '');
+                const host = (() => { try { return new URL(urlStr).hostname.toLowerCase(); } catch (_) { return ''; } })();
+                const transport = details.transportLabel || (details.fetch ? 'sw-fetch' : 'xhr');
+                const gmMode = details.gmMode || details.transportLabel || (details.cookiePartition ? 'partition-google' : 'default');
+                const urlSample = urlStr.length <= 65 ? urlStr : (urlStr.slice(0, 52) + '…' + urlStr.slice(-10));
                 let recorded = false;
                 const pushAttempt = (status, byteLen, errMsg) => {
                     if (recorded || !Array.isArray(attempts)) return;
                     recorded = true;
                     attempts.push({
-                        host, gmMode,
+                        host, gmMode, transport, urlSample,
                         status: Number(status) || 0,
                         bytes: Number(byteLen) || 0,
                         ms: Math.max(0, Math.round(performance.now() - t0)),
@@ -2120,8 +2195,10 @@
                     if (settled) return;
                     settled = true;
                     cleanup();
+                    const st = meta ? meta.status : 0;
+                    if (fn === reject && val && typeof val === 'object') { try { val.gmStatus = st; } catch (_) {} }
                     if (meta) pushAttempt(meta.status, meta.bytes, meta.err);
-                    else pushAttempt(0, 0, formatErrorMessage(val));
+                    else pushAttempt(st, 0, formatErrorMessage(val));
                     fn(val);
                 };
                 const onAbort = () => {
@@ -2156,9 +2233,10 @@
                     ontimeout: () => { const err = new Error(`下载超时（${(timeoutMs / 1000).toFixed(1)}s）`); finish(reject, err, { status: 0, bytes: 0, err: err.message }); },
                     onabort: () => finish(reject, makeAbortError(), { status: 0, bytes: 0, err: '已取消' })
                 };
+                if (details.fetch === true) opts.fetch = true;
                 if (details.responseType) opts.responseType = details.responseType;
                 if (details.cookiePartition) opts.cookiePartition = details.cookiePartition;
-                opts.overrideMimeType = details.overrideMimeType || 'text/plain; charset=x-user-defined';
+                if (typeof details.overrideMimeType === 'string' && details.overrideMimeType) opts.overrideMimeType = details.overrideMimeType;
                 try {
                     reqHandle = GM_xmlhttpRequest(opts);
                 } catch (err) {
@@ -2167,27 +2245,20 @@
             });
         }
 
-        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null, attempts = null) {
-            const TEXT_OVERRIDE = 'text/plain; charset=x-user-defined';
-            return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal, attempts).then(async (first) => {
-                if (first.status === 200 && first.bytes.byteLength === 0) {
-                    try {
-                        const fallback = await gmRequestOnce(url, {
-                            ...baseDetails,
-                            responseType: 'blob',
-                            overrideMimeType: TEXT_OVERRIDE
-                        }, timeoutMs, signal, attempts);
-                        if (fallback.bytes.byteLength > 0) return fallback;
-                    } catch (err) {
-                        if (signal && signal.aborted) throw err;
-                    }
-                }
-                return first;
-            });
+        const GM_TRANSPORT_SCHEMES = [
+            { key: 'sw-fetch-default', opts: { fetch: true, responseType: 'blob', overrideMimeType: null, cookiePartition: null, transportLabel: 'sw-fetch-default' } },
+            { key: 'sw-fetch-partition', opts: { fetch: true, responseType: 'blob', overrideMimeType: null, cookiePartition: { topLevelSite: 'https://google.com' }, transportLabel: 'sw-fetch-partition' } },
+            { key: 'xhr-arraybuffer-default', opts: { fetch: false, responseType: 'arraybuffer', overrideMimeType: '', cookiePartition: null, transportLabel: 'xhr-arraybuffer-default' } },
+            { key: 'xhr-text-default', opts: { fetch: false, responseType: null, overrideMimeType: 'text/plain; charset=x-user-defined', cookiePartition: null, transportLabel: 'xhr-text-default' } }
+        ];
+        function findGmTransportScheme(key) {
+            return GM_TRANSPORT_SCHEMES.find((s) => s.key === key) || null;
         }
 
-        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null, ctx = null, attempts = null) {
+        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null, ctx = null, attempts = null, probeTimeoutMs = 0) {
             if (signal && signal.aborted) return Promise.reject(makeAbortError());
+            const urlHost = (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })();
+            const urlSample = String(url).length <= 65 ? String(url) : (String(url).slice(0, 52) + '…' + String(url).slice(-10));
             const googleCookie = isGoogleCookieHost(url);
             const acceptHeader = 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
             const baseHeaders = { Accept: acceptHeader };
@@ -2197,145 +2268,127 @@
                 }
                 baseHeaders.Referer = headers.Referer || `${location.origin}/`;
             }
+            if (ctx && ctx.gmDeadCircuit) {
+                const deadErr = new Error('Tampermonkey 跨域通道未响应 (status=0)，请确认已允许跨域域名权限');
+                deadErr.gmDeadCircuit = true;
+                return Promise.reject(deadErr);
+            }
             if (typeof GM_xmlhttpRequest === 'undefined') {
                 const t0 = performance.now();
                 return pageFetch(url, { headers: baseHeaders, credentials: 'include', signal })
                     .then(async (r) => {
                         if (!r.ok) throw new Error(`HTTP ${r.status}`);
                         const buf = await r.arrayBuffer();
-                        if (Array.isArray(attempts)) attempts.push({ host: (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })(), gmMode: 'default', status: r.status, bytes: buf.byteLength, ms: Math.round(performance.now() - t0), err: '' });
-                        return { buffer: buf, mimeType: r.headers.get('content-type') || '', gmMode: 'default' };
+                        if (Array.isArray(attempts)) attempts.push({ host: urlHost, gmMode: 'page-fetch', transport: 'page-fetch', urlSample, status: r.status, bytes: buf.byteLength, ms: Math.round(performance.now() - t0), err: '' });
+                        return { buffer: buf, mimeType: r.headers.get('content-type') || '', gmMode: 'page-fetch' };
                     });
             }
 
-            if (ctx && !ctx.preferredGmMode && State.preferredGmMode) ctx.preferredGmMode = State.preferredGmMode;
+            const perProbeTimeout = Number(probeTimeoutMs) > 0 ? Number(probeTimeoutMs) : 10000;
+            const localStatuses = [];
+            let triedCount = 0;
 
-            const byMode = {
-                'default': { key: 'default', cookiePartition: null, headers: baseHeaders },
-                'partition-google': { key: 'partition-google', cookiePartition: { topLevelSite: 'https://google.com' }, headers: baseHeaders }
-            };
-            const baseOrder = ['partition-google', 'default'];
-            const prefRaw = ctx ? (ctx.preferredGmMode || (ctx.winningStrategy && ctx.winningStrategy.gmMode) || State.preferredGmMode) : State.preferredGmMode;
-            const pref = VALID_GM_MODES.includes(prefRaw) ? prefRaw : '';
-            const perAttemptTimeout = timeoutMs === ASSET_TIMEOUT_MS ? 12000 : timeoutMs;
-
-            const rememberMode = (modeKey) => {
-                if (modeKey) {
-                    writePreferredGmMode(modeKey);
-                    if (ctx) ctx.preferredGmMode = modeKey;
-                }
-            };
-
-            const runOneMode = async (attempt, sig) => {
-                const details = { headers: attempt.headers, anonymous: false, gmMode: attempt.key };
-                if (attempt.cookiePartition) details.cookiePartition = attempt.cookiePartition;
-                const res = await gmRequestWithTextFallback(url, details, perAttemptTimeout, sig, ctx, attempts);
-                if (res.status >= 200 && res.status < 300) {
-                    if (res.bytes.byteLength === 0) throw new Error('返回空字节');
-                    if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) throw new Error('返回 HTML 登录页而非资源数据');
-                    return { buffer: res.buffer, mimeType: res.mimeType, gmMode: attempt.key };
-                }
-                throw new Error(`HTTP ${res.status}`);
-            };
-
-            const recordWinStrategy = (res) => {
-                rememberMode(res.gmMode);
+            const rememberTransport = (key) => {
+                writePreferredGmMode(key);
                 if (ctx) {
-                    if (googleCookie) ctx.sessionModeVerified = true;
+                    ctx.preferredGmMode = key;
+                    ctx.verifiedTransport = key;
+                    ctx.sessionModeVerified = true;
+                }
+            };
+
+            const runScheme = async (scheme, perTimeoutMs) => {
+                triedCount += 1;
+                const details = {
+                    headers: baseHeaders,
+                    anonymous: false,
+                    gmMode: scheme.key,
+                    transportLabel: scheme.opts.transportLabel,
+                    fetch: scheme.opts.fetch === true,
+                    responseType: scheme.opts.responseType || null,
+                    overrideMimeType: scheme.opts.overrideMimeType || null
+                };
+                if (scheme.opts.cookiePartition) details.cookiePartition = scheme.opts.cookiePartition;
+                let res;
+                try {
+                    res = await gmRequestOnce(url, details, perTimeoutMs, signal, attempts);
+                } catch (err) {
+                    localStatuses.push((err && err.gmStatus) || 0);
+                    throw err;
+                }
+                localStatuses.push(res.status);
+                if (res.status > 0) markHostAuthorized(urlHost);
+                if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`);
+                if (!res.bytes || res.bytes.byteLength === 0) throw new Error('返回空字节');
+                if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) throw new Error('返回 HTML 登录页而非资源数据');
+                return { buffer: res.buffer, mimeType: res.mimeType, gmMode: scheme.key };
+            };
+
+            const lockTransport = (res) => {
+                rememberTransport(res.gmMode);
+                if (ctx) {
                     ctx.winningStrategy = { hostStrategy: candidateHostStrategy(url), gmMode: res.gmMode, variantKind: candidateVariantKind(url) };
                 }
             };
 
-            if (!googleCookie) {
-                return runOneMode(byMode.default, signal).then((res) => { recordWinStrategy(res); return res; });
-            }
+            return (async () => {
+                const prefRaw = (ctx && ctx.preferredGmMode) || State.preferredGmMode || '';
+                const prefScheme = findGmTransportScheme(prefRaw);
+                const orderedSchemes = prefScheme
+                    ? [prefScheme, ...GM_TRANSPORT_SCHEMES.filter((s) => s.key !== prefScheme.key)]
+                    : GM_TRANSPORT_SCHEMES.slice();
 
-            if (ctx && ctx.sessionModeVerified && pref) {
-                return (async () => {
+                if (ctx && ctx.verifiedTransport && findGmTransportScheme(ctx.verifiedTransport)) {
+                    const lockedScheme = findGmTransportScheme(ctx.verifiedTransport);
                     try {
-                        const res = await runOneMode(byMode[pref], signal);
-                        recordWinStrategy(res);
+                        const res = await runScheme(lockedScheme, timeoutMs);
+                        lockTransport(res);
                         return res;
                     } catch (err) {
-                        if (signal && signal.aborted) throw makeAbortError();
+                        if (isAbortError(err) || (signal && signal.aborted)) throw makeAbortError();
+                        ctx.verifiedTransport = '';
                         ctx.sessionModeVerified = false;
-                        ctx.preferredGmMode = '';
                         writePreferredGmMode('');
-                        const otherKey = baseOrder.find((k) => k !== pref) || 'default';
-                        const res2 = await runOneMode(byMode[otherKey], signal);
-                        recordWinStrategy(res2);
-                        return res2;
                     }
-                })();
-            }
+                    let lastLockedErr = null;
+                    for (const scheme of orderedSchemes.filter((s) => s.key !== lockedScheme.key)) {
+                        if (signal && signal.aborted) throw makeAbortError();
+                        try {
+                            const res = await runScheme(scheme, perProbeTimeout);
+                            lockTransport(res);
+                            return res;
+                        } catch (err) {
+                            if (isAbortError(err) || (signal && signal.aborted)) throw makeAbortError();
+                            lastLockedErr = err || lastLockedErr;
+                        }
+                    }
+                    if (!ctx.gmDeadCircuit && triedCount >= GM_TRANSPORT_SCHEMES.length && localStatuses.length >= triedCount && localStatuses.every((st) => st === 0)) {
+                        ctx.gmDeadCircuit = true;
+                        lastLockedErr = new Error('Tampermonkey 跨域通道未响应 (status=0)，请确认已允许跨域域名权限');
+                        lastLockedErr.gmDeadCircuit = true;
+                    }
+                    throw lastLockedErr || new Error('所有 GM 传输通道均失败');
+                }
 
-            return new Promise((resolve, reject) => {
-                const probeCtrl = new AbortController();
-                const firstKey = pref || 'partition-google';
-                const secondKey = firstKey === 'partition-google' ? 'default' : 'partition-google';
-                let secondLaunched = false;
-                const timers = [];
-                let settled = false, inFlight = 0;
                 let lastError = new Error('下载失败');
-
-                const cleanup = () => {
-                    for (const t of timers) clearTimeout(t);
-                    timers.length = 0;
-                    if (signal && signal.removeEventListener) signal.removeEventListener('abort', onOuterAbort);
-                };
-                const finishWin = (res) => {
-                    if (settled) return;
-                    settled = true;
-                    cleanup();
-                    recordWinStrategy(res);
-                    try { probeCtrl.abort(); } catch (_) {}
-                    resolve(res);
-                };
-                const startSecond = () => {
-                    if (settled || secondLaunched || probeCtrl.signal.aborted) return;
-                    secondLaunched = true;
-                    startMode(secondKey);
-                };
-                const checkProgress = () => {
-                    if (settled) return;
-                    if (!secondLaunched) return;
-                    if (inFlight === 0) {
-                        settled = true;
-                        cleanup();
-                        reject(lastError);
+                for (const scheme of orderedSchemes) {
+                    if (signal && signal.aborted) throw makeAbortError();
+                    try {
+                        const res = await runScheme(scheme, perProbeTimeout);
+                        lockTransport(res);
+                        return res;
+                    } catch (err) {
+                        if (isAbortError(err) || (signal && signal.aborted)) throw makeAbortError();
+                        lastError = err || lastError;
                     }
-                };
-                const onOuterAbort = () => {
-                    if (settled) return;
-                    settled = true;
-                    cleanup();
-                    try { probeCtrl.abort(); } catch (_) {}
-                    reject(makeAbortError());
-                };
-                const startMode = (modeKey) => {
-                    if (settled || probeCtrl.signal.aborted) return;
-                    inFlight += 1;
-                    runOneMode(byMode[modeKey], probeCtrl.signal).then((res) => {
-                        finishWin(res);
-                    }, (err) => {
-                        if (!probeCtrl.signal.aborted) lastError = err || lastError;
-                    }).finally(() => {
-                        inFlight -= 1;
-                        if (settled) return;
-                        if (!secondLaunched) startSecond();
-                        else checkProgress();
-                    });
-                };
-
-                if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
-                if (signal && signal.aborted) { onOuterAbort(); return; }
-
-                startMode(firstKey);
-                timers.push(setTimeout(() => {
-                    if (settled) return;
-                    startSecond();
-                }, 800));
-            });
+                }
+                if (ctx && !ctx.gmDeadCircuit && triedCount >= GM_TRANSPORT_SCHEMES.length && localStatuses.length >= triedCount && localStatuses.every((st) => st === 0)) {
+                    ctx.gmDeadCircuit = true;
+                    lastError = new Error('Tampermonkey 跨域通道未响应 (status=0)，请确认已允许跨域域名权限');
+                    lastError.gmDeadCircuit = true;
+                }
+                throw lastError;
+            })();
         }
 
         const ChatGPTAuth = {
@@ -2457,7 +2510,7 @@
             const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
             const useGeminiDualChannel = isGeminiJob || urls.some(isGeminiAssetHostUrl);
             if (!useGeminiDualChannel) {
-                return downloadUrlToBuffer(job.url, null, 12000, signal, attempts, ctx);
+                return downloadUrlToBuffer(job.url, null, 15000, signal, attempts, ctx);
             }
             let orderedUrls = urls;
             if (isGeminiJob) {
@@ -2498,7 +2551,7 @@
             }
             let lastErr = new Error('无可用下载地址');
             let lastHost = '';
-            const gmTimeoutMs = (isImgJob && !opts.fullRes) ? 6000 : 12000;
+            const gmTimeoutMs = (isImgJob && !opts.fullRes) ? 10000 : 15000;
             for (const candidateUrl of orderedUrls) {
                 if (signal && signal.aborted) throw makeAbortError();
                 let candidateHost = '';
@@ -2517,7 +2570,7 @@
                 }
                 try {
                     const reqHeaders = isGoogleCookieHost(candidateUrl) ? {} : { Referer: `${location.origin}/` };
-                    const gmRes = await fetchViaGM(candidateUrl, reqHeaders, gmTimeoutMs, signal, ctx, attempts);
+                    const gmRes = await fetchViaGM(candidateUrl, reqHeaders, gmTimeoutMs, signal, ctx, attempts, Number(opts.probeTimeoutMs) || 0);
                     validateDownloadedAssetBytes(gmRes.buffer, gmRes.mimeType, job);
                     const vKind = candidateVariantKind(candidateUrl);
                     if (ctx) {
@@ -2528,6 +2581,7 @@
                 } catch (err) {
                     if (signal && signal.aborted) throw makeAbortError();
                     lastErr = err;
+                    if (err && (err.gmDeadCircuit || (ctx && ctx.gmDeadCircuit))) break;
                 }
             }
             const rawMsg = formatErrorMessage(lastErr);
@@ -3445,9 +3499,35 @@
             const silentStatus = opts.silentStatus === true;
             const streamStartPerf = performance.now();
             const textMs = Number(opts.textMs) || 0;
-            const total = jobs.length;
+            const preList = (Array.isArray(opts.precompleted) ? opts.precompleted : []).filter((x) => x && x.job && x.record);
+            const isJobImg = (j) => Boolean(j && (j.isImage || isImageAssetJob(j)));
+            const makePerAssetEntry = (job, record) => ({
+                assetId: job.assetId,
+                filename: record.filename || job.filename || '',
+                isImage: isJobImg(job),
+                status: record.status || '',
+                size: record.size || 0,
+                fetch_ms: Number(record.fetch_ms) || 0,
+                winning_host: record.winning_host || '',
+                gm_mode: record.gm_mode || '',
+                attempts: Array.isArray(record.attempts) ? record.attempts : []
+            });
+            const total = jobs.length + preList.length;
             let done = 0, okCount = 0, failCount = 0;
             const perAsset = [];
+            for (const item of preList) {
+                done += 1;
+                if (item.record.status === 'embedded') okCount += 1;
+                else if (item.record.status !== 'skipped') failCount += 1;
+                perAsset.push(makePerAssetEntry(item.job, item.record));
+            }
+            const orderedJobs = prioritizeTwoStageJobs(jobs);
+            const preImgCount = preList.filter((x) => isJobImg(x.job)).length;
+            const imageTotal = orderedJobs.filter(isJobImg).length + preImgCount;
+            let imageDone = preImgCount;
+            let imageOk = preList.filter((x) => isJobImg(x.job) && x.record.status === 'embedded').length;
+            let imagesSettledFired = false;
+            const onImagesSettled = typeof opts.onImagesSettled === 'function' ? opts.onImagesSettled : null;
             let queue = [], flushTimer = null;
             const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
 
@@ -3461,6 +3541,14 @@
                 queue = [];
                 sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: batch, progress: { done, total } }, null);
             };
+            const maybeFireImagesSettled = () => {
+                if (imagesSettledFired || imageDone < imageTotal) return;
+                imagesSettledFired = true;
+                flushQueue();
+                if (onImagesSettled) {
+                    try { onImagesSettled({ imageTotal, imageOk }); } catch (_) {}
+                }
+            };
             const enqueueUpdate = (assetId, record, isImageJob) => {
                 if (isImageJob) {
                     flushQueue();
@@ -3473,7 +3561,6 @@
             };
 
             try {
-                const orderedJobs = prioritizeTwoStageJobs(jobs);
                 const qState = { arr: orderedJobs.slice(), idx: 0 };
                 let imageGateResolve = null;
                 const imageGate = new Promise((r) => { imageGateResolve = r; });
@@ -3493,19 +3580,14 @@
                     if (record.status === 'embedded') okCount += 1;
                     else if (record.status !== 'skipped') failCount += 1;
                     done += 1;
-                    perAsset.push({
-                        assetId: job.assetId,
-                        filename: record.filename || job.filename || '',
-                        isImage: isImg,
-                        status: record.status || '',
-                        size: record.size || 0,
-                        fetch_ms: Number(record.fetch_ms) || 0,
-                        winning_host: record.winning_host || '',
-                        gm_mode: record.gm_mode || '',
-                        attempts: Array.isArray(record.attempts) ? record.attempts : []
-                    });
+                    perAsset.push(makePerAssetEntry(job, record));
                     enqueueUpdate(job.assetId, record, isImg);
                     onProgress(done, total);
+                    if (isImg) {
+                        imageDone += 1;
+                        if (record.status === 'embedded') imageOk += 1;
+                        maybeFireImagesSettled();
+                    }
                 };
 
                 const processJob = async (job) => {
@@ -3538,6 +3620,7 @@
                         await processJob(job);
                     }
                 };
+                maybeFireImagesSettled();
                 const maxStreamWorkers = (archive && archive.metadata && archive.metadata.platform === 'gemini') ? GEMINI_STREAM_CONCURRENCY : CONCURRENCY;
                 const workerCount = Math.min(maxStreamWorkers, Math.max(0, qState.arr.length - qState.idx));
                 await Promise.all(Array.from({ length: workerCount }, () => runWorkerLoop()));
@@ -3552,14 +3635,14 @@
                     textMs,
                     assetsMs,
                     totalMs,
-                    winningGmMode: assetCtx.preferredGmMode || State.preferredGmMode || '',
+                    winningGmMode: assetCtx.verifiedTransport || assetCtx.preferredGmMode || State.preferredGmMode || '',
                     perAsset
                 };
                 if (ctrl.signal && ctrl.signal.aborted) {
                     if (!silentStatus) setPanelStatus(`已取消剩余附件下载（正文保留，已同步 ${done}/${total}）`, false, 0);
                     return { done, okCount, failCount, total, textMs, assetsMs, totalMs, aborted: true };
                 }
-                sendMsg({
+                if (total > 0) sendMsg({
                     type: 'LOOMINARY_ASSETS_DONE',
                     sessionId,
                     stats: {
@@ -3624,14 +3707,15 @@
             let textStageText = '后台拉取会话文字…';
             let textStagePct = 2;
             let liveDone = 0, liveTotal = 0;
-            let streamRes = null;
+            let archiveRef = null;
+            let plannedJobs = [];
             const liveTimer = setInterval(() => {
                 if (ctrl.signal.aborted) return;
                 const sec = ((performance.now() - tSession0) / 1000).toFixed(1);
                 if (liveMode === 'assets') {
                     setPanelStatus(`后台准备中：图片与附件 ${liveDone}/${liveTotal} · 已用 ${sec} 秒`, false, liveTotal ? Math.round((liveDone / liveTotal) * 100) : 95);
                 } else if (liveMode === 'wait') {
-                    setPanelStatus(`附件已拉取 ${liveDone}/${liveTotal}，等待工作台接收落定… · 已用 ${sec} 秒`, false, 98);
+                    setPanelStatus(`图片已拉取完成，等待工作台接收落定… · 已用 ${sec} 秒`, false, 98);
                 } else {
                     setPanelStatus(`${textStageText} · 已用 ${sec} 秒`, false, textStagePct);
                 }
@@ -3648,13 +3732,19 @@
             let notified = false;
             let loadRetryTimer = null;
             let loadMsg = null;
+            let readyTimeout = null;
+            let flushMarkerSent = false;
             const flushMarkerId = `mk_${sessionId}`;
             const clearLoadRetry = () => { if (loadRetryTimer) { clearInterval(loadRetryTimer); loadRetryTimer = null; } };
             const finishBusyState = () => {
                 if (collectAbortCtrl === ctrl) collectAbortCtrl = null;
                 syncCollectButtons();
             };
-            let readyTimeout = null;
+            const sendFlushMarker = () => {
+                if (flushMarkerSent || ctrl.signal.aborted) return;
+                flushMarkerSent = true;
+                gmBridgePost('s2w', sessionId, { type: 'CA_ASSETS_FLUSH_MARKER', sessionId, markerId: flushMarkerId });
+            };
             const maybeNotifyReady = () => {
                 if (notified || !renderedDone || !assetsSettled || ctrl.signal.aborted) return;
                 notified = true;
@@ -3664,9 +3754,9 @@
                 removeLeftSignals();
                 const stayedOnChat = !ps.userLeftTab && document.visibilityState === 'visible' && document.hasFocus();
                 readySessionAction = sessionId;
-                const synced = streamRes ? streamRes.okCount : 0;
-                const totalCnt = streamRes ? streamRes.total : 0;
-                const asMs = streamRes ? streamRes.assetsMs : 0;
+                const synced = archiveRef ? plannedJobs.filter((j) => archiveRef.assets[j.assetId] && archiveRef.assets[j.assetId].status === 'embedded').length : 0;
+                const totalCnt = plannedJobs.length;
+                const asMs = Math.max(0, Math.round(performance.now() - tSession0 - textMs));
                 const totMs = textMs + asMs;
                 const readyMsg = `工作台已就绪：已同步 ${synced}/${totalCnt} 项 · 实测 ${(totMs / 1000).toFixed(1)} 秒（正文 ${(textMs / 1000).toFixed(1)}s + 附件 ${(asMs / 1000).toFixed(1)}s）`;
                 if (stayedOnChat) {
@@ -3722,8 +3812,11 @@
                     );
                     if (ctrl.signal.aborted) throw makeAbortError();
                     textMs = Math.max(0, Math.round(performance.now() - tSession0));
+                    archiveRef = archive;
+                    plannedJobs = Array.isArray(jobs) ? jobs : [];
                     const assetCtx = chatCtx || {};
                     assetCtx.sessionModeVerified = false;
+
                     activeTwoStage = {
                         sessionId, viewerWin: null, useGmBridge: true, targetOrigin: target.targetOrigin,
                         jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])),
@@ -3744,25 +3837,22 @@
                         gmBridgePost('s2w', sessionId, loadMsg);
                     }, 1600);
 
+                    liveMode = 'assets';
                     liveDone = 0;
                     liveTotal = jobs.length;
-                    if (!jobs.length) {
-                        streamRes = { okCount: 0, total: 0, assetsMs: 0 };
-                        gmBridgePost('s2w', sessionId, { type: 'CA_ASSETS_FLUSH_MARKER', sessionId, markerId: flushMarkerId });
-                        liveMode = 'wait';
-                        setPanelStatus('正文已发送，等待工作台首屏渲染… · 已用 ' + ((performance.now() - tSession0) / 1000).toFixed(1) + ' 秒', false, 95);
-                        return;
-                    }
-                    liveMode = 'assets';
                     const res = await streamAssetsToOpener({
                         viewerWin: null, targetOrigin: target.targetOrigin, sessionId, jobs, archive, assetCtx,
                         ctrl, silentStatus: true, textMs, sessionStartMs: tSession0,
                         sendMessage: (msg) => { gmBridgePost('s2w', sessionId, msg); },
+                        onImagesSettled: () => {
+                            if (ctrl.signal.aborted) return;
+                            liveMode = 'wait';
+                            sendFlushMarker();
+                        },
                         onProgress: (done, total) => {
                             if (!ctrl.signal.aborted) { liveDone = done; liveTotal = total; }
                         }
                     });
-                    streamRes = res;
                     liveDone = res.done || 0;
                     if (ctrl.signal.aborted || (res && res.aborted)) {
                         stopLiveTimer();
@@ -3772,25 +3862,26 @@
                         setPanelStatus('已取消后台准备', false, 0);
                         return;
                     }
-                    liveMode = 'wait';
-                    gmBridgePost('s2w', sessionId, { type: 'CA_ASSETS_FLUSH_MARKER', sessionId, markerId: flushMarkerId });
+                    if (!flushMarkerSent) sendFlushMarker();
                     maybeNotifyReady();
                 } catch (err) {
                     stopLiveTimer();
-                    clearTimeout(readyTimeout);
+                    if (readyTimeout) clearTimeout(readyTimeout);
                     if (activeGmSessionStop) { activeGmSessionStop(); activeGmSessionStop = null; }
                     if (activeTwoStage && activeTwoStage.sessionId === sessionId) activeTwoStage = null;
                     const aborted = isAbortError(err) || ctrl.signal.aborted;
                     setPanelStatus(aborted ? '已取消采集' : formatErrorMessage(err), !aborted, aborted ? 0 : undefined);
                     if (aborted) readySessionAction = null;
+                    finishBusyState();
                 } finally {
-                    if (ctrl.signal.aborted) { clearTimeout(readyTimeout); finishBusyState(); }
+                    if (ctrl.signal.aborted) { if (readyTimeout) clearTimeout(readyTimeout); finishBusyState(); }
                 }
             })();
         }
 
         async function runSingleAssetRetry(s, assetId, fullRes, sendMsg) {
             if (!s || !assetId || s !== activeTwoStage) return;
+            if (s.ctx && s.ctx.gmDeadCircuit) s.ctx.gmDeadCircuit = false;
             const job = s.jobsByAssetId.get(assetId);
             const busyKey = fullRes ? assetId + ':full' : assetId;
             if (!job || s.retrying.has(busyKey)) return;
@@ -3827,6 +3918,7 @@
         }
 
         async function runBatchFetchForSession(s, msg, sendGm) {
+            if (s && s.ctx && s.ctx.gmDeadCircuit) s.ctx.gmDeadCircuit = false;
             const batchId = String(msg.batchId || '');
             if (!batchId || s.runningBatches.has(batchId) || s.completedBatchIds.has(batchId)) return;
             s.runningBatches.add(batchId);
@@ -3962,6 +4054,15 @@
                     else if (kind === 'zip') targetJobs = (allJobs && allJobs.length ? allJobs : jobs) || [];
 
                     const orderedJobs = prioritizeTwoStageJobs(targetJobs);
+                    let unauthHostHint = '';
+                    try {
+                        const j0 = orderedJobs[0];
+                        const u0 = j0 ? ((Array.isArray(j0.candidateUrls) && j0.candidateUrls[0]) || j0.url || '') : '';
+                        const h0 = u0 ? new URL(u0).hostname.toLowerCase() : '';
+                        if (u0 && !isSameOriginResourceUrl(u0) && h0 && !isHostAuthorized(h0)) {
+                            unauthHostHint = `首次访问 ${h0}（若弹授权页请点「总是允许全部域名」）· `;
+                        }
+                    } catch (_) {}
                     const total = orderedJobs.length;
                     let done = 0;
                     const workers = archive.metadata?.platform === 'gemini' ? GEMINI_STREAM_CONCURRENCY : CONCURRENCY;
@@ -3970,7 +4071,7 @@
                         if (rec) archive.assets[job.assetId] = rec;
                         done += 1;
                         if (!ctrl.signal.aborted) {
-                            liveText = `${cfg.label}：${done}/${total}`;
+                            liveText = `${assetCtx.sessionModeVerified ? '' : unauthHostHint}${cfg.label}：${done}/${total}`;
                             livePct = total ? Math.round(45 + (done / total) * 50) : 95;
                         }
                     }, ctrl.signal);
