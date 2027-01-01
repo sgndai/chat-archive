@@ -586,6 +586,29 @@
         return { base, filtered };
     }
 
+    function scrollLeftRowToCenter(row) {
+        const listEl = $('msg-list');
+        if (!listEl || !row) return;
+        const listRect = listEl.getBoundingClientRect();
+        const rowRect = row.getBoundingClientRect();
+        if (listEl.clientHeight > 0 && rowRect.height > 0) {
+            const targetTop = listEl.scrollTop + (rowRect.top - listRect.top) - (listEl.clientHeight / 2) + (rowRect.height / 2);
+            listEl.scrollTop = Math.max(0, Math.round(targetTop));
+            return;
+        }
+        if (typeof row.scrollIntoView === 'function') {
+            try { row.scrollIntoView({ block: 'center' }); } catch (_) { row.scrollIntoView(); }
+        }
+    }
+
+    function scrollSelectedLeftRowToCenter() {
+        if (!state.selectedNodeId) return;
+        const listEl = $('msg-list');
+        if (!listEl) return;
+        const row = listEl.querySelector(`.msg-selectable[data-node-id="${cssEscape(state.selectedNodeId)}"]`);
+        if (row) scrollLeftRowToCenter(row);
+    }
+
     function selectNode(nodeId, opts = {}) {
         state.selectedNodeId = nodeId;
         highlightLeftSelection();
@@ -593,10 +616,7 @@
         else {
             updateStreamSelection(opts.scrollRight !== false);
         }
-        if (opts.scrollLeft !== false) {
-            const row = $('msg-list').querySelector(`.msg-selectable[data-node-id="${cssEscape(nodeId)}"]`);
-            if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' });
-        }
+        if (opts.scrollLeft !== false) scrollSelectedLeftRowToCenter();
     }
 
     function cssEscape(s) {
@@ -1029,7 +1049,7 @@
                 const fresh = Adapters().getBranchInfo(conv, liveNode, getConvUi(conv).branchSelection);
                 if (fresh) applyBranchIndex(conv, liveNode, fresh, nextIdx);
                 const selRow = document.querySelector('#msg-list .msg-selectable.selected');
-                if (selRow && typeof selRow.scrollIntoView === 'function') selRow.scrollIntoView({ block: 'nearest' });
+                if (selRow) scrollLeftRowToCenter(selRow);
             }
         });
 
@@ -1140,7 +1160,7 @@
 
         row.addEventListener('click', (e) => {
             if (e.shiftKey) { e.preventDefault(); applyShiftRangeToNode(conv, node.id); return; }
-            selectNode(node.id);
+            selectNode(node.id, { scrollLeft: false });
         });
         return row;
     }
@@ -1199,7 +1219,7 @@
 
         card.addEventListener('click', (e) => {
             if (e.shiftKey) { e.preventDefault(); applyShiftRangeToNode(conv, node.id); return; }
-            selectNode(node.id);
+            selectNode(node.id, { scrollLeft: false });
         });
         return card;
     }
@@ -2886,7 +2906,7 @@
                 box.appendChild(img);
                 box.appendChild(cap);
                 return box;
-            } else if (status !== 'skipped' && rec?.status !== 'skipped' && isSafeHttpUrl(b.remoteUrl || rec?.remote_url)) {
+            } else if (status !== 'skipped' && rec?.status !== 'skipped' && isSafeHttpUrl(b.remoteUrl || rec?.remote_url) && !isCrossSiteGeminiPrivatePendingUrl(b.remoteUrl || rec?.remote_url)) {
                 const remote = b.remoteUrl || rec?.remote_url;
                 const box = document.createElement('div');
                 box.className = 'media-block media-block-online';
@@ -3574,15 +3594,40 @@
         setupStreamPrioritizeObserver(wrap);
     }
 
+    let streamScrollIgnoreUntil = 0;
+    let streamPaneScrollRaf = 0;
+
     function updateStreamSelection(scrollToSelected) {
         const pane = $('reading-pane');
         pane.querySelectorAll('.stream-item').forEach((el) => {
             el.classList.toggle('selected', el.dataset.nodeId === state.selectedNodeId);
         });
         if (scrollToSelected) {
+            streamScrollIgnoreUntil = Date.now() + 450;
             const target = pane.querySelector(`.stream-item[data-node-id="${cssEscape(state.selectedNodeId)}"]`);
             if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start', behavior: 'smooth' });
         }
+    }
+
+    function syncStreamSelectionFromScrollPosition(pane) {
+        if (!pane || state.viewMode !== 'stream') return;
+        const items = Array.from(pane.querySelectorAll('.stream-item[data-node-id]'));
+        if (!items.length) return;
+        const paneRect = pane.getBoundingClientRect();
+        const lineY = paneRect.top + (paneRect.height || pane.clientHeight || 0) * 0.3;
+        let chosen = null;
+        for (const el of items) {
+            const r = el.getBoundingClientRect();
+            if (r.top <= lineY && r.bottom > lineY) { chosen = el; break; }
+            if (!chosen && r.bottom > lineY) chosen = el;
+        }
+        if (!chosen) chosen = items[items.length - 1];
+        const id = chosen.dataset.nodeId;
+        if (!id || id === state.selectedNodeId) return;
+        state.selectedNodeId = id;
+        updateStreamSelection(false);
+        highlightLeftSelection();
+        scrollSelectedLeftRowToCenter();
     }
 
     let viewSwitchSeq = 0;
@@ -3631,15 +3676,11 @@
         highlightLeftSelection();
         renderReadingPane();
 
-        if (state.selectedNodeId) {
-            const row = $('msg-list').querySelector(`.msg-selectable[data-node-id="${cssEscape(state.selectedNodeId)}"]`);
-            if (row && typeof row.scrollIntoView === 'function') {
-                try { row.scrollIntoView({ block: 'nearest' }); } catch (_) { row.scrollIntoView(); }
-            }
-        }
+        if (state.selectedNodeId) scrollSelectedLeftRowToCenter();
 
         let anchorEl = null;
         if (mode === 'stream') {
+            streamScrollIgnoreUntil = Date.now() + 450;
             anchorEl = pane.querySelector(`.stream-item[data-node-id="${cssEscape(state.selectedNodeId)}"]`) || pane.querySelector('.stream-item');
             updateStreamSelection(false);
             if (anchorEl) scrollStreamItemToTop(pane, anchorEl);
@@ -4283,7 +4324,9 @@
         const conv = currentConv();
         if (!conv) { showToast('请先打开归档'); return false; }
         if (!root.JSZip && !(typeof globalThis !== 'undefined' && globalThis.JSZip)) { showToast('ZIP 组件未加载，请刷新页面重试'); return false; }
-        const plan = Builder().buildExportPlan(conv, builderOptions(conv));
+        const targetNodes = getExportTargetNodes(conv);
+        await waitForPendingAssetsInNodes(conv, targetNodes);
+        const plan = Builder().buildExportPlan(conv, Object.assign({}, builderOptions(conv), { imageMode: 'relative' }));
         const baseName = sanitizeFilename(conv.title || 'conversation');
         const chosen = await confirmDownloadNameDialog(`${baseName}.zip`, '确认 ZIP 下载文件名');
         if (!chosen) return false;
@@ -4517,10 +4560,88 @@
         if (lbDragCleanup) { lbDragCleanup(); lbDragCleanup = null; }
     }
 
-    function buildCurrentExport() {
+    function buildCurrentExport(extraOpts) {
         const conv = currentConv();
         if (!conv) return { markdown: '', stats: { floors: 0, charCount: 0, skippedFloors: 0 } };
-        return Builder().buildMarkdown(conv, builderOptions(conv));
+        return Builder().buildMarkdown(conv, Object.assign({}, builderOptions(conv), extraOpts || {}));
+    }
+
+    function getExportTargetNodes(conv) {
+        if (!conv) return [];
+        const opts = builderOptions(conv);
+        return Builder().getCandidateMessageNodes(conv, opts).filter((n) => Builder().isNodeChecked(n, opts));
+    }
+
+    function waitForPendingAssetsInNodes(conv, targetNodes, timeoutMs = 25000) {
+        if (!conv || !Array.isArray(targetNodes)) return Promise.resolve(true);
+        const pendingIds = [];
+        const seen = new Set();
+        for (const n of targetNodes) {
+            for (const b of (n && n.blocks) || []) {
+                if (!b || !b.assetId || seen.has(b.assetId)) continue;
+                const rec = conv.assets ? conv.assets[b.assetId] : null;
+                if (rec && rec.status === 'pending') { seen.add(b.assetId); pendingIds.push(b.assetId); }
+            }
+        }
+        if (!pendingIds.length) return Promise.resolve(true);
+        const opener = typeof window !== 'undefined' ? window.opener : null;
+        if (!state.activeSessionId || !opener || opener.closed) return Promise.resolve(false);
+
+        showToast(`正在等待所选消息的 ${pendingIds.length} 项附件转存完成…`);
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = (val) => {
+                if (done) return;
+                done = true;
+                window.removeEventListener('message', onMsg);
+                clearInterval(pollTimer);
+                clearTimeout(timer);
+                resolve(val);
+            };
+            const allSettled = () => pendingIds.every((id) => {
+                const rec = conv.assets ? conv.assets[id] : null;
+                return !rec || rec.status !== 'pending';
+            });
+            const onMsg = (event) => {
+                const data = event && event.data;
+                if (!data || typeof data !== 'object') return;
+                if (data.sessionId !== state.activeSessionId) return;
+                if (data.type === 'LOOMINARY_ASSETS_DONE') finish(true);
+                else if (data.type === 'LOOMINARY_ASSET_UPDATE' || data.type === 'LOOMINARY_ASSET_BATCH') {
+                    if (allSettled()) finish(true);
+                }
+            };
+            window.addEventListener('message', onMsg);
+            const pollTimer = setInterval(() => { if (allSettled()) finish(true); }, 200);
+            const timer = setTimeout(() => finish(allSettled()), timeoutMs);
+            try {
+                const origin = resolveOpenerTargetOrigin();
+                opener.postMessage({ type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId: state.activeSessionId, assetIds: pendingIds }, origin);
+            } catch (_) {}
+            if (allSettled()) finish(true);
+        });
+    }
+
+    async function hydrateInlineBase64ForNodes(conv, targetNodes) {
+        if (!conv || !Array.isArray(targetNodes)) return;
+        const recs = [];
+        const seen = new Set();
+        for (const n of targetNodes) {
+            for (const b of (n && n.blocks) || []) {
+                if (!b || b.type !== 'image' || !b.assetId || seen.has(b.assetId)) continue;
+                const rec = conv.assets ? conv.assets[b.assetId] : null;
+                if (!rec || rec.status === 'failed' || b.failed || rec.encoding === 'utf8' || rec.data) continue;
+                if (rec.blob || rec.rawBuffer) { seen.add(b.assetId); recs.push(rec); }
+            }
+        }
+        for (const rec of recs) {
+            try {
+                const blob = ensureRecordBlob(rec);
+                if (!blob) continue;
+                const b64 = await blobToBase64ViaFileReader(blob);
+                if (b64) rec.data = b64;
+            } catch (_) {}
+        }
     }
 
     function syncExportSettingsControls() {
@@ -4566,13 +4687,13 @@
         if (!details || !summary || !details.isConnected) return;
         const isOpen = Boolean(details.open);
         if (isOpen) {
-            const { markdown, stats } = buildCurrentExport();
+            const { markdown, stats } = buildCurrentExport({ imageMode: 'link' });
             summary.textContent = `展开预览将导出的 Markdown 文本（当前左侧已勾选 ${stats.floors} 条消息 · 共 ${stats.charCount.toLocaleString()} 字）`;
             $('export-preview-source').value = markdown;
         } else {
             const conv = currentConv();
             if (conv) {
-                const { stats } = buildCurrentExport();
+                const { stats } = buildCurrentExport({ imageMode: 'link' });
                 summary.textContent = `展开预览将导出的 Markdown 文本（当前左侧已勾选 ${stats.floors} 条消息 · 共 ${stats.charCount.toLocaleString()} 字）`;
             }
             $('export-preview-source').value = '';
@@ -4593,7 +4714,7 @@
     function closeExportModal() { $('export-modal').hidden = true; }
 
     async function copyMarkdown() {
-        const { markdown, stats } = buildCurrentExport();
+        const { markdown, stats } = buildCurrentExport({ imageMode: 'link' });
         if (!markdown.trim()) { showToast('当前没有可导出的内容'); return false; }
         await copyText(markdown);
         showToast(`已复制 Markdown（${stats.floors} 楼，${stats.charCount.toLocaleString()} 字符）`);
@@ -4603,7 +4724,10 @@
     async function downloadMarkdown() {
         const conv = currentConv();
         if (!conv) { showToast('请先打开归档'); return false; }
-        const { markdown } = buildCurrentExport();
+        const targetNodes = getExportTargetNodes(conv);
+        await waitForPendingAssetsInNodes(conv, targetNodes);
+        await hydrateInlineBase64ForNodes(conv, targetNodes);
+        const { markdown } = buildCurrentExport({ imageMode: 'inline-data' });
         const chosen = await confirmDownloadNameDialog(`${sanitizeFilename(conv.title)}.md`, '确认 Markdown 下载文件名');
         if (!chosen) return false;
         downloadBlob(markdown, chosen, 'text/markdown;charset=utf-8');
@@ -4848,7 +4972,7 @@
         if (btn) btn.setAttribute('aria-expanded', 'false');
     }
 
-    function buildMarkedExportPlan(conv, markType) {
+    function buildMarkedExportPlan(conv, markType, imageMode = 'relative') {
         const ids = getMarkedTargetIds(conv, markType);
         if (!ids.length) return { ids, plan: null };
         const ui = getConvUi(conv);
@@ -4856,7 +4980,8 @@
             scope: ui.scope,
             selectedNodeIds: new Set(ids),
             exactSelectedNodes: true,
-            manualOverrides: null
+            manualOverrides: null,
+            imageMode
         });
         const plan = Builder().buildExportPlan(conv, opts);
         return { ids, plan };
@@ -4894,17 +5019,23 @@
         const labelMap = { undeleted: '全部未删', starred: '星标', completed: '已完成' };
         const tagMap = { undeleted: '未删', starred: '星标', completed: '已完成' };
         const label = labelMap[markType] || '标记';
-        const { ids, plan } = buildMarkedExportPlan(conv, markType);
+        const ids = getMarkedTargetIds(conv, markType);
         if (!ids.length) { showToast(`当前范围内暂无${label}消息`); return false; }
-        if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
 
         if (mode === 'copy') {
+            const { plan } = buildMarkedExportPlan(conv, markType, 'link');
+            if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
             const ok = await copyText(plan.markdown);
             showToast(ok ? `已直导出 ${plan.stats.floors} 条${label}消息 Markdown（未改勾选）` : '复制失败，请检查剪贴板权限');
             return ok;
         }
-        const base = `${sanitizeFilename(conv.title)}_${tagMap[markType] || label}`;
+        const targetNodes = ids.map((id) => conv.nodesById.get(id)).filter(Boolean);
         if (mode === 'md') {
+            await waitForPendingAssetsInNodes(conv, targetNodes);
+            await hydrateInlineBase64ForNodes(conv, targetNodes);
+            const { plan } = buildMarkedExportPlan(conv, markType, 'inline-data');
+            if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
+            const base = `${sanitizeFilename(conv.title)}_${tagMap[markType] || label}`;
             const chosen = await confirmDownloadNameDialog(`${base}.md`, `确认 ${label} 消息下载文件名`);
             if (!chosen) return false;
             downloadBlob(plan.markdown, chosen, 'text/markdown;charset=utf-8');
@@ -4913,6 +5044,10 @@
         }
         if (mode === 'zip') {
             try {
+                await waitForPendingAssetsInNodes(conv, targetNodes);
+                const { plan } = buildMarkedExportPlan(conv, markType, 'relative');
+                if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
+                const base = `${sanitizeFilename(conv.title)}_${tagMap[markType] || label}`;
                 const chosen = await confirmDownloadNameDialog(`${base}.zip`, `确认 ${label} 消息 ZIP 文件名`);
                 if (!chosen) return false;
                 const innerBase = chosen.replace(/\.zip$/i, '') || base;
@@ -5114,6 +5249,7 @@
             ensureConvSelected(conversations[0]);
             showWorkbenchView();
             renderAll();
+            scrollSelectedLeftRowToCenter();
             updateAssetSyncStatus();
             return true;
         } catch (err) {
@@ -6054,6 +6190,7 @@
             const base = getBaseLeftItems(conv);
             state.selectedNodeId = base.length ? base[base.length - 1].id : null;
             renderAll();
+            scrollSelectedLeftRowToCenter();
         });
 
         onClick('btn-theme', () => {
@@ -6599,6 +6736,17 @@
             if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
         });
         setupHighlightInteractions();
+        const readingPaneScrollEl = $('reading-pane');
+        if (readingPaneScrollEl) {
+            readingPaneScrollEl.addEventListener('scroll', () => {
+                if (state.viewMode !== 'stream' || streamPaneScrollRaf) return;
+                streamPaneScrollRaf = requestAnimationFrame(() => {
+                    streamPaneScrollRaf = 0;
+                    if (state.viewMode !== 'stream' || Date.now() < streamScrollIgnoreUntil) return;
+                    syncStreamSelectionFromScrollPosition(readingPaneScrollEl);
+                });
+            }, { passive: true });
+        }
         window.addEventListener('pagehide', () => { if (streamAssetSessionActive || streamAssetDirtyConv) finishStreamAssetSession(); });
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden' && (streamAssetSessionActive || streamAssetDirtyConv)) flushStreamAssetWrites().catch(() => {});
@@ -6658,12 +6806,16 @@
                 $('library-view').hidden = false;
                 $('workbench-shell').hidden = true;
             }
+            if (typeof window !== 'undefined' && window.opener && window.opener !== window) {
+                try { window.opener.postMessage({ type: 'LOOMINARY_VIEWER_READY' }, '*'); } catch (_) {}
+            }
             initLibraryStore();
             return App;
         },
         loadArchiveData,
         switchBranch,
         jumpToNode,
+        selectNode,
         copyMarkdown,
         copyNodeText,
         downloadMarkdown,

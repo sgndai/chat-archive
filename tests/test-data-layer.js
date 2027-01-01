@@ -32,7 +32,7 @@ function assertSequentialFloorHeadings(md) {
     while ((m = re.exec(md))) nums.push({ n: Number(m[1]), role: m[2], start: m.index, end: m.index + m[0].length });
     assert.ok(nums.length > 0, 'has numbered floor headings');
     for (let i = 0; i < nums.length; i++) {
-        assert.strictEqual(nums[i].n, i + 1, `non-sequential floor number: ${JSON.stringify(nums.map((x) => x.n))}`);
+        assert.ok(i === 0 ? nums[i].n >= 1 : nums[i].n > nums[i - 1].n, `non-increasing floor number: ${JSON.stringify(nums.map((x) => x.n))}`);
         const bodyEnd = i + 1 < nums.length ? nums[i + 1].start : md.length;
         const body = md.slice(nums[i].end, bodyEnd).trim();
         assert.ok(body.length > 0, `floor ${nums[i].n} must not be empty`);
@@ -356,7 +356,8 @@ async function run() {
         const convNoBin = Adapters.parseArchive(archiveNoBin).conversations[0];
         const mdNoBin = MarkdownBuilder.buildMarkdown(convNoBin, { scope: 'all' });
         assert.ok(mdNoBin.markdown.includes('report.pdf') && mdNoBin.markdown.includes('历史存档.pdf'), 'metadata-only filenames preserved in Markdown');
-        assert.ok(mdNoBin.markdown.includes('仅文件名记录'), 'metadata-only marker explicit');
+        assert.ok(mdNoBin.markdown.includes('[附件: report.pdf]') || mdNoBin.markdown.includes('[附件: report.pdf]('), 'metadata-only attachment uses clean [附件: name] marker');
+        assert.ok(!mdNoBin.markdown.includes('仅文件名记录') && !mdNoBin.markdown.includes('未导出正文') && !mdNoBin.markdown.includes('图片附件：'), 'no verbose placeholder text');
         const usersNoBin = MarkdownBuilder.getCandidateMessageNodes(convNoBin, { scope: 'all', branchSelection: {} }).filter((n) => n.role === 'user');
         assert.strictEqual(usersNoBin.length, 3, 'pure-attachment floors still counted as user candidates without binary assets');
         assert.strictEqual(mdNoBin.attachmentFiles.length, 0);
@@ -563,7 +564,7 @@ async function run() {
         const raw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'chatgpt-archive-sample.json'), 'utf8'));
         const conv = Adapters.parseArchive(raw).conversations[0];
         const md = MarkdownBuilder.buildMarkdown(conv, { includeThinking: true, includeTools: true, includeArtifactContent: false }).markdown;
-        const aiHead = md.indexOf('# 2. GPT');
+        const aiHead = md.indexOf('# 3. GPT');
         const procHead = md.indexOf('<summary>思考与子任务过程');
         const bodyHead = md.indexOf('斐波那契通项');
         assert.ok(aiHead > -1 && procHead > aiHead && bodyHead > procHead, `AI header ${aiHead} < process ${procHead} < body ${bodyHead}`);
@@ -723,10 +724,10 @@ async function run() {
         assert.ok(a1.sentAt && Date.parse(a1.sentAt) < Date.parse(a1.completedAt), 'ChatGPT assistant sentAt backfilled from nearest visible user ancestor');
 
         const cgNoTs = MarkdownBuilder.buildMarkdown(cgConv, { includeTimestamps: false }).markdown;
-        assert.ok(cgNoTs.includes('# 1. User\n') && cgNoTs.includes('# 2. GPT\n') && !cgNoTs.includes('# 2. AI'), 'ChatGPT headers use GPT without timestamps');
+        assert.ok(cgNoTs.includes('# 1. User\n') && cgNoTs.includes('# 3. GPT\n') && !cgNoTs.includes('# 2. AI'), 'ChatGPT headers use GPT without timestamps and keep base floor numbers');
         const cgWithTs = MarkdownBuilder.buildMarkdown(cgConv, { includeTimestamps: true }).markdown;
         const uNode = cgConv.nodesById.get('u1');
-        assert.ok(cgWithTs.includes(`# 1. User (${fmtLocal(uNode.timestamp)})`) && cgWithTs.includes(`# 2. GPT (${fmtLocal(a1.timestamp)})`), 'ChatGPT headers append local YYYY-MM-DD HH:mm:ss');
+        assert.ok(cgWithTs.includes(`# 1. User (${fmtLocal(uNode.timestamp)})`) && cgWithTs.includes(`# 3. GPT (${fmtLocal(a1.timestamp)})`), 'ChatGPT headers append local YYYY-MM-DD HH:mm:ss');
     });
 
     await test('Markdown 导出 conv.highlights 生成 5 色 <mark data-color style>，避开代码围栏/行内代码/公式', () => {
@@ -764,6 +765,67 @@ async function run() {
         assert.ok(markdown.includes('\nalpha标\n'), 'fenced code text not wrapped');
         assert.ok(!markdown.includes('<mark data-color="blue"') || markdown.indexOf('<mark data-color="blue"') < markdown.indexOf('行内'), 'code-only blue highlight not wrapped');
         for (const c of colors) assert.ok(typeof c === 'string');
+    });
+
+    await test('v1.1.8 imageMode 三模式分离与 inline-data 高亮保护 Base64 不被 mark 切断', () => {
+        const conv = Adapters.parseArchive(FIX('chatgpt-archive-sample.json')).conversations[0];
+        const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 17, 34, 51, 68, 85]);
+        const b64 = Buffer.from(pngBytes).toString('base64');
+        const remote = 'https://lh3.google.com/img/hl-inline-test.png';
+        conv.assets['asset_hl_inline'] = {
+            filename: 'hl.png', mime_type: 'image/png', size: pngBytes.length, encoding: 'base64',
+            data: b64, status: 'embedded', remote_url: remote
+        };
+        const u1 = conv.nodesById.get('u1');
+        u1.blocks = [
+            { type: 'text', text: '高亮锚点正文测试', rawText: '高亮锚点正文测试' },
+            { type: 'image', assetId: 'asset_hl_inline', filename: 'hl.png', mimeType: 'image/png', remoteUrl: remote, status: 'embedded' }
+        ];
+        u1.rawText = '高亮锚点正文测试';
+        conv.highlights = [
+            { id: 'h_txt', nodeId: 'u1', text: '高亮锚点', color: 'green' },
+            { id: 'h_b64', nodeId: 'u1', text: b64.slice(0, 24), color: 'pink' }
+        ];
+
+        const inlineRes = MarkdownBuilder.buildMarkdown(conv, { selectedNodeIds: ['u1'], imageMode: 'inline-data' });
+        assert.ok(inlineRes.markdown.includes(`[data:image/png;base64,${b64}]`), 'inline-data emits exact [data:image/png;base64,...] token');
+        assert.ok(!inlineRes.markdown.includes('LOOMINARY_INLINE_IMG_'), 'no inline image placeholder left behind');
+        assert.ok(inlineRes.markdown.includes('<mark data-color="green"'), 'normal text highlight still applied');
+        assert.ok(!inlineRes.markdown.includes('<mark data-color="pink"'), 'highlight attempting to match base64 substring is blocked by placeholder');
+        assert.ok(!inlineRes.markdown.includes('attachments/'), 'inline-data has no attachments/ relative path');
+
+        const linkRes = MarkdownBuilder.buildMarkdown(conv, { selectedNodeIds: ['u1'], imageMode: 'link' });
+        assert.ok(linkRes.markdown.includes(`[图片: hl.png](${remote})`), 'link mode outputs clean [图片: name](url)');
+        assert.ok(!linkRes.markdown.includes('base64,') && !linkRes.markdown.includes('attachments/'), 'link mode has neither base64 nor attachments/');
+
+        const relExplicit = MarkdownBuilder.buildMarkdown(conv, { selectedNodeIds: ['u1'], imageMode: 'relative' }).markdown;
+        const relDefault = MarkdownBuilder.buildMarkdown(conv, { selectedNodeIds: ['u1'] }).markdown;
+        assert.ok(relExplicit.includes('![hl.png](attachments/'), 'relative imageMode embeds attachments/ link');
+        assert.ok(relDefault.includes('![hl.png](attachments/') && !relDefault.includes('base64,'), 'default imageMode is relative');
+    });
+
+    await test('v1.1.8 子集导出沿用基准楼层号（u2=#4, a2_final=#6）且占位文案干净无废话无引用块', () => {
+        const conv = Adapters.parseArchive(FIX('chatgpt-archive-sample.json')).conversations[0];
+        const sub = MarkdownBuilder.buildMarkdown(conv, { selectedNodeIds: ['u2', 'a2_final'] }).markdown;
+        assert.ok(sub.includes('\n# 4. User\n') && sub.includes('\n# 6. GPT\n'), 'subset keeps original base floor numbers #4 and #6: ' + JSON.stringify(sub.match(/^# \d+\..*$/gm)));
+        assert.ok(!sub.includes('# 1. User') && !sub.includes('# 2. '), 'subset does not renumber from 1');
+
+        const conv2 = Adapters.parseArchive(FIX('chatgpt-archive-sample.json')).conversations[0];
+        const n1 = conv2.nodesById.get('u1');
+        conv2.assets['miss_att'] = { filename: 'spec.pdf', mime_type: 'application/pdf', status: 'failed', size: 0, data: '' };
+        conv2.assets['miss_img'] = { filename: 'miss.png', mime_type: 'image/png', status: 'failed', size: 0, data: '', remote_url: 'https://lh3.google.com/img/miss.png' };
+        n1.blocks = [
+            { type: 'text', text: '附件与失败图测试', rawText: '附件与失败图测试' },
+            { type: 'attachment', assetId: 'miss_att', filename: 'spec.pdf', mimeType: 'application/pdf' },
+            { type: 'image', assetId: 'miss_img', filename: 'miss.png', mimeType: 'image/png', remoteUrl: 'https://lh3.google.com/img/miss.png', status: 'failed', failed: true },
+            { type: 'artifact', kindLabel: 'Canvas', title: '演示画布', content: '' }
+        ];
+        const clean = MarkdownBuilder.buildMarkdown(conv2, { selectedNodeIds: ['u1'], includeArtifactContent: false, imageMode: 'link' }).markdown;
+        assert.ok(clean.includes('[附件: spec.pdf]'), 'attachment without relPath outputs [附件: name]: ' + clean);
+        assert.ok(clean.includes('[图片: miss.png](https://lh3.google.com/img/miss.png)'), 'failed image link mode outputs [图片: name](url)');
+        assert.ok(clean.includes('[Canvas: 演示画布]'), 'uninlined artifact outputs [Canvas: title]');
+        assert.ok(!clean.includes('仅文件名记录') && !clean.includes('未导出正文') && !clean.includes('图片附件：'), 'zero verbose placeholder phrases');
+        assert.ok(!/\n> \[(附件|图片):/.test(clean) && !clean.includes('image/png') && !clean.includes('application/pdf'), 'no blockquote wrapper or MIME byte parentheses');
     });
 
     console.log(`\nData layer tests: ${passed} passed, ${failed} failed`);

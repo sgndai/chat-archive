@@ -28,7 +28,8 @@
         defaultChecked: true,
         selectedNodeIds: null,        // optional explicit array/Set of node ids
         exactSelectedNodes: false,    // bypass manualOverrides/isNodeChecked for explicit selectedNodeIds
-        branchSelection: null
+        branchSelection: null,
+        imageMode: 'relative'
     };
 
     const MARKDOWN_PRESETS = {
@@ -49,6 +50,7 @@
         if (!['omit', 'merge', 'separate'].includes(merged.commentaryMode)) merged.commentaryMode = 'omit';
         merged.citationMode = merged.citationMode === 'links' ? 'links' : 'strip';
         merged.dilPriority = merged.dilPriority === 'fallback' ? 'fallback' : 'dil';
+        if (!['relative', 'inline-data', 'link'].includes(merged.imageMode)) merged.imageMode = 'relative';
         return merged;
     }
 
@@ -177,6 +179,46 @@
         return encodeURI(String(p)).replace(/\(/g, '%28').replace(/\)/g, '%29');
     }
 
+    function imageRemoteUrl(b, rec) {
+        const pool = [b && b.fullUrl, rec && rec.full_url, b && b.remoteUrl, rec && rec.remote_url];
+        for (const u of pool) {
+            if (typeof u === 'string' && /^https?:\/\//i.test(u)) return u;
+        }
+        return '';
+    }
+
+    function plainAssetRemoteUrl(b, rec) {
+        const pool = [b && b.remoteUrl, rec && rec.remote_url];
+        for (const u of pool) {
+            if (typeof u === 'string' && /^https?:\/\//i.test(u)) return u;
+        }
+        return '';
+    }
+
+    function bytesToBase64Str(u8) {
+        if (typeof Buffer !== 'undefined') return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('base64');
+        let bin = '';
+        for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+        return btoa(bin);
+    }
+
+    function extractInlineBase64(rec) {
+        if (!rec) return '';
+        if (typeof rec.data === 'string' && rec.data && rec.encoding !== 'utf8') {
+            const clean = rec.data.replace(/^data:[^,]+,/, '').trim();
+            if (clean) return clean;
+        }
+        const rb = rec.rawBuffer;
+        if (rb) {
+            if (Object.prototype.toString.call(rb) === '[object ArrayBuffer]') return bytesToBase64Str(new Uint8Array(rb));
+            if (ArrayBuffer.isView(rb) && rb.byteLength > 0) return bytesToBase64Str(new Uint8Array(rb.buffer, rb.byteOffset, rb.byteLength));
+            if (typeof rb.byteLength === 'number' && rb.byteLength > 0) {
+                try { return bytesToBase64Str(new Uint8Array(rb)); } catch (_) {}
+            }
+        }
+        return '';
+    }
+
     function createAttachmentPlan(conv, selectedNodes) {
         const pathByBlock = new Map();
         const fileByPath = new Map();
@@ -225,22 +267,44 @@
         return decodeBase64Utf8(rec.data);
     }
 
-    function renderAssetBlocks(conv, blocks, opts, pathByBlock, onPathEmitted) {
+    function renderAssetBlocks(conv, blocks, opts, pathByBlock, onPathEmitted, inlineSink) {
         const out = [];
         for (const b of blocks || []) {
             const relPath = pathByBlock ? pathByBlock.get(b) : null;
+            const rec = conv.assets && b.assetId ? conv.assets[b.assetId] : null;
             if (b.type === 'image') {
-                if (relPath) {
-                    onPathEmitted && onPathEmitted(relPath);
-                    out.push(`![${escapeBracketText(b.filename || 'image')}](${encodeMarkdownLinkPath(relPath)})`);
+                const name = escapeBracketText(b.filename || rec?.filename || 'image');
+                const remoteUrl = imageRemoteUrl(b, rec);
+                if (opts.imageMode === 'inline-data') {
+                    const hasBin = rec && rec.status !== 'failed' && !b.failed;
+                    const b64 = hasBin ? extractInlineBase64(rec) : '';
+                    if (b64) {
+                        const mime = String(rec.mime_type || rec.mime || b.mimeType || 'image/png').split(';')[0].trim() || 'image/png';
+                        const idx = inlineSink ? inlineSink.length : 0;
+                        if (inlineSink) inlineSink.push(`[data:${mime};base64,${b64}]`);
+                        out.push(`\u0000LOOMINARY_INLINE_IMG_${idx}\u0000`);
+                    } else if (remoteUrl) {
+                        out.push(`[图片: ${name}](${encodeMarkdownLinkPath(remoteUrl)})`);
+                    } else {
+                        out.push(`[图片: ${name}]`);
+                    }
+                } else if (opts.imageMode === 'link') {
+                    out.push(remoteUrl ? `[图片: ${name}](${encodeMarkdownLinkPath(remoteUrl)})` : `[图片: ${name}]`);
                 } else {
-                    out.push(`> [图片附件：${b.filename || 'image'}]`);
+                    const relPath = pathByBlock ? pathByBlock.get(b) : null;
+                    if (relPath) {
+                        onPathEmitted && onPathEmitted(relPath);
+                        out.push(`![${escapeBracketText(b.filename || 'image')}](${encodeMarkdownLinkPath(relPath)})`);
+                    } else if (remoteUrl) {
+                        out.push(`[图片: ${name}](${encodeMarkdownLinkPath(remoteUrl)})`);
+                    } else {
+                        out.push(`[图片: ${name}]`);
+                    }
                 }
             } else if (b.type === 'attachment') {
-                const rec = conv.assets && b.assetId ? conv.assets[b.assetId] : null;
                 if (relPath) {
                     onPathEmitted && onPathEmitted(relPath);
-                    out.push(`[附件：${escapeBracketText(b.filename || 'attachment')}](${encodeMarkdownLinkPath(relPath)})`);
+                    out.push(`[附件: ${escapeBracketText(b.filename || 'attachment')}](${encodeMarkdownLinkPath(relPath)})`);
                     if (opts.includeTextAttachments && rec && looksLikeTextAsset(rec)) {
                         const text = decodeAssetTextContent(rec);
                         if (text.trim()) {
@@ -251,16 +315,9 @@
                         }
                     }
                 } else {
-                    const mime = b.mimeType || rec?.mime_type || 'application/octet-stream';
-                    const sizePart = b.size ? `，${Adapters ? Adapters.formatBytes(b.size) : b.size}` : '';
-                    const bUrl = typeof b.remoteUrl === 'string' && /^https?:\/\//i.test(b.remoteUrl) ? b.remoteUrl : '';
-                    const rUrl = rec && typeof rec.remote_url === 'string' && /^https?:\/\//i.test(rec.remote_url) ? rec.remote_url : '';
-                    const remote = bUrl || rUrl;
-                    if (remote) {
-                        out.push(`> [附件：${b.filename || 'attachment'}（${mime}${sizePart}，仅文件名记录）] · [下载原文件](${encodeMarkdownLinkPath(remote)})`);
-                    } else {
-                        out.push(`> [附件：${b.filename || 'attachment'}（${mime}${sizePart}，仅文件名记录）]`);
-                    }
+                    const remote = plainAssetRemoteUrl(b, rec);
+                    const label = escapeBracketText(b.filename || rec?.filename || 'attachment');
+                    out.push(remote ? `[附件: ${label}](${encodeMarkdownLinkPath(remote)})` : `[附件: ${label}]`);
                 }
             } else if (b.type === 'artifact') {
                 if (opts.includeArtifactContent && b.content && b.content.trim()) {
@@ -268,7 +325,7 @@
                     const fence = dynamicFence(b.content, 3);
                     out.push(`**${b.kindLabel || 'Canvas'}：《${b.title || 'Untitled'}》**\n\n${fence}${lang}\n${b.content}\n${fence}`);
                 } else {
-                    out.push(`> [${b.kindLabel || 'Canvas'}：《${b.title || 'Untitled'}》（未导出正文）]`);
+                    out.push(`[${b.kindLabel || 'Canvas'}: ${b.title || 'Untitled'}]`);
                 }
             }
         }
@@ -540,7 +597,7 @@
         return out;
     }
 
-    function renderNodeBody(conv, node, opts, pathByBlock, onPathEmitted) {
+    function renderNodeBody(conv, node, opts, pathByBlock, onPathEmitted, inlineSink = null) {
         const blocks = Array.isArray(node.blocks) ? node.blocks : [];
         const metadata = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
         const parts = [];
@@ -562,7 +619,7 @@
         };
 
         const emitAssetBlock = (b) => {
-            const md = renderAssetBlocks(conv, [b], opts, pathByBlock, onPathEmitted);
+            const md = renderAssetBlocks(conv, [b], opts, pathByBlock, onPathEmitted, inlineSink);
             if (md.length) {
                 parts.push(md.join('\n\n'));
                 if (b.type === 'artifact') hasArtifactContent = true;
@@ -609,7 +666,7 @@
             }
         }
         if (tailArtifacts.length) {
-            const tailMd = renderAssetBlocks(conv, tailArtifacts, opts, pathByBlock, onPathEmitted);
+            const tailMd = renderAssetBlocks(conv, tailArtifacts, opts, pathByBlock, onPathEmitted, inlineSink);
             if (tailMd.length) { parts.push(tailMd.join('\n\n')); hasArtifactContent = true; }
         }
 
@@ -659,13 +716,20 @@
         const selected = (opts.exactSelectedNodes && opts.selectedNodeIds) ? candidates : candidates.filter((n) => isNodeChecked(n, opts));
         const skippedFloors = candidates.length - selected.length;
         const attPlan = createAttachmentPlan(conversation, selected);
+        const baseNodes = getCandidateMessageNodes(conversation, Object.assign({}, opts, { selectedNodeIds: null }));
+        const floorNumById = new Map(baseNodes.map((n, i) => [n.id, i + 1]));
+        const inlineSink = [];
 
         const items = [];
         for (const node of selected) {
             const itemPaths = new Set();
-            const rendered = renderNodeBody(conversation, node, opts, attPlan.pathByBlock, (p) => itemPaths.add(p));
+            const rendered = renderNodeBody(conversation, node, opts, attPlan.pathByBlock, (p) => itemPaths.add(p), inlineSink);
             const hlList = Array.isArray(conversation.highlights) ? conversation.highlights.filter((h) => h && h.nodeId === node.id) : [];
-            const body = stripTrailingSeparators(applyHighlightsToMarkdown(rendered.body, hlList));
+            const highlighted = applyHighlightsToMarkdown(rendered.body, hlList);
+            const restored = opts.imageMode === 'inline-data'
+                ? highlighted.replace(/\u0000LOOMINARY_INLINE_IMG_(\d+)\u0000/g, (m, idx) => inlineSink[Number(idx)] || '')
+                : highlighted;
+            const body = stripTrailingSeparators(restored);
             if (!ContentNormalizer.isMeaningfulMarkdown(body)) continue;
             items.push({
                 node,
@@ -674,6 +738,7 @@
                 timestamp: node.timestamp || null,
                 scheduledTask: node.scheduledTask || null,
                 isCommentary: Boolean(node.kind === 'commentary' || node.isCommentary),
+                floorNumber: floorNumById.get(node.id) || 1,
                 usedPaths: itemPaths
             });
         }
@@ -691,7 +756,7 @@
         if (opts.commentaryMode === 'merge') {
             for (let i = 0; i < items.length;) {
                 if (!items[i].isCommentary && items[i].role === 'User') {
-                    floors.push({ role: 'User', body: items[i].body, timestamp: items[i].timestamp, scheduledTask: items[i].scheduledTask });
+                    floors.push({ role: 'User', body: items[i].body, timestamp: items[i].timestamp, scheduledTask: items[i].scheduledTask, floorNumber: items[i].floorNumber });
                     i++;
                     continue;
                 }
@@ -704,7 +769,7 @@
                 }
                 const lastItem = group[group.length - 1];
                 if (group.length === 1) {
-                    floors.push({ role: lastItem.role, body: lastItem.body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask });
+                    floors.push({ role: lastItem.role, body: lastItem.body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask, floorNumber: lastItem.floorNumber });
                 } else {
                     const lastIsFormal = !lastItem.isCommentary;
                     const progress = (lastIsFormal ? group.slice(0, -1) : group).map((g) => stripTrailingSeparators(g.body)).filter(Boolean);
@@ -712,20 +777,20 @@
                         const body = progress.length
                             ? `【Thinking】\n\n${progress.join('\n\n').trim()}\n\n【正式回复】\n\n${lastItem.body}`
                             : lastItem.body;
-                        floors.push({ role: lastItem.role, body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask });
+                        floors.push({ role: lastItem.role, body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask, floorNumber: lastItem.floorNumber });
                     } else {
-                        floors.push({ role: lastItem.role, body: progress.join('\n\n'), timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask });
+                        floors.push({ role: lastItem.role, body: progress.join('\n\n'), timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask, floorNumber: group[0].floorNumber });
                     }
                 }
             }
         } else {
-            for (const item of items) floors.push({ role: item.role, body: item.body, timestamp: item.timestamp, scheduledTask: item.scheduledTask });
+            for (const item of items) floors.push({ role: item.role, body: item.body, timestamp: item.timestamp, scheduledTask: item.scheduledTask, floorNumber: item.floorNumber });
         }
 
         const title = String(conversation.title || '对话导出').replace(/\s+/g, ' ').trim();
         const header = title && opts.includeTitle !== false ? `# ${title}\n\n` : '';
-        const renderedFloors = floors.map((f, idx) => {
-            let head = `# ${idx + 1}. ${f.role}`;
+        const renderedFloors = floors.map((f) => {
+            let head = `# ${f.floorNumber}. ${f.role}`;
             if (f.scheduledTask && f.scheduledTask.isAutoRun) {
                 const t = String(f.scheduledTask.title || '').trim();
                 head += t ? ` [定时任务: ${t}]` : ' [定时任务]';

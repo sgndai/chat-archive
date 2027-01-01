@@ -2382,7 +2382,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         const fakeOpener = { closed: false, postMessage(msg, origin) { sent.push({ msg, origin }); } };
         Object.defineProperty(w, 'opener', { configurable: true, value: fakeOpener });
 
-        const remoteImg = 'https://lh3.google.com/gg/failed-but-online.png';
+        const remoteImg = 'https://lh3.google.com/img/failed-but-online.png';
         const convArchive = loadSample1Raw();
         const failedImgRec = { filename: 'online.png', mime_type: 'image/png', size: 0, encoding: 'base64', data: '', origin: 'assistant_generated', status: 'failed', error: 'HTTP 403', remote_url: remoteImg, message_refs: [] };
         convArchive.assets = Object.assign({}, convArchive.assets, { asset_img_fail: failedImgRec });
@@ -3494,6 +3494,128 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
             assert.ok(img && img.src.startsWith('blob:'), 'embedded binary renders local blob: <img>: ' + (img && img.src));
             assert.strictEqual(afterSlot.querySelector('.asset-pending-image'), null, 'pending placeholder container replaced');
         } finally { dom.window.close(); }
+    });
+
+    await test('v1.1.8 左栏 selectNode 焦点垂直居中滚动而鼠标点击行保持 scrollTop 不跳动', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const app = w.ChatArchive.App;
+        app.loadArchiveData(loadSample1Raw(), 'center-left.json');
+        if (app._getState().state.viewMode !== 'detail') app.switchViewMode('detail');
+
+        const listEl = d.getElementById('msg-list');
+        const rows = Array.from(listEl.querySelectorAll('.msg-selectable[data-node-id]'));
+        assert.ok(rows.length >= 4, 'left list rendered >= 4 selectable rows');
+        listEl.getBoundingClientRect = () => ({ top: 100, bottom: 600, left: 0, right: 300, width: 300, height: 500 });
+        Object.defineProperty(listEl, 'clientHeight', { configurable: true, value: 500 });
+
+        const targetRow = rows[rows.length - 1];
+        const targetId = targetRow.dataset.nodeId;
+        targetRow.getBoundingClientRect = () => ({ top: 580, bottom: 620, height: 40 });
+        listEl.scrollTop = 0;
+        app.selectNode(targetId);
+        // targetTop = 0 + (580 - 100) - 500/2 + 40/2 = 250
+        assert.strictEqual(listEl.scrollTop, 250, 'selectNode scrolls row to exact vertical center via formula');
+        assert.strictEqual(app._getState().state.selectedNodeId, targetId);
+        assert.ok(targetRow.classList.contains('selected'), 'target left row highlighted selected');
+
+        const clickRow = rows[0];
+        listEl.scrollTop = 333;
+        clickRow.click();
+        assert.strictEqual(app._getState().state.selectedNodeId, clickRow.dataset.nodeId, 'mouse click selected clicked row');
+        assert.strictEqual(listEl.scrollTop, 333, 'mouse click left row keeps scrollTop unchanged (no jump)');
+        dom.window.close();
+    });
+
+    await test('v1.1.8 跨站 /gg/ 图片 failed 时不插入外链 <img> 直接渲染带重试按钮失败胶囊卡片', async () => {
+        for (const remoteImg of ['https://lh3.google.com/gg/crossFailGg', 'https://lh3.googleusercontent.com/gg/crossFailUc']) {
+            const dom = createViewerDom('http://localhost:8070/');
+            const w = dom.window, d = w.document;
+            const fakeOpener = { closed: false, postMessage() {} };
+            Object.defineProperty(w, 'opener', { configurable: true, value: fakeOpener });
+            const convArchive = loadSample1Raw();
+            const aid = 'asset_cross_gg_fail';
+            convArchive.assets = Object.assign({}, convArchive.assets, {
+                [aid]: { filename: 'ggfail.png', mime_type: 'image/png', size: 0, encoding: 'base64', data: '', status: 'failed', error: 'HTTP 403', remote_url: remoteImg, message_refs: [] }
+            });
+            const app = w.ChatArchive.App;
+            const msg = (data) => w.dispatchEvent(new w.MessageEvent('message', { data, origin: 'https://gemini.google.com' }));
+            msg({ type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess-gg-fail', data: { content: convArchive, filename: 'gg.json', sessionId: 'sess-gg-fail', deferredAssets: false } });
+            const conv = app._getState().currentConv();
+            const node = nonProcVia(w, conv)[1];
+            node.blocks = (node.blocks || []).concat([
+                { type: 'image', assetId: aid, filename: 'ggfail.png', mimeType: 'image/png', remoteUrl: remoteImg, status: 'failed', failed: true }
+            ]);
+            showDetailNode(w, app, node.id);
+            const slot = d.querySelector(`[data-asset-slot="${aid}"]`);
+            assert.ok(slot, 'asset slot rendered for ' + remoteImg);
+            assert.strictEqual(slot.querySelector('img'), null, 'no <img> inserted into slot for cross-site /gg/ failed image');
+            const card = slot.querySelector('.attachment-card.is-failed');
+            assert.ok(card, 'renders failed attachment chip card directly');
+            const btn = card.querySelector('.attachment-retry-btn');
+            assert.ok(btn && btn.textContent === '重试内嵌', 'failed card has clickable 重试内嵌 button');
+            dom.window.close();
+        }
+    });
+
+    await test('v1.1.8 downloadMarkdown 遇到 pending 图片先置顶请求并等待内嵌完成后产出 data: base64 图片', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        const w = dom.window, d = w.document;
+        const sent = [];
+        const fakeOpener = { closed: false, postMessage(msg, origin) { sent.push({ msg, origin }); } };
+        Object.defineProperty(w, 'opener', { configurable: true, value: fakeOpener });
+
+        const convArchive = loadSample1Raw();
+        const aid = 'asset_pending_md_wait';
+        const remoteImg = 'https://lh3.google.com/gg/pendingExportWaitTok';
+        convArchive.assets = Object.assign({}, convArchive.assets, {
+            [aid]: { filename: 'wait.png', mime_type: 'image/png', size: 0, encoding: 'base64', data: '', status: 'pending', remote_url: remoteImg, message_refs: [] }
+        });
+        const app = w.ChatArchive.App;
+        const msg = (data) => w.dispatchEvent(new w.MessageEvent('message', { data, origin: 'https://gemini.google.com' }));
+        msg({ type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess-pending-md', data: { content: convArchive, filename: 'pend.json', sessionId: 'sess-pending-md', deferredAssets: true } });
+        const conv = app._getState().currentConv();
+        const node = nonProcVia(w, conv)[0];
+        node.blocks = (node.blocks || []).concat([
+            { type: 'image', assetId: aid, filename: 'wait.png', mimeType: 'image/png', remoteUrl: remoteImg, status: 'pending' }
+        ]);
+        showDetailNode(w, app, node.id);
+
+        const urlMap = new Map();
+        let capSeq = 0;
+        w.URL.createObjectURL = (b) => { const u = 'blob:capture-' + (++capSeq); urlMap.set(u, b); return u; };
+        w.URL.revokeObjectURL = (u) => { urlMap.delete(u); };
+        const savedDownloads = [];
+        w.HTMLAnchorElement.prototype.click = function () {
+            if (this.download) savedDownloads.push({ name: this.download, blob: urlMap.get(this.getAttribute('href')) });
+        };
+
+        const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 41, 42, 43, 44]);
+        const b64 = Buffer.from(pngBytes).toString('base64');
+        let settled = false;
+        const promise = app.downloadMarkdown().then((r) => { settled = true; return r; });
+        await sleep(80);
+        const pri = sent.find((s) => s.msg && s.msg.type === 'LOOMINARY_PRIORITIZE_ASSETS');
+        assert.ok(pri, 'LOOMINARY_PRIORITIZE_ASSETS sent to opener when pending image present');
+        assert.strictEqual(pri.origin, 'https://gemini.google.com', 'prioritize message uses exact opener origin');
+        assert.ok(pri.msg.assetIds && pri.msg.assetIds.includes(aid), 'pending assetId included in prioritize list');
+        assert.strictEqual(settled, false, 'downloadMarkdown still waiting for pending asset to finish');
+        assert.strictEqual(savedDownloads.length, 0, 'no .md file downloaded before pending asset resolves');
+
+        msg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess-pending-md', updates: [{ assetId: aid, record: { filename: 'wait.png', mime_type: 'image/png', size: pngBytes.length, encoding: 'base64', data: b64, status: 'embedded', remote_url: remoteImg, message_refs: [] } }] });
+        const ok = await promise;
+        assert.strictEqual(ok, true, 'downloadMarkdown completed after asset embedded');
+        assert.strictEqual(savedDownloads.length, 1, 'exactly one .md file downloaded');
+        assert.ok(savedDownloads[0].name.endsWith('.md'), 'download filename ends with .md');
+        const text = await new Promise((resolve, reject) => {
+            const fr = new w.FileReader();
+            fr.onload = () => resolve(fr.result);
+            fr.onerror = reject;
+            fr.readAsText(savedDownloads[0].blob);
+        });
+        assert.ok(text.includes(`[data:image/png;base64,${b64}]`), 'downloaded .md embeds inline base64 image instead of attachments path');
+        assert.ok(!text.includes('attachments/'), 'downloaded .md never references missing attachments/ paths');
+        dom.window.close();
     });
 
     console.log(`\nViewer DOM tests: ${passed} passed, ${failed} failed`);

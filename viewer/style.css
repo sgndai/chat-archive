@@ -1159,7 +1159,7 @@ pre.code-wrapable.is-wrapped code { white-space: inherit; }
 .file-chip-name.is-text-previewable { cursor: pointer; }
 .file-chip-name.is-text-previewable:hover, .file-chip-name.is-preview-open { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
 .attachment-card.file-chip .file-chip-meta {
-    font-size: 11px; color: var(--text-muted); white-space: nowrap; flex-shrink: 0;
+    font-size: 11px; color: var(--text-muted); white-space: nowrap; flex: 0 1 auto; min-width: 0;
     max-width: 200px; overflow: hidden; text-overflow: ellipsis;
 }
 .attachment-card.file-chip .attachment-meta-failed { max-width: 180px; }

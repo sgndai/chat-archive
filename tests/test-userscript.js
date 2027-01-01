@@ -366,7 +366,7 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(hdr.includes('// @version      1.1.7'), 'version bumped to 1.1.7');
+        assert.ok(hdr.includes('// @version      1.1.8'), 'version bumped to 1.1.8');
         assert.strictEqual(us.CONCURRENCY, 6, 'CONCURRENCY raised to 6');
         assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
         assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
@@ -1300,7 +1300,7 @@ async function run() {
             const top = opts.cookiePartition ? opts.cookiePartition.topLevelSite : null;
             gmCalls.push({ url: opts.url, top });
             const finish = () => {
-                if (!/=(s0|w1280)$/.test(opts.url.split('?')[0])) { opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }); return; }
+                if (!/=(s0|w1280|w800)$/.test(opts.url.split('?')[0])) { opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }); return; }
                 // Only partition-google succeeds, so probe A locks gmMode='partition-google'.
                 if (top === 'https://google.com') {
                     opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
@@ -1359,7 +1359,7 @@ async function run() {
             const calls = gmCalls.filter((c) => c.url.includes(fname));
             assert.strictEqual(calls.length, 1, fname + ' needed exactly 1 GM call after strategy lock, zero retries');
             assert.strictEqual(calls[0].top, 'https://google.com', fname + ' directly uses locked partition-google mode');
-            assert.ok(/=w1280$/.test(calls[0].url), fname + ' preview push directly uses =w1280 candidate');
+            assert.ok(/=w800$/.test(calls[0].url), fname + ' preview push directly uses =w800 candidate');
             const upd = postedUpdates.find((u) => u.msg.updates.some((x) => x.assetId === aidByName[fname] && x.record.status === 'embedded'));
             assert.ok(upd, fname + ' binary embedded update pushed');
             const rec = upd.msg.updates.find((x) => x.assetId === aidByName[fname]).record;
@@ -1445,7 +1445,7 @@ async function run() {
         emptyDom.window.close();
     });
 
-    await test('实时 Phase 2 二进制预览 (=w1280, rawBuffer) 与 LOOMINARY_RETRY_ASSET fullRes:true (=s0, quality:full) 升级', async () => {
+    await test('实时 Phase 2 二进制预览 (=w800, rawBuffer) 与 LOOMINARY_RETRY_ASSET fullRes:true (=s0, quality:full) 升级', async () => {
         const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
         const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
         const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
@@ -1495,7 +1495,7 @@ async function run() {
             w.GM_xmlhttpRequest = (opts) => {
                 gmUrls.push(opts.url);
                 setTimeout(() => {
-                    if (!/=(w1280|s0)$/.test(opts.url.split('?')[0])) opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' });
+                    if (!/=(w800|s0)$/.test(opts.url.split('?')[0])) opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' });
                     else opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
                 }, 5);
                 return { abort() {} };
@@ -1513,7 +1513,7 @@ async function run() {
             assert.strictEqual(prevUpd.record.encoding, 'binary');
             assert.strictEqual(prevUpd.record.quality, 'preview');
             assert.ok(prevUpd.record.rawBuffer && prevUpd.record.rawBuffer.byteLength === pngBytes.length);
-            assert.ok(gmUrls.some((u) => u.includes('BinPicToken=w1280')), 'preview fetched via =w1280: ' + gmUrls.join(','));
+            assert.ok(gmUrls.some((u) => u.includes('BinPicToken=w800')), 'preview fetched via =w800: ' + gmUrls.join(','));
 
             gmUrls.length = 0;
             postedUpdates.length = 0;
@@ -1541,23 +1541,21 @@ async function run() {
 
         const c1 = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', pathname: '/app/0123456789abcdef' });
         assert.strictEqual(c1[0], `https://lh3.google.com/gg/${tok}=s0`, 'empty DOM on /app/xxx: synthesized lh3.google.com =s0 ranks first');
-        const gS0Last = c1.reduce((m, u, i) => u.startsWith('https://lh3.google.com/') && /=s0$/.test(u.split('?')[0]) ? i : m, -1);
-        const uS0First = c1.findIndex((u) => u.includes('lh3.googleusercontent.com') && /=s0$/.test(u.split('?')[0]));
-        assert.ok(gS0Last >= 0 && uS0First > gS0Last, 'lh3.google.com =s0 precedes lh3.googleusercontent.com =s0: ' + JSON.stringify(c1));
-        assert.ok(c1.indexOf(job.rawUrl) > uS0First, 'raw-fallback stays after all =s0 candidates');
-        assert.ok(c1.includes(`https://lh3.googleusercontent.com/gg/${tok}=s0`), 'lh3.googleusercontent.com =s0 kept as lower fallback');
-        assert.ok(c1.includes(job.rawUrl), 'raw non-s0 URL kept at tail');
+        assert.ok(c1.length > 0 && c1.every((u) => u.startsWith('https://lh3.google.com/')), 'pure /gg/ candidates only keep lh3.google.com (no usercontent): ' + JSON.stringify(c1));
 
         const c2 = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', pathname: '/u/2/app/0123456789abcdef' });
         assert.strictEqual(c2[0], `https://lh3.google.com/u/2/gg/${tok}=s0`, 'empty DOM on /u/2/app/xxx: statically synthesizes /u/2/gg =s0 from lh3.googleusercontent.com');
         assert.strictEqual(c2[1], `https://lh3.google.com/gg/${tok}=s0`, 'direct lh3.google.com =s0 follows account-s0');
-        const uS0Idx2 = c2.findIndex((u) => u.includes('lh3.googleusercontent.com') && /=s0$/.test(u.split('?')[0]));
-        assert.ok(uS0Idx2 > c2.indexOf(`https://lh3.google.com/gg/${tok}=s0`), '/u/2 page: /u/2 and direct google =s0 both precede usercontent =s0');
+        assert.ok(c2.every((u) => u.startsWith('https://lh3.google.com/')), '/u/2 pure /gg/ candidates also exclude usercontent: ' + JSON.stringify(c2));
+
+        const rdJob = { url: `https://lh3.googleusercontent.com/rd-gg/${tok}`, rawUrl: `https://lh3.googleusercontent.com/rd-gg/${tok}`, downloadUrl: '', mime: 'image/png', filename: 'rd.png' };
+        const rdCands = us.buildGeminiCandidateUrls(rdJob, { originBase: 'https://gemini.google.com', pathname: '/app/0123456789abcdef' });
+        assert.ok(rdCands.some((u) => u.includes('lh3.googleusercontent.com/rd-gg/')), '/rd-gg/ redirected signed URLs keep usercontent candidates');
 
         const domTok = 'DifferentLiveDomToken';
         const c3 = us.buildGeminiCandidateUrls(job, { originBase: 'https://gemini.google.com', pathname: '/app/0123456789abcdef', domUrl: `https://lh3.google.com/gg/${domTok}=w400` });
         const domS0Idx = c3.indexOf(`https://lh3.google.com/gg/${domTok}=s0`);
-        assert.ok(domS0Idx > 0 && domS0Idx < firstUcIdx(c3), 'different domUrl token also placed in direct-s0 lh3.google.com tier ahead of usercontent');
+        assert.ok(domS0Idx > 0 && c3.every((u) => u.startsWith('https://lh3.google.com/')), 'different domUrl token placed in direct-s0 lh3.google.com tier with zero usercontent fallback');
 
         assert.strictEqual(us.isGeminiGgPrivateUrl('https://lh3.googleusercontent.com/rd-gg/AbC=w1280'), true);
         assert.strictEqual(us.isGeminiGgPrivateUrl('https://lh3.google.com/u/3/ggmp/AbC'), true);
@@ -1587,7 +1585,7 @@ async function run() {
         const t1 = JSON.parse(JSON.stringify(baseTurn));
         const t2 = JSON.parse(JSON.stringify(baseTurn));
         t1[0][1] = 'r_to_1'; t2[0][1] = 'r_to_2';
-        const att = (tok, cId) => [0, 1, tok + '.png', `https://lh3.googleusercontent.com/gg/${tok}`, 0,0,0,[null, `https://contribution.usercontent.google.com/download?c=${cId}`],0,0,0,'image/png'];
+        const att = (tok, cId) => [0, 1, tok + '.png', `https://lh3.googleusercontent.com/x/${tok}`, 0,0,0,[null, `https://contribution.usercontent.google.com/download?c=${cId}`],0,0,0,'image/png'];
         t1[2][0][4] = [[null, null, null, [att('ToTimeout1', 'bad1')]]];
         t2[2][0][4] = [[null, null, null, [att('NetErr2', 'bad2')]]];
         pageInner[0] = [t1, t2];
@@ -1676,7 +1674,7 @@ async function run() {
         }
     });
 
-    await test('v1.1.6 多图 streamAssetsToOpener 真实 A[3] 载荷零试错命中 lh3.google.com =w1280 且 fullRes 首枪 =s0', async () => {
+    await test('v1.1.6 多图 streamAssetsToOpener 真实 A[3] 载荷零试错命中 lh3.google.com =w800 且 fullRes 首枪 =s0', async () => {
         const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
         const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
         const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
@@ -1748,7 +1746,7 @@ async function run() {
             assert.strictEqual(gmLog.length, 4, 'exactly 4 GM calls (1 probe + 3 concurrent, zero failed trial requests): ' + JSON.stringify(gmLog));
             for (const c of gmLog) {
                 assert.strictEqual(new URL(c.url).hostname, 'lh3.google.com', 'every stream request on lh3.google.com');
-                assert.ok(/\/gg\/HnvqhbRealTok_[A-D]=w1280$/.test(new URL(c.url).pathname), 'preview request directly =w1280: ' + c.url);
+                assert.ok(/\/gg\/HnvqhbRealTok_[A-D]=w800$/.test(new URL(c.url).pathname), 'preview request directly =w800: ' + c.url);
                 assert.strictEqual(c.timeout, 15000, 'lh3.google.com preview GM timeout widened to 15000ms');
             }
             for (const tok of toks) {
@@ -1882,7 +1880,7 @@ async function run() {
             for (const tok of toks) {
                 const tokOrig = origCalls.filter((c) => c.url.includes(tok));
                 assert.strictEqual(tokOrig.length, 1, tok + ' needed exactly 1 partition-origin request');
-                assert.ok(/=w1280$/.test(tokOrig[0].url.split('?')[0]), tok + ' preview uses =w1280');
+                assert.ok(/=w800$/.test(tokOrig[0].url.split('?')[0]), tok + ' preview uses =w800');
             }
             assert.strictEqual(ucCalls, 0, 'zero usercontent fallback requests needed');
 
@@ -1904,6 +1902,297 @@ async function run() {
             assert.ok(secondElapsed < 1000, 'second click reuses State.preferredGmMode with zero 1800ms hedge wait: ' + secondElapsed + 'ms');
             assert.strictEqual(handles.length, 4, 'second click exactly 4 GM calls (1 per image, zero retries)');
             assert.ok(handles.every((h) => h.partition === w.location.origin && h.host === 'lh3.google.com'), 'second click every GM call directly on inherited partition-origin');
+        } finally {
+            dom.window.close();
+            viewerDom.window.close();
+        }
+    });
+
+    await test('v1.1.8 GM_getValue/GM_setValue 跨会话持久化 preferredGmMode 与 preferGmTextBinary，新会话跳过串行 probeJob 直接并发且单步文本二进制', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const gmStore = {};
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 77, 88, 99, 111]);
+        const pngBinaryText = Array.from(pngBytes).map((b) => String.fromCharCode(b + 0x100)).join('');
+        const mkEnvelope = (toks) => {
+            const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+            const walkStrip = (root) => {
+                if (!Array.isArray(root)) return;
+                for (let i = root.length - 1; i >= 0; i--) {
+                    if (us.isGeminiGeneratedImageLeaf(root[i])) root.splice(i, 1);
+                    else walkStrip(root[i]);
+                }
+            };
+            const t = JSON.parse(JSON.stringify(pageInner[0][0]));
+            walkStrip(t);
+            t[0][1] = 'r_persist_' + toks.join('_');
+            t[2][0][4] = [[null, null, null, toks.map((tok) => [0, 1, tok + '.png', `https://lh3.googleusercontent.com/gg/${tok}`, 0,0,0,[null, ''],0,0,0,'image/png'])]];
+            pageInner[0] = [t];
+            return `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        };
+        const makeSession = (toks, gmHandler) => {
+            const dom = new JSDOM('<!doctype html><html><body><main><p>chat</p></main></body></html>', {
+                url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only', pretendToBeVisual: true
+            });
+            const w = dom.window;
+            const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+            const vWin = viewerDom.window;
+            vWin.focus = () => {};
+            const postedLoads = [];
+            let lastDone = null;
+            vWin.postMessage = (msg, origin) => {
+                if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                    setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+                } else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+                else if (msg && msg.type === 'LOOMINARY_ASSETS_DONE') lastDone = msg;
+            };
+            w.open = () => vWin;
+            w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+            w.GM_getValue = (k, d) => (Object.prototype.hasOwnProperty.call(gmStore, k) ? gmStore[k] : d);
+            w.GM_setValue = (k, v) => { gmStore[k] = v; };
+            const envelope = mkEnvelope(toks);
+            w.fetch = (input) => {
+                const u = typeof input === 'string' ? input : (input && input.url) || '';
+                if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+                return Promise.reject(new TypeError('no cross-origin pageFetch expected'));
+            };
+            w.GM_xmlhttpRequest = gmHandler(w);
+            return {
+                w, vWin, dom, viewerDom, postedLoads,
+                getDone: () => lastDone,
+                clearDone: () => { lastDone = null; },
+                close: () => { dom.window.close(); viewerDom.window.close(); }
+            };
+        };
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, label) => { for (let i = 0; i < 200; i++) { if (fn()) return; await sleep(15); } throw new Error('timeout waiting: ' + label); };
+
+        const s1 = makeSession(['PersistS1Only'], (w) => (opts) => {
+            const part = opts.cookiePartition ? opts.cookiePartition.topLevelSite : null;
+            if (part === w.location.origin) {
+                if (opts.overrideMimeType === 'text/plain; charset=x-user-defined') {
+                    setTimeout(() => opts.onload({ status: 200, response: '', responseText: pngBinaryText, responseHeaders: 'Content-Type: application/octet-stream' }), 5);
+                } else {
+                    setTimeout(() => opts.onload({ status: 200, response: {}, responseHeaders: 'Content-Type: application/octet-stream' }), 5);
+                }
+            } else {
+                setTimeout(() => opts.onload({ status: 403, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }), 2);
+            }
+            return { abort() {} };
+        });
+        try {
+            s1.w.eval(src);
+            await until(() => s1.w.document.getElementById('chat-archive-controls'), 's1 panel host');
+            s1.w.document.getElementById('chat-archive-controls').shadowRoot.querySelector('[data-role="preview"]').click();
+            await until(() => s1.getDone() && s1.getDone().stats.ok === 1, 's1 first session embedded');
+            assert.strictEqual(gmStore['chatArchive.preferredGmMode.v1'], 'partition-origin', 'session 1 persisted winning partition-origin mode');
+            assert.strictEqual(gmStore['chatArchive.preferGmTextBinary.v1'], true, 'session 1 persisted preferGmTextBinary=true');
+            s1.close();
+
+            const calls2 = [];
+            let autoRelease = false;
+            const s2 = makeSession(['PersistS2A', 'PersistS2B', 'PersistS2C', 'PersistS2D'], (w) => (opts) => {
+                const u = new URL(opts.url);
+                const item = { opts, host: u.hostname, url: opts.url, responded: false, respond: null };
+                item.respond = () => {
+                    if (item.responded) return;
+                    item.responded = true;
+                    if (item.host !== 'lh3.google.com') opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' });
+                    else opts.onload({ status: 200, response: '', responseText: pngBinaryText, responseHeaders: 'Content-Type: application/octet-stream' });
+                };
+                calls2.push(item);
+                if (autoRelease) setTimeout(item.respond, 5);
+                return { abort() {} };
+            });
+            try {
+                s2.w.eval(src);
+                await until(() => s2.w.document.getElementById('chat-archive-controls'), 's2 panel host');
+                s2.w.document.getElementById('chat-archive-controls').shadowRoot.querySelector('[data-role="preview"]').click();
+                await until(() => calls2.length >= 3, '3 image requests started concurrently before any response');
+                await sleep(60);
+                assert.strictEqual(calls2.length, 3, 'probeJob skipped and Gemini concurrency capped at 3 (4th queued until a slot frees): ' + calls2.length);
+                const firstTokens = new Set(calls2.map((c) => c.url.split('/').pop().split('=')[0]));
+                assert.strictEqual(firstTokens.size, 3, '3 distinct images requested in parallel rather than serial probe/retries: ' + Array.from(firstTokens).join(','));
+                for (const c of calls2) {
+                    assert.strictEqual(c.host, 'lh3.google.com', 'pure /gg/ persisted mode fetches lh3.google.com only, zero usercontent');
+                    assert.strictEqual(c.opts.cookiePartition && c.opts.cookiePartition.topLevelSite, s2.w.location.origin, 'inherited persisted partition-origin mode used directly');
+                    assert.strictEqual(c.opts.overrideMimeType, 'text/plain; charset=x-user-defined', 'inherited preferGmTextBinary goes straight to overrideMimeType');
+                    assert.ok(!c.opts.responseType, 'one-step text binary has no arraybuffer first step');
+                }
+                autoRelease = true;
+                for (const c of calls2) c.respond();
+                await until(() => s2.getDone() && s2.getDone().stats, 's2 all 4 images embedded');
+                assert.strictEqual(s2.getDone().stats.ok, 4);
+                assert.strictEqual(s2.getDone().stats.failed, 0);
+                assert.strictEqual(calls2.length, 4, 'exactly 4 GM calls total for 4 images (zero probe/hedge/trial waste): ' + calls2.length);
+                assert.strictEqual(s2.getDone().stats.diag.winningGmMode, 'partition-origin');
+                assert.strictEqual(s2.getDone().stats.diag.textBinaryFallback, true);
+            } finally {
+                s2.close();
+            }
+        } finally {
+            s1.close();
+        }
+    });
+
+    await test('v1.1.8 已知 pref 下 lh3.google.com 首次瞬时网络错误原地等待约400ms重试同一 pref 恢复且不清除 pref', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const t = JSON.parse(JSON.stringify(pageInner[0][0]));
+        const walkStrip = (root) => {
+            if (!Array.isArray(root)) return;
+            for (let i = root.length - 1; i >= 0; i--) {
+                if (us.isGeminiGeneratedImageLeaf(root[i])) root.splice(i, 1);
+                else walkStrip(root[i]);
+            }
+        };
+        walkStrip(t);
+        const tok = 'PrefRetryTransientTok';
+        t[2][0][4] = [[null, null, null, [[0, 1, tok + '.png', `https://lh3.googleusercontent.com/gg/${tok}`, 0,0,0,[null, ''],0,0,0,'image/png']]]];
+        pageInner[0] = [t];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6, 7, 8]);
+
+        const gmStore = { 'chatArchive.preferredGmMode.v1': 'partition-origin' };
+        const dom = new JSDOM('<!doctype html><html><body><main><p>chat</p></main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only', pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        let lastDone = null;
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_ASSETS_DONE') lastDone = msg;
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.GM_getValue = (k, d) => (Object.prototype.hasOwnProperty.call(gmStore, k) ? gmStore[k] : d);
+        w.GM_setValue = (k, v) => { gmStore[k] = v; };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('no cross-origin pageFetch expected'));
+        };
+        const calls = [];
+        let originAttempts = 0;
+        w.GM_xmlhttpRequest = (opts) => {
+            const u = new URL(opts.url);
+            const part = opts.cookiePartition ? opts.cookiePartition.topLevelSite : null;
+            calls.push({ host: u.hostname, part, time: Date.now(), url: opts.url });
+            if (u.hostname === 'lh3.google.com' && part === w.location.origin) {
+                originAttempts += 1;
+                const attemptNo = originAttempts;
+                setTimeout(() => {
+                    if (attemptNo === 1) opts.onerror({ statusText: 'net::ERR_CONNECTION_RESET' });
+                    else opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
+                }, 15);
+            } else {
+                setTimeout(() => opts.onload({ status: 403, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }), 5);
+            }
+            return { abort() {} };
+        };
+        try {
+            w.eval(src);
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const until = async (fn, label) => { for (let i = 0; i < 250; i++) { if (fn()) return; await sleep(15); } throw new Error('timeout waiting: ' + label); };
+            await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+            w.document.getElementById('chat-archive-controls').shadowRoot.querySelector('[data-role="preview"]').click();
+            await until(() => lastDone && lastDone.stats, 'stream ASSETS_DONE');
+            assert.strictEqual(lastDone.stats.ok, 1, 'transient network error recovered on same pref retry');
+            assert.strictEqual(calls.length, 2, 'exactly 2 GM requests (initial pref + in-place retry, no hedge race expansion): ' + JSON.stringify(calls));
+            assert.strictEqual(calls[0].part, w.location.origin);
+            assert.strictEqual(calls[1].part, w.location.origin);
+            assert.strictEqual(calls[0].host, 'lh3.google.com');
+            assert.strictEqual(calls[1].host, 'lh3.google.com');
+            const gapMs = calls[1].time - calls[0].time;
+            assert.ok(gapMs >= 380 && gapMs < 1500, 'in-place retry waited ~400ms before retrying same pref: ' + gapMs + 'ms');
+            assert.strictEqual(gmStore['chatArchive.preferredGmMode.v1'], 'partition-origin', 'pref was never cleared from GM_setValue');
+        } finally {
+            dom.window.close();
+            viewerDom.window.close();
+        }
+    });
+
+    await test('v1.1.8 runHedgedRace 第1模式挂起且第2模式快速403（inFlight>0）时立即启动第3模式而非再等1800ms', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        const t = JSON.parse(JSON.stringify(pageInner[0][0]));
+        const walkStrip = (root) => {
+            if (!Array.isArray(root)) return;
+            for (let i = root.length - 1; i >= 0; i--) {
+                if (us.isGeminiGeneratedImageLeaf(root[i])) root.splice(i, 1);
+                else walkStrip(root[i]);
+            }
+        };
+        walkStrip(t);
+        const tok = 'HedgeThirdImmediateTok';
+        t[2][0][4] = [[null, null, null, [[0, 1, tok + '.png', `https://lh3.google.com/gg/${tok}`, 0,0,0,[null, ''],0,0,0,'image/png']]]];
+        pageInner[0] = [t];
+        const envelope = `)]}'\n\n${JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']])}\n`;
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 3, 4, 5, 6]);
+
+        const dom = new JSDOM('<!doctype html><html><body><main><p>chat</p></main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only', pretendToBeVisual: true
+        });
+        const w = dom.window;
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        const vWin = viewerDom.window;
+        vWin.focus = () => {};
+        let lastDone = null;
+        vWin.postMessage = (msg, origin) => {
+            if (msg && msg.type === 'LOOMINARY_HANDSHAKE') {
+                setTimeout(() => { try { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); } catch (_) {} }, 5);
+            } else if (msg && msg.type === 'LOOMINARY_ASSETS_DONE') lastDone = msg;
+        };
+        w.open = () => vWin;
+        w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+        w.fetch = (input) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+            return Promise.reject(new TypeError('no cross-origin pageFetch expected'));
+        };
+        const launches = { google: 0, origin: 0, def: 0 };
+        let tFirst = 0, tSecond = 0, tThird = 0;
+        w.GM_xmlhttpRequest = (opts) => {
+            const part = opts.cookiePartition ? opts.cookiePartition.topLevelSite : null;
+            if (part === 'https://google.com') {
+                launches.google += 1;
+                if (!tFirst) tFirst = Date.now();
+                return { abort() {} };
+            }
+            if (part === w.location.origin) {
+                launches.origin += 1;
+                if (!tSecond) tSecond = Date.now();
+                setTimeout(() => opts.onload({ status: 403, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }), 20);
+                return { abort() {} };
+            }
+            launches.def += 1;
+            if (!tThird) tThird = Date.now();
+            setTimeout(() => opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' }), 15);
+            return { abort() {} };
+        };
+        try {
+            w.eval(src);
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const until = async (fn, label) => { for (let i = 0; i < 250; i++) { if (fn()) return; await sleep(15); } throw new Error('timeout waiting: ' + label); };
+            await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+            w.document.getElementById('chat-archive-controls').shadowRoot.querySelector('[data-role="preview"]').click();
+            await until(() => lastDone && lastDone.stats, 'stream ASSETS_DONE');
+            assert.strictEqual(lastDone.stats.ok, 1, 'third mode default succeeded');
+            assert.strictEqual(launches.google, 1, '1st mode partition-google launched once and still hanging');
+            assert.strictEqual(launches.origin, 1, '2nd mode partition-origin launched once via hedge timer');
+            assert.strictEqual(launches.def, 1, '3rd mode default launched once');
+            assert.ok(tSecond - tFirst >= 1500, '2nd mode came from 1800ms hedge timer while 1st hung: ' + (tSecond - tFirst) + 'ms');
+            assert.ok(tThird - tSecond < 800, '3rd mode launched immediately after 2nd fast 403 despite 1st still in-flight (<800ms, not +1800ms): ' + (tThird - tSecond) + 'ms');
+            assert.strictEqual(lastDone.stats.diag.winningGmMode, 'default');
         } finally {
             dom.window.close();
             viewerDom.window.close();

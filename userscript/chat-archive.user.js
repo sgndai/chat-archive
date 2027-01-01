@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.7
+// @version      1.1.8
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -36,6 +36,7 @@
     const PAGE_SIZE = 100;
     const DEFAULT_VIEWER_URL = 'https://sgndai.github.io/chat-archive/';
     const CONCURRENCY = 6;
+    const GEMINI_STREAM_CONCURRENCY = 3;
     const MAX_GEMINI_PAGES = 200;
     const ASSET_TIMEOUT_MS = 25000;
     const GEMINI_PAGE_TIMEOUT_MS = 20000;
@@ -667,11 +668,21 @@
     }
 
     const GEMINI_GG_PATH_RE = /^(?:\/u\/\d+)?\/(?:rd-)?gg(?:-[a-z0-9]+|mp)?\//i;
+    const GEMINI_GG_COOKIE_PATH_RE = /^(?:\/u\/\d+)?\/gg\//i;
 
     function isGeminiGgPrivateUrl(url) {
         try {
             const u = new URL(url);
             return isLh3HostName(u.hostname) && GEMINI_GG_PATH_RE.test(u.pathname);
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function isGeminiGgCookiePathUrl(url) {
+        try {
+            const u = new URL(url);
+            return isLh3HostName(u.hostname) && GEMINI_GG_COOKIE_PATH_RE.test(u.pathname);
         } catch (_) {
             return false;
         }
@@ -1198,11 +1209,14 @@
             seen.add(full);
             bucket.push(full);
         };
+        const pureGgCookie = isGeminiGgCookiePathUrl(job.url) || isGeminiGgCookiePathUrl(job.rawUrl);
         const pushS0ByHost = (s0u) => {
             if (!s0u || !/=s0$/i.test(String(s0u).split('?')[0])) return;
+            const hStrategy = candidateHostStrategy(s0u);
+            if (pureGgCookie && hStrategy !== 'lh3-google-account' && hStrategy !== 'lh3-google-direct') return;
             const kind = candidateVariantKind(s0u);
             if (kind === 'account-s0') pushInto(accountS0, s0u);
-            else if (candidateHostStrategy(s0u) === 'lh3-google-direct') pushInto(directS0Google, s0u);
+            else if (hStrategy === 'lh3-google-direct') pushInto(directS0Google, s0u);
             else pushInto(directS0Usercontent, s0u);
         };
 
@@ -1246,7 +1260,7 @@
                 const parsed = new URL(u.startsWith('/') ? `${originBase}${u}` : u);
                 if (/=s0$/i.test(parsed.pathname)) continue;
                 if (parsed.hostname.toLowerCase() === 'lh3.google.com') pushInto(rawGoogle, u);
-                else pushInto(rawOther, u);
+                else if (!(pureGgCookie && parsed.hostname.toLowerCase() === 'lh3.googleusercontent.com')) pushInto(rawOther, u);
             } catch (_) {}
         }
         for (const u of [job.url, job.rawUrl].filter(Boolean)) {
@@ -1263,10 +1277,10 @@
         return [
             ...accountS0Ordered,
             ...directS0GoogleOrdered,
-            ...directS0UsercontentOrdered,
+            ...(pureGgCookie ? [] : directS0UsercontentOrdered),
             ...downloadAlt,
             ...rawGoogle,
-            ...rawOther
+            ...(pureGgCookie ? [] : rawOther)
         ];
     }
 
@@ -1734,6 +1748,36 @@
             try { localStorage.setItem(key, value); } catch (_) {}
         }
 
+        const GM_MODE_KEY = 'chatArchive.preferredGmMode.v1';
+        const GM_TEXT_BIN_KEY = 'chatArchive.preferGmTextBinary.v1';
+        const gmChannelMem = { mode: '', text: false };
+        const VALID_GM_MODES = ['partition-google', 'partition-origin', 'default'];
+        function readInitialGmMode() {
+            try {
+                if (typeof GM_getValue === 'function') {
+                    const v = GM_getValue(GM_MODE_KEY, '');
+                    return VALID_GM_MODES.includes(v) ? v : '';
+                }
+            } catch (_) {}
+            return VALID_GM_MODES.includes(gmChannelMem.mode) ? gmChannelMem.mode : '';
+        }
+        function readInitialGmTextBinary() {
+            try { if (typeof GM_getValue === 'function') return Boolean(GM_getValue(GM_TEXT_BIN_KEY, false)); } catch (_) {}
+            return Boolean(gmChannelMem.text);
+        }
+        function writePreferredGmMode(value) {
+            const clean = VALID_GM_MODES.includes(value) ? value : '';
+            gmChannelMem.mode = clean;
+            State.preferredGmMode = clean;
+            try { if (typeof GM_setValue === 'function') GM_setValue(GM_MODE_KEY, clean); } catch (_) {}
+        }
+        function writePreferGmTextBinary(value) {
+            const clean = Boolean(value);
+            gmChannelMem.text = clean;
+            State.preferGmTextBinary = clean;
+            try { if (typeof GM_setValue === 'function') GM_setValue(GM_TEXT_BIN_KEY, clean); } catch (_) {}
+        }
+
         const savedDockMode = gmGetPref(LS_KEYS.dockMode, 'composer-right');
         const savedOtherFiles = gmGetPref(LS_KEYS.includeOtherFiles, false);
         const State = {
@@ -1747,8 +1791,8 @@
             viewerUrl: gmGetPref(LS_KEYS.viewerUrl, DEFAULT_VIEWER_URL),
             workspaceType: localStorage.getItem(LS_KEYS.workspaceType) || 'personal',
             workspaceId: localStorage.getItem(LS_KEYS.workspaceId) || '',
-            preferredGmMode: '',
-            preferGmTextBinary: false,
+            preferredGmMode: readInitialGmMode(),
+            preferGmTextBinary: readInitialGmTextBinary(),
             lastKnownUrl: location.href
         };
         if (State.workspaceType === 'team' && !String(State.workspaceId || '').trim()) {
@@ -1892,7 +1936,7 @@
             });
         }
 
-        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null) {
+        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null, onFirstStep200 = null) {
             const TEXT_OVERRIDE = 'text/plain; charset=x-user-defined';
             if (State.preferGmTextBinary || (ctx && ctx.preferGmTextBinary)) {
                 return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal);
@@ -1901,6 +1945,7 @@
                 const rawIsEmptyObj = first.raw && typeof first.raw === 'object' && Object.prototype.toString.call(first.raw) !== '[object ArrayBuffer]' &&
                     !ArrayBuffer.isView(first.raw) && !(typeof first.raw.arrayBuffer === 'function') && Object.keys(first.raw).length === 0;
                 if (first.status === 200 && (first.bytes.byteLength === 0 || rawIsEmptyObj)) {
+                    if (typeof onFirstStep200 === 'function') { try { onFirstStep200(); } catch (_) {} }
                     try {
                         const fallback = await gmRequestOnce(url, {
                             ...baseDetails,
@@ -1908,7 +1953,7 @@
                             overrideMimeType: TEXT_OVERRIDE
                         }, timeoutMs, signal);
                         if (fallback.bytes.byteLength > 0) {
-                            State.preferGmTextBinary = true;
+                            writePreferGmTextBinary(true);
                             if (ctx) ctx.preferGmTextBinary = true;
                             return fallback;
                         }
@@ -1949,15 +1994,15 @@
 
             const rememberMode = (modeKey) => {
                 if (modeKey) {
-                    State.preferredGmMode = modeKey;
+                    writePreferredGmMode(modeKey);
                     if (ctx) ctx.preferredGmMode = modeKey;
                 }
             };
 
-            const runOneMode = async (attempt, sig) => {
+            const runOneMode = async (attempt, sig, onFirstStep200 = null) => {
                 const details = { headers: attempt.headers, anonymous: false };
                 if (attempt.cookiePartition) details.cookiePartition = attempt.cookiePartition;
-                const res = await gmRequestWithTextFallback(url, details, timeoutMs, sig, ctx);
+                const res = await gmRequestWithTextFallback(url, details, timeoutMs, sig, ctx, onFirstStep200);
                 if (res.status >= 200 && res.status < 300) {
                     if (res.bytes.byteLength === 0) throw new Error('返回空字节');
                     if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) throw new Error('返回 HTML 登录页而非资源数据');
@@ -2021,7 +2066,7 @@
                     const attempt = modeAttempts[nextIdx++];
                     inFlight += 1;
                     scheduleHedge();
-                    runOneMode(attempt, localCtrl.signal).then((res) => {
+                    runOneMode(attempt, localCtrl.signal, () => { if (!settled) scheduleHedge(); }).then((res) => {
                         inFlight -= 1;
                         if (settled) return;
                         settled = true;
@@ -2034,7 +2079,7 @@
                         if (settled) return;
                         if (signal && signal.aborted) { onOuterAbort(); return; }
                         if (!isAbortError(err)) lastError = err;
-                        if (nextIdx < modeAttempts.length && inFlight === 0) {
+                        if (!isAbortError(err) && nextIdx < modeAttempts.length) {
                             launchNext();
                         } else if (nextIdx >= modeAttempts.length && inFlight === 0) {
                             settled = true;
@@ -2056,10 +2101,21 @@
                             return res;
                         } catch (err) {
                             if (signal && signal.aborted) throw makeAbortError();
-                            if (State.preferredGmMode === pref) State.preferredGmMode = '';
+                            try {
+                                await sleepAbortable(400, signal);
+                            } catch (sleepErr) {
+                                throw (signal && signal.aborted) ? makeAbortError() : sleepErr;
+                            }
+                            try {
+                                const res = await runOneMode(byMode[pref], signal);
+                                rememberMode(pref);
+                                return res;
+                            } catch (retryErr) {
+                                if (signal && signal.aborted) throw makeAbortError();
+                            }
+                            writePreferredGmMode('');
                             if (ctx && ctx.preferredGmMode === pref) ctx.preferredGmMode = '';
-                            const restAttempts = baseOrder.filter((k) => k !== pref).map((k) => byMode[k]);
-                            const res = await runHedgedRace(restAttempts);
+                            const res = await runHedgedRace(orderedKeys.map((k) => byMode[k]));
                             rememberMode(res.gmMode);
                             return res;
                         }
@@ -2213,9 +2269,17 @@
 
         async function downloadJobWithFallbacks(job, signal = null, ctx = null, opts = {}) {
             if (ctx && !ctx.preferredGmMode && State.preferredGmMode) ctx.preferredGmMode = State.preferredGmMode;
+            const pureGgCookieJob = isGeminiGgCookiePathUrl(job.url) || isGeminiGgCookiePathUrl(job.rawUrl);
+            const isExcludedGgUsercontent = (u) => {
+                if (!pureGgCookieJob || typeof u !== 'string') return false;
+                try {
+                    const pu = new URL(u);
+                    return pu.hostname.toLowerCase() === 'lh3.googleusercontent.com' && GEMINI_GG_COOKIE_PATH_RE.test(pu.pathname);
+                } catch (_) { return false; }
+            };
             const urls = [];
             for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
-                if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
+                if (typeof u === 'string' && /^https?:\/\//i.test(u) && !isExcludedGgUsercontent(u) && !urls.includes(u)) urls.push(u);
             }
             const useGeminiDualChannel = job.candidateUrls || urls.some(isGeminiAssetHostUrl);
             if (!useGeminiDualChannel) {
@@ -2226,12 +2290,13 @@
             if (isImgJob && (opts.preview || opts.fullRes)) {
                 const mapped = [];
                 for (const u of urls) {
-                    const mu = opts.fullRes ? toLh3FullResUrl(u) : toLh3PreviewUrl(u, 1280);
-                    if (mu && !mapped.includes(mu)) mapped.push(mu);
+                    if (isExcludedGgUsercontent(u)) continue;
+                    const mu = opts.fullRes ? toLh3FullResUrl(u) : toLh3PreviewUrl(u, 800);
+                    if (mu && !isExcludedGgUsercontent(mu) && !mapped.includes(mu)) mapped.push(mu);
                 }
                 orderedUrls = opts.fullRes
                     ? mapped
-                    : [...mapped, ...urls.filter((u) => !mapped.includes(u))];
+                    : ((pureGgCookieJob && mapped.length) ? mapped : [...mapped, ...urls.filter((u) => !mapped.includes(u) && !isExcludedGgUsercontent(u))]);
             }
             if (ctx && ctx.winningStrategy && (ctx.winningStrategy.hostStrategy || ctx.winningStrategy.variantKind)) {
                 const winHost = ctx.winningStrategy.hostStrategy || '';
@@ -3376,6 +3441,10 @@
                 const onMessage = (event) => {
                     if (settled) return;
                     if (event.source !== viewerWin || event.origin !== targetOrigin) return;
+                    if (event.data?.type === 'LOOMINARY_VIEWER_READY') {
+                        try { viewerWin.postMessage({ type: 'LOOMINARY_HANDSHAKE', nonce }, targetOrigin); } catch (_) {}
+                        return;
+                    }
                     if (event.data?.type !== 'LOOMINARY_READY') return;
                     if (event.data.nonce !== undefined && event.data.nonce !== nonce) return;
                     settled = true;
@@ -3424,7 +3493,9 @@
             let queue = [], flushTimer = null;
             const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
 
-            const sendMsg = (msg, rawBuf) => postMessageToViewer(viewerWin, msg, targetOrigin, rawBuf);
+            const sendMsg = typeof opts.sendMessage === 'function'
+                ? opts.sendMessage
+                : (msg, rawBuf) => postMessageToViewer(viewerWin, msg, targetOrigin, rawBuf);
             const flushQueue = () => {
                 if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
                 if (!queue.length || (ctrl.signal && ctrl.signal.aborted)) return;
@@ -3459,10 +3530,15 @@
                 if (activeTwoStage && activeTwoStage.sessionId === sessionId) {
                     activeTwoStage.prioritize = (assetIds) => prioritizePendingJobsInPlace(qState.arr, qState.idx, assetIds);
                     activeTwoStage.queueState = qState;
+                    if (Array.isArray(activeTwoStage.pendingPrioritizeIds) && activeTwoStage.pendingPrioritizeIds.length) {
+                        prioritizePendingJobsInPlace(qState.arr, qState.idx, activeTwoStage.pendingPrioritizeIds);
+                        activeTwoStage.pendingPrioritizeIds = [];
+                    }
                 }
 
                 const imageCount = qState.arr.reduce((n, j) => n + (j && (j.isImage || isImageAssetJob(j)) ? 1 : 0), 0);
-                if (!assetCtx.winningStrategy && imageCount > 1) {
+                const hasKnownGmMode = Boolean(assetCtx.winningStrategy || assetCtx.preferredGmMode || State.preferredGmMode);
+                if (!hasKnownGmMode && imageCount > 1) {
                     const probePos = qState.arr.findIndex((j) => j && (j.isImage || isImageAssetJob(j)));
                     if (probePos >= qState.idx && probePos >= 0) {
                         const probeJob = qState.arr.splice(probePos, 1)[0];
@@ -3475,7 +3551,8 @@
                         await processJob(job);
                     }
                 };
-                const workerCount = Math.min(CONCURRENCY, Math.max(0, qState.arr.length - qState.idx));
+                const maxStreamWorkers = (archive && archive.metadata && archive.metadata.platform === 'gemini') ? GEMINI_STREAM_CONCURRENCY : CONCURRENCY;
+                const workerCount = Math.min(maxStreamWorkers, Math.max(0, qState.arr.length - qState.idx));
                 await Promise.all(Array.from({ length: workerCount }, () => runWorkerLoop()));
 
                 flushQueue();
@@ -3574,29 +3651,51 @@
                     if (ctrl.signal.aborted) throw makeAbortError();
 
                     const filename = makeDefaultFilename(archive);
-                    const pushed = await pushArchiveToViewer(viewerWin, archive, filename, target.targetOrigin, {
-                        sessionId, deferredAssets: jobs.length > 0, assetTotal: jobs.length
-                    });
-                    if (!pushed || ctrl.signal.aborted) {
-                        if (ctrl.signal.aborted) ctrl.abort();
-                        return;
-                    }
-                    try { viewerWin.focus(); } catch (_) {}
                     const assetCtx = chatCtx || {};
-                    activeTwoStage = { sessionId, viewerWin, targetOrigin: target.targetOrigin, jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])), archive, ctx: assetCtx, retrying: new Set() };
+                    activeTwoStage = { sessionId, viewerWin, targetOrigin: target.targetOrigin, jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])), archive, ctx: assetCtx, retrying: new Set(), prioritize: null, pendingPrioritizeIds: [] };
                     if (!jobs.length) {
-                        setPanelStatus('已发送到工作台（无后台附件下载任务）', false, 100);
+                        const pushed = await pushArchiveToViewer(viewerWin, archive, filename, target.targetOrigin, {
+                            sessionId, deferredAssets: false, assetTotal: 0
+                        });
+                        if (pushed && !ctrl.signal.aborted) setPanelStatus('已发送到工作台（无后台附件下载任务）', false, 100);
                         return;
                     }
 
-                    await streamAssetsToOpener({
+                    let pushDone = false;
+                    let flushedCount = 0;
+                    const pendingOutbound = [];
+                    const bufferedSend = (msg, rawBuf) => {
+                        if (pushDone) postMessageToViewer(viewerWin, msg, target.targetOrigin, rawBuf);
+                        else pendingOutbound.push({ msg, rawBuf });
+                    };
+                    let streamSettled = false;
+                    const streamPromise = streamAssetsToOpener({
                         viewerWin, targetOrigin: target.targetOrigin, sessionId, jobs, archive, assetCtx,
-                        ctrl, binaryTransport: true,
-                        onProgress: (done, total) => setPanelStatus(`正文已在工作台显示 · 后台下载附件 ${done}/${total}（可取消）`, false, Math.round(50 + (done / total) * 50))
+                        ctrl, binaryTransport: true, sendMessage: bufferedSend,
+                        onProgress: (done, total) => {
+                            if (pushDone) setPanelStatus(`正文已在工作台显示 · 后台下载附件 ${done}/${total}（可取消）`, false, Math.round(50 + (done / total) * 50));
+                        }
                     });
-                    if (!ctrl.signal.aborted) {
-                        // Final status handled by streamAssetsToOpener.
+                    streamPromise.then(() => { streamSettled = true; }, () => { streamSettled = true; });
+                    const pushed = await pushArchiveToViewer(viewerWin, archive, filename, target.targetOrigin, {
+                        sessionId, deferredAssets: true, assetTotal: jobs.length
+                    });
+                    if (!pushed || ctrl.signal.aborted) {
+                        ctrl.abort();
+                        try { await streamPromise; } catch (_) {}
+                        return;
                     }
+                    try { viewerWin.focus(); } catch (_) {}
+                    for (const item of pendingOutbound) {
+                        postMessageToViewer(viewerWin, item.msg, target.targetOrigin, item.rawBuf);
+                        flushedCount += 1;
+                    }
+                    pendingOutbound.length = 0;
+                    pushDone = true;
+                    if (!ctrl.signal.aborted && !streamSettled) {
+                        setPanelStatus('正文已在工作台显示 · 附件后台下载中（可取消）', false, 50);
+                    }
+                    await streamPromise;
                 } catch (err) {
                     if (isAbortError(err) || ctrl.signal.aborted) {
                         setPanelStatus('已取消采集', false, 0);
@@ -3656,11 +3755,19 @@
         }
         function handlePrioritizeAssetsMessage(event) {
             const s = activeTwoStage;
-            if (!s || typeof s.prioritize !== 'function' || !event || !event.data || event.data.type !== 'LOOMINARY_PRIORITIZE_ASSETS') return;
+            if (!s || !event || !event.data || event.data.type !== 'LOOMINARY_PRIORITIZE_ASSETS') return;
             if (event.origin !== s.targetOrigin) return;
             if (event.data.sessionId !== s.sessionId) return;
             if (!Array.isArray(event.data.assetIds)) return;
-            try { s.prioritize(event.data.assetIds); } catch (_) {}
+            if (typeof s.prioritize === 'function') {
+                try { s.prioritize(event.data.assetIds); } catch (_) {}
+            } else {
+                if (!Array.isArray(s.pendingPrioritizeIds)) s.pendingPrioritizeIds = [];
+                for (const raw of event.data.assetIds) {
+                    const id = String(raw || '');
+                    if (id && !s.pendingPrioritizeIds.includes(id)) s.pendingPrioritizeIds.push(id);
+                }
+            }
         }
 
         const openerWinForRetry = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
@@ -4064,6 +4171,8 @@
             candidateVariantKind,
             candidateHostStrategy,
             isGeminiGgPrivateUrl,
+            isGeminiGgCookiePathUrl,
+            GEMINI_STREAM_CONCURRENCY,
             prioritizePendingJobsInPlace,
             isGeminiGeneratedImageLeaf,
             extractGeminiGeneratedImages,
