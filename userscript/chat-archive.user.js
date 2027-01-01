@@ -2,17 +2,31 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.8
-// @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
+// @version      1.2.0
+// @description  将 ChatGPT 与 Gemini 对话后台静默同步到工作台，支持聊天页直下纯文本/带图 Markdown、全量 ZIP 与 JSON 归档。
 // @author       local
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @match        https://gemini.google.com/*
+// @match        https://sgndai.github.io/chat-archive/*
+// @match        http://localhost:*/*
+// @match        http://127.0.0.1:*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_openInTab
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
+// @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_notification
+// @grant        window.focus
 // @grant        unsafeWindow
+// @require      https://sgndai.github.io/chat-archive/vendor/jszip.min.js
+// @require      https://sgndai.github.io/chat-archive/content-normalizer.js?v=20270112
+// @require      https://sgndai.github.io/chat-archive/adapters.js?v=20270112
+// @require      https://sgndai.github.io/chat-archive/markdown-builder.js?v=20270112
 // @connect      contribution.usercontent.google.com
 // @connect      usercontent.google.com
 // @connect      googleusercontent.com
@@ -40,20 +54,19 @@
     const MAX_GEMINI_PAGES = 200;
     const ASSET_TIMEOUT_MS = 25000;
     const GEMINI_PAGE_TIMEOUT_MS = 20000;
+    const MAX_AUTO_TEXT_BYTES = 5 * 1024 * 1024;
 
     const LS_KEYS = {
-        includeAssets: 'chatArchive.includeAssets',
-        includeOtherFiles: 'chatArchive.includeOtherFiles.v1',
         dockMode: 'chatArchive.dockMode.v1',
         viewerUrl: 'chatArchive.viewerUrl',
-        workspaceType: 'chatArchive.workspaceType',
         workspaceId: 'chatArchive.workspaceId'
     };
 
     const TEXT_EXTENSIONS = new Set([
         '.txt', '.md', '.markdown', '.json', '.jsonl', '.csv', '.tsv', '.py',
-        '.js', '.jsx', '.ts', '.tsx', '.html', '.htm', '.css', '.xml', '.yaml',
-        '.yml', '.toml', '.sql', '.sh', '.tex'
+        '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.html', '.htm', '.css', '.scss', '.less',
+        '.xml', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.env', '.sql', '.sh', '.bash', '.zsh', '.ps1', '.bat',
+        '.tex', '.c', '.cpp', '.cc', '.h', '.hpp', '.java', '.kt', '.swift', '.rs', '.go', '.rb', '.php', '.lua', '.r', '.vue', '.svelte', '.log'
     ]);
 
     const EXT_MIME_MAP = {
@@ -81,13 +94,8 @@
     ];
 
     // ---------------------------------------------------------------------
-    // Pure helpers (also exercised directly by Node unit tests)
+    // Pure helpers
     // ---------------------------------------------------------------------
-
-    function getAssetFingerprint(mime, size, data) {
-        const s = typeof data === 'string' ? data : '';
-        return `${size}_${mime}_${s.slice(0, 64)}_${s.slice(-64)}`;
-    }
 
     function getExtension(filename) {
         const m = String(filename || '').toLowerCase().match(/\.[a-z0-9]{1,10}(?:$|[?#])/);
@@ -95,8 +103,32 @@
     }
 
     function isTextAsset(mime, filename) {
-        if (typeof mime === 'string' && mime.toLowerCase().startsWith('text/')) return true;
+        const m = String(mime || '').toLowerCase();
+        if (m.startsWith('text/') || /json|xml|javascript|x-sh|csv/.test(m)) return true;
         return TEXT_EXTENSIONS.has(getExtension(filename));
+    }
+
+    function isAutoFetchTextJob(job, mimeOverride = '') {
+        if (!job) return false;
+        const mime = mimeOverride || job.mime || job.mimeType || '';
+        const fn = job.filename || '';
+        return isTextAsset(mime, fn) && !(Number(job.sizeBytes) > MAX_AUTO_TEXT_BYTES);
+    }
+
+    function extractKnownSizeBytes(obj) {
+        if (!obj || typeof obj !== 'object') return 0;
+        for (const k of ['size_bytes', 'sizeBytes', 'file_size', 'byte_size', 'size']) {
+            const n = Number(obj[k]);
+            if (Number.isFinite(n) && n > 0) return Math.round(n);
+        }
+        return 0;
+    }
+
+    function isOversizeTextPayload(byteLength, job, mimeType = '') {
+        if (!byteLength || byteLength <= MAX_AUTO_TEXT_BYTES) return false;
+        const mime = mimeType || job?.mime || job?.mimeType || '';
+        if (String(mime).toLowerCase().startsWith('image/') || isImageAssetJob(job)) return false;
+        return isTextAsset(mime, job?.filename);
     }
 
     function toUint8Bytes(bytes) {
@@ -310,7 +342,7 @@
         return {
             filename: job.filename || 'attachment',
             mime_type: mime,
-            size: 0,
+            size: Number(job.sizeBytes) || 0,
             encoding: isTextAsset(mime, job.filename) ? 'utf8' : 'base64',
             data: '',
             origin: job.origin || 'user_upload',
@@ -358,65 +390,7 @@
     function resolveAssetMode(opts = {}, fallback = 'images') {
         const m = opts.assetMode;
         if (m === 'all' || m === 'images' || m === 'none') return m;
-        if (opts.includeAssets === true) return 'all';
-        if (opts.includeAssets === false) return 'none';
         return fallback;
-    }
-
-    class AssetStore {
-        constructor(options = {}) {
-            this.assets = {};
-            this.warnings = Array.isArray(options.warnings) ? options.warnings : [];
-            this.byFingerprint = new Map();
-            this.counter = 0;
-        }
-
-        _nextId() {
-            this.counter += 1;
-            let id = `asset_${String(this.counter).padStart(4, '0')}`;
-            while (this.assets[id]) {
-                this.counter += 1;
-                id = `asset_${String(this.counter).padStart(4, '0')}`;
-            }
-            return id;
-        }
-
-        _insertDedup(record, fingerprintKey, dedup = true) {
-            if (dedup) {
-                const candidates = this.byFingerprint.get(fingerprintKey) || [];
-                for (const assetId of candidates) {
-                    const existing = this.assets[assetId];
-                    if (existing && existing.data === record.data) {
-                        for (const ref of record.message_refs) uniquePush(existing.message_refs, ref);
-                        return assetId;
-                    }
-                }
-            }
-            const assetId = this._nextId();
-            this.assets[assetId] = record;
-            if (dedup) {
-                if (!this.byFingerprint.has(fingerprintKey)) this.byFingerprint.set(fingerprintKey, []);
-                this.byFingerprint.get(fingerprintKey).push(assetId);
-            }
-            return assetId;
-        }
-
-        addFromBytes(bytesInput, meta = {}) {
-            const record = buildEmbeddedAssetRecord(bytesInput, meta);
-            return this._insertDedup(record, getAssetFingerprint(record.mime_type, record.size, record.data), true);
-        }
-
-        addFromBase64(base64Data, meta = {}) {
-            const bytes = base64ToBytes(base64Data);
-            return this.addFromBytes(bytes, meta);
-        }
-
-        addFailed(meta = {}) {
-            const record = buildFailedAssetRecord(meta);
-            const assetId = this._insertDedup(record, '', false);
-            this.warnings.push(`附件下载失败: ${record.filename} (${record.error})`);
-            return assetId;
-        }
     }
 
     async function mapWithConcurrency(items, limit = 3, workerFn, signal = null) {
@@ -629,37 +603,6 @@
         return [];
     }
 
-    function extractGeminiThinking(cand) {
-        if (!isGeminiCandidateNode(cand)) return [];
-        const bodyText = typeof cand?.[1]?.[0] === 'string' ? cand[1][0] : '';
-        const segments = [];
-        const seen = new Set();
-
-        const visit = (node, depth) => {
-            if (!Array.isArray(node) || depth > 20) return;
-            if (depth === 0) {
-                for (let idx = 0; idx < node.length; idx++) {
-                    if (idx === 1 || idx === 30) continue;
-                    visit(node[idx], depth + 1);
-                }
-                return;
-            }
-            if (node.length === 1 && typeof node[0] === 'string') {
-                const str = node[0];
-                if (str !== bodyText && str.startsWith('**') &&
-                    (str.match(/\*\*/g) || []).length >= 4 && str.length >= 30) {
-                    if (!seen.has(str)) {
-                        seen.add(str);
-                        segments.push(str);
-                    }
-                }
-            }
-            for (const child of node) visit(child, depth + 1);
-        };
-        visit(cand, 0);
-        return segments;
-    }
-
     const LH3_FIFE_TAIL_RE = /=(?:s\d+|w\d+|h\d+|c|p|n|k|rj|rw|no|v\d|d)(?:-[a-z0-9_]+)*$/i;
 
     function isLh3HostName(hostname) {
@@ -668,21 +611,11 @@
     }
 
     const GEMINI_GG_PATH_RE = /^(?:\/u\/\d+)?\/(?:rd-)?gg(?:-[a-z0-9]+|mp)?\//i;
-    const GEMINI_GG_COOKIE_PATH_RE = /^(?:\/u\/\d+)?\/gg\//i;
 
     function isGeminiGgPrivateUrl(url) {
         try {
             const u = new URL(url);
             return isLh3HostName(u.hostname) && GEMINI_GG_PATH_RE.test(u.pathname);
-        } catch (_) {
-            return false;
-        }
-    }
-
-    function isGeminiGgCookiePathUrl(url) {
-        try {
-            const u = new URL(url);
-            return isLh3HostName(u.hostname) && GEMINI_GG_COOKIE_PATH_RE.test(u.pathname);
         } catch (_) {
             return false;
         }
@@ -700,8 +633,7 @@
 
     function preferredGeminiRemoteUrl(job) {
         const raw = (job && (job.url || job.rawUrl)) || '';
-        if (isGeminiGgPrivateUrl(raw)) return toLh3GoogleComUrl(raw) || raw;
-        return raw;
+        return typeof raw === 'string' ? raw : '';
     }
 
     function candidateHostStrategy(url) {
@@ -779,10 +711,6 @@
         } catch (_) {
             return url;
         }
-    }
-
-    function isArrayBufferData(v) {
-        return Object.prototype.toString.call(v) === '[object ArrayBuffer]' || ArrayBuffer.isView(v);
     }
 
     function buildBinaryEmbeddedRecord(bytesInput, meta = {}) {
@@ -1069,6 +997,7 @@
                     mime: mime || 'application/octet-stream',
                     url,
                     origin: 'user_upload',
+                    sizeBytes: extractKnownSizeBytes(A),
                     isImage: (mime || '').startsWith('image/')
                 });
                 continue;
@@ -1101,7 +1030,7 @@
                     const ext = (/\.([a-z0-9]+)$/i.exec(filename)?.[1] || '').toLowerCase();
                     const dotExt = ext ? `.${ext}` : '';
                     const mime = typeof meta[11] === 'string' && meta[11] ? meta[11] : (EXT_MIME_MAP[dotExt] || 'application/octet-stream');
-                    if (url) out.push({ tag, filename, mime, url, origin: 'assistant_generated', isImage: (mime || '').startsWith('image/') });
+                    if (url) out.push({ tag, filename, mime, url, origin: 'assistant_generated', sizeBytes: extractKnownSizeBytes(meta), isImage: (mime || '').startsWith('image/') });
                 }
                 return;
             }
@@ -1138,6 +1067,7 @@
                 if (prev.filename === 'attachment' && job.filename && job.filename !== 'attachment') prev.filename = job.filename;
                 if ((!prev.mime || prev.mime === 'application/octet-stream') && job.mime) prev.mime = job.mime;
                 if (job.isImage) prev.isImage = true;
+                if (Number(job.sizeBytes) > 0 && !prev.sizeBytes) prev.sizeBytes = Number(job.sizeBytes);
                 if (Number.isFinite(job.turnIndex) && job.turnIndex > (prev.turnIndex || 0)) prev.turnIndex = job.turnIndex;
             } else {
                 byUrl.set(job.url, {
@@ -1149,6 +1079,7 @@
                     filename: job.filename || 'attachment',
                     mime: job.mime || '',
                     origin: job.origin || 'user_upload',
+                    sizeBytes: Number(job.sizeBytes) || 0,
                     isImage: Boolean(job.isImage),
                     turnIndex: Number.isFinite(job.turnIndex) ? job.turnIndex : 0,
                     messageRefs: normalizeRefs(job.messageRef || job.messageRefs)
@@ -1165,7 +1096,6 @@
             job.msgOrder = job.turnIndex || 0;
             allJobs.push(job);
         }
-        attachGeminiCandidateUrls(allJobs, { originBase });
 
         if (modeOrBool === false) return { jobs: [], pendingAssets: {}, allJobs };
 
@@ -1173,7 +1103,7 @@
         const jobs = [];
         const pendingAssets = {};
         for (const job of allJobs) {
-            const runThis = mode === 'all' || (mode === 'images' && job.isImage);
+            const runThis = mode === 'all' || (mode === 'images' && (job.isImage || isAutoFetchTextJob(job)));
             if (runThis) {
                 jobs.push(job);
                 pendingAssets[job.assetId] = buildPendingAssetRecord(job);
@@ -1193,95 +1123,72 @@
         const accountPrefix = env.accountPrefix !== undefined ? env.accountPrefix : (loc ? loc.accountPrefix : '');
         const acctMatch = String(accountPrefix || '').match(/^\/u\/(\d+)$/i);
         const acctNum = acctMatch ? acctMatch[1] : '';
+        const targetTail = env.fullRes ? '=s0' : '=w800';
 
-        const accountS0 = [];
-        const directS0Google = [];
-        const directS0Usercontent = [];
-        const downloadAlt = [];
-        const rawGoogle = [];
-        const rawOther = [];
+        const out = [];
         const seen = new Set();
-        const pushInto = (bucket, rawU) => {
+        const push = (rawU) => {
             if (typeof rawU !== 'string' || !rawU) return;
-            let full = rawU;
-            if (full.startsWith('/')) full = `${originBase}${full}`;
+            const full = rawU.startsWith('/') ? `${originBase}${rawU}` : rawU;
             if (!/^https?:\/\//i.test(full) || seen.has(full)) return;
             seen.add(full);
-            bucket.push(full);
+            out.push(full);
         };
-        const pureGgCookie = isGeminiGgCookiePathUrl(job.url) || isGeminiGgCookiePathUrl(job.rawUrl);
-        const pushS0ByHost = (s0u) => {
-            if (!s0u || !/=s0$/i.test(String(s0u).split('?')[0])) return;
-            const hStrategy = candidateHostStrategy(s0u);
-            if (pureGgCookie && hStrategy !== 'lh3-google-account' && hStrategy !== 'lh3-google-direct') return;
-            const kind = candidateVariantKind(s0u);
-            if (kind === 'account-s0') pushInto(accountS0, s0u);
-            else if (hStrategy === 'lh3-google-direct') pushInto(directS0Google, s0u);
-            else pushInto(directS0Usercontent, s0u);
+        const withLh3Tail = (urlStr, tail) => {
+            try {
+                const u = new URL(urlStr, originBase);
+                if (!isLh3HostName(u.hostname)) return '';
+                u.pathname = tail
+                    ? (LH3_FIFE_TAIL_RE.test(u.pathname) ? u.pathname.replace(LH3_FIFE_TAIL_RE, tail) : `${u.pathname}${tail}`)
+                    : u.pathname.replace(LH3_FIFE_TAIL_RE, '');
+                return u.toString();
+            } catch (_) { return ''; }
         };
 
-        for (const u of [job.url, job.rawUrl].filter(Boolean)) {
-            const s0u = toLh3FullResUrl(u);
-            pushS0ByHost(s0u);
+        if (env.domUrl) {
+            push(env.domUrl);
+            push(withLh3Tail(env.domUrl, targetTail));
+            push(withLh3Tail(env.domUrl, ''));
+        }
+
+        const lhPaths = [];
+        for (const raw of [job.url, job.rawUrl, env.domUrl]) {
+            if (typeof raw !== 'string' || !raw) continue;
             try {
-                const rawParsed = new URL(u);
-                if (isLh3HostName(rawParsed.hostname)) {
-                    const cleanP = rawParsed.pathname.replace(/^\/u\/\d+(?=\/)/i, '');
-                    const googleDirectS0 = toLh3FullResUrl(`https://lh3.google.com${cleanP}${rawParsed.search}`);
-                    pushInto(directS0Google, googleDirectS0);
-                    if (acctNum) {
-                        pushInto(accountS0, `https://lh3.google.com/u/${acctNum}${googleDirectS0.slice('https://lh3.google.com'.length)}`);
-                    }
+                const u = new URL(raw, originBase);
+                if (!isLh3HostName(u.hostname)) continue;
+                const baseP = u.pathname.replace(LH3_FIFE_TAIL_RE, '');
+                const noAcctP = baseP.replace(/^\/u\/\d+(?=\/)/i, '');
+                for (const p of [baseP, noAcctP]) if (p && !lhPaths.includes(p)) lhPaths.push(p);
+            } catch (_) {}
+        }
+        for (const p of lhPaths) {
+            push(`https://lh3.googleusercontent.com${p}${targetTail}`);
+            push(`https://lh3.googleusercontent.com${p}`);
+        }
+
+        for (const raw of [job.downloadUrl].filter(Boolean)) {
+            push(raw);
+            try {
+                const parsed = new URL(raw, originBase);
+                const h = parsed.hostname.toLowerCase();
+                if ((h === 'contribution.usercontent.google.com' || h === 'usercontent.google.com') && !parsed.searchParams.has('authuser') && acctNum) {
+                    parsed.searchParams.set('authuser', acctNum);
+                    push(parsed.toString());
                 }
             } catch (_) {}
         }
-        if (env.domUrl) pushS0ByHost(toLh3FullResUrl(env.domUrl));
 
-        const accountS0Ordered = accountS0.filter((u) => candidateVariantKind(u) === 'account-s0');
-        const directS0GoogleOrdered = directS0Google.filter((u) => candidateVariantKind(u) === 'direct-s0');
-        const directS0UsercontentOrdered = directS0Usercontent.filter((u) => candidateVariantKind(u) === 'direct-s0');
-
-        for (const u of [job.downloadUrl].filter(Boolean)) {
-            pushInto(downloadAlt, u);
-            if (acctNum) {
-                try {
-                    const parsed = new URL(u.startsWith('/') ? `${originBase}${u}` : u);
-                    if (parsed.hostname.toLowerCase() === 'contribution.usercontent.google.com' && !parsed.searchParams.has('authuser')) {
-                        parsed.searchParams.set('authuser', acctNum);
-                        pushInto(downloadAlt, parsed.toString());
-                    }
-                } catch (_) {}
-            }
+        for (const p of lhPaths) {
+            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${p}${targetTail}`);
+            push(`https://lh3.google.com${p}${targetTail}`);
+        }
+        for (const p of lhPaths) {
+            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${p}`);
+            push(`https://lh3.google.com${p}`);
         }
 
-        for (const u of [env.domUrl, job.rawUrl, job.url]) {
-            if (typeof u !== 'string' || !u) continue;
-            try {
-                const parsed = new URL(u.startsWith('/') ? `${originBase}${u}` : u);
-                if (/=s0$/i.test(parsed.pathname)) continue;
-                if (parsed.hostname.toLowerCase() === 'lh3.google.com') pushInto(rawGoogle, u);
-                else if (!(pureGgCookie && parsed.hostname.toLowerCase() === 'lh3.googleusercontent.com')) pushInto(rawOther, u);
-            } catch (_) {}
-        }
-        for (const u of [job.url, job.rawUrl].filter(Boolean)) {
-            if (!isGeminiGgPrivateUrl(u)) continue;
-            const googleBase = toLh3GoogleComUrl(u);
-            if (googleBase) {
-                try {
-                    const gp = new URL(googleBase);
-                    gp.pathname = gp.pathname.replace(LH3_FIFE_TAIL_RE, '');
-                    pushInto(rawGoogle, gp.toString());
-                } catch (_) {}
-            }
-        }
-        return [
-            ...accountS0Ordered,
-            ...directS0GoogleOrdered,
-            ...(pureGgCookie ? [] : directS0UsercontentOrdered),
-            ...downloadAlt,
-            ...rawGoogle,
-            ...(pureGgCookie ? [] : rawOther)
-        ];
+        return out;
     }
 
     function collectGeminiDomImageHints(doc) {
@@ -1297,7 +1204,7 @@
                 (img.parentElement && typeof img.parentElement.querySelector === 'function' ? img.parentElement.querySelector('button[aria-label]') : null) ||
                 (img.parentElement && img.parentElement.parentElement && typeof img.parentElement.parentElement.querySelector === 'function' ? img.parentElement.parentElement.querySelector('button[aria-label]') : null);
             if (holder) ariaName = String(holder.getAttribute('aria-label') || '').trim();
-            hints.push({ url, alt, ariaName });
+            hints.push({ url, alt, ariaName, img, ready: Boolean(img.complete && img.naturalWidth > 0) });
         }
         return hints;
     }
@@ -1312,26 +1219,28 @@
         }
     }
 
-    function matchGeminiDomImageUrl(job, hints) {
-        if (!Array.isArray(hints) || !hints.length) return '';
-        const jobPaths = [job.rawUrl, job.url, ...(job.candidateUrls || [])].map(geminiLh3BasePath).filter(Boolean);
+    function matchGeminiDomImageHint(job, hints) {
+        if (!Array.isArray(hints) || !hints.length) return null;
+        const jobPaths = [job.rawUrl, job.url].map(geminiLh3BasePath).filter(Boolean);
         for (const h of hints) {
             const hp = geminiLh3BasePath(h.url);
-            if (hp && jobPaths.some((jp) => jp === hp || jp.endsWith(hp.slice(hp.indexOf('.com') + 4)) || hp.endsWith(jp.slice(jp.indexOf('.com') + 4)))) return h.url;
+            if (hp && jobPaths.some((jp) => jp === hp || jp.endsWith(hp.slice(hp.indexOf('.com') + 4)) || hp.endsWith(jp.slice(jp.indexOf('.com') + 4)))) return h;
         }
         const fname = String(job.filename || '').trim();
         if (fname && fname !== 'attachment') {
             for (const h of hints) {
-                if (h.alt === fname || h.ariaName === fname || (h.ariaName && h.ariaName.includes(fname))) return h.url;
+                if (h.alt === fname || h.ariaName === fname || (h.ariaName && h.ariaName.includes(fname))) return h;
             }
         }
-        return '';
+        return null;
     }
 
     function attachGeminiCandidateUrls(allJobs, env = {}) {
         for (const job of allJobs || []) {
             const mergedEnv = { ...env };
-            if (!mergedEnv.domUrl && env.domHints) mergedEnv.domUrl = matchGeminiDomImageUrl(job, env.domHints);
+            const hint = env.domHints ? matchGeminiDomImageHint(job, env.domHints) : null;
+            if (!mergedEnv.domUrl && hint) mergedEnv.domUrl = hint.url;
+            job.domImgHint = hint && hint.ready ? { url: hint.url, img: hint.img } : null;
             job.candidateUrls = buildGeminiCandidateUrls(job, mergedEnv);
         }
     }
@@ -1368,20 +1277,7 @@
         return 'Gemini Chat';
     }
 
-    const FLOAT_BALL_SIZE = 34;
-
-    function clampBallPosition(x, y, vw, vh, size = FLOAT_BALL_SIZE) {
-        const width = Number.isFinite(vw) && vw > 0 ? vw : 1280;
-        const height = Number.isFinite(vh) && vh > 0 ? vh : 800;
-        const margin = 8;
-        const maxX = Math.max(margin, width - size - margin);
-        const maxY = Math.max(margin, height - size - margin);
-        const nx = Number.isFinite(x) ? x : maxX;
-        const ny = Number.isFinite(y) ? y : maxY;
-        return { x: Math.min(maxX, Math.max(margin, Math.round(nx))), y: Math.min(maxY, Math.max(margin, Math.round(ny))) };
-    }
-
-    const DOCK_MODES = ['composer-right', 'composer-left', 'screen-right'];
+    const DOCK_MODES = ['composer-right', 'composer-left'];
     const EAR_WIDTH = 32;
     const EAR_HEIGHT = 32;
 
@@ -1391,28 +1287,8 @@
         const vh = Number.isFinite(opts.vh) && opts.vh > 0 ? opts.vh : 800;
         const anchor = opts.anchor || null;
         const fr = anchor && anchor.formRect;
-        let effective = requested;
-
-        if (requested === 'composer-right') {
-            if (!fr || (vw - fr.right) < 46) effective = 'screen-right';
-        } else if (requested === 'composer-left') {
-            if (!fr || fr.left < 46) effective = 'screen-right';
-        }
-
-        if (effective === 'screen-right') {
-            const top = Math.max(8, Math.round(vh - 136 - EAR_HEIGHT));
-            return {
-                effectiveMode: effective,
-                left: Math.round(vw) - EAR_WIDTH,
-                top,
-                width: EAR_WIDTH,
-                height: EAR_HEIGHT,
-                radiusSide: 'left',
-                idleTransform: 'translateX(10px)',
-                panelDir: 'left',
-                panelVdir: 'above'
-            };
-        }
+        if (!fr) return null;
+        const effective = requested;
 
         const rawTop = fr.height <= 68
             ? Math.round(fr.top + (fr.height - EAR_HEIGHT) / 2)
@@ -1421,7 +1297,7 @@
         if (effective === 'composer-left') {
             return {
                 effectiveMode: effective,
-                left: Math.round(fr.left - EAR_WIDTH - 10),
+                left: Math.max(8, Math.min(Math.round(fr.left - EAR_WIDTH - 10), Math.round(vw) - EAR_WIDTH - 8)),
                 top,
                 width: EAR_WIDTH,
                 height: EAR_HEIGHT,
@@ -1432,7 +1308,7 @@
             };
         }
 
-        const left = Math.round(fr.right + 10);
+        const left = Math.max(8, Math.min(Math.round(fr.right + 10), Math.round(vw) - EAR_WIDTH - 8));
         const panelDir = (left + 212 <= vw - 8) ? 'right' : 'left';
         return {
             effectiveMode: effective,
@@ -1700,10 +1576,316 @@
     }
 
     // ---------------------------------------------------------------------
-    // Browser-only runtime (guarded so Node tests can require this file)
+    // Cross-tab GM bridge & background notification helpers
+    // ---------------------------------------------------------------------
+
+    const GM_BRIDGE_PREFIX = 'chatArchive.gmBridge.v1.';
+    const GM_BRIDGE_CHUNK_CHARS = 1024 * 1024;
+    const GM_BRIDGE_STALE_MS = 5 * 60 * 1000;
+
+    function gmBridgeBellKey(dir, sessionId) {
+        return `${GM_BRIDGE_PREFIX}bell.${dir}.${sessionId}`;
+    }
+
+    function arrayBufferToDataUrlViaFileReader(buf) {
+        return new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(String(fr.result || ''));
+            fr.onerror = () => reject(fr.error || new Error('FileReader 编码失败'));
+            fr.readAsDataURL(new Blob([buf]));
+        });
+    }
+
+    async function gmBridgeSerialize(msg) {
+        const rawList = [];
+        const m = JSON.parse(JSON.stringify(msg, (key, val) => {
+            if (key === 'rawBuffer' && val && typeof val.byteLength === 'number') {
+                const idx = rawList.length;
+                rawList.push(val);
+                return { __caRawRef: idx };
+            }
+            return val;
+        }));
+        const b = [];
+        for (const buf of rawList) b.push(await arrayBufferToDataUrlViaFileReader(buf));
+        return JSON.stringify({ m, b });
+    }
+
+    async function gmBridgeDeserialize(json) {
+        const parsed = JSON.parse(json);
+        const bufs = [];
+        for (const dUrl of (Array.isArray(parsed.b) ? parsed.b : [])) {
+            bufs.push(dUrl ? await fetch(dUrl).then((r) => r.arrayBuffer()) : new ArrayBuffer(0));
+        }
+        const walk = (node) => {
+            if (!node || typeof node !== 'object') return;
+            if (Array.isArray(node)) {
+                for (let i = 0; i < node.length; i++) {
+                    const v = node[i];
+                    if (v && typeof v === 'object' && typeof v.__caRawRef === 'number') node[i] = bufs[v.__caRawRef] || new ArrayBuffer(0);
+                    else walk(v);
+                }
+                return;
+            }
+            for (const k of Object.keys(node)) {
+                const v = node[k];
+                if (v && typeof v === 'object' && typeof v.__caRawRef === 'number') node[k] = bufs[v.__caRawRef] || new ArrayBuffer(0);
+                else walk(v);
+            }
+        };
+        walk(parsed.m);
+        return { msg: parsed.m, buffers: bufs };
+    }
+
+    const gmBridgeWriteChains = new Map();
+
+    function gmBridgePost(dir, sessionId, msg) {
+        if (typeof GM_setValue !== 'function') return Promise.resolve(false);
+        const chainKey = `${dir}:${sessionId}`;
+        const prev = gmBridgeWriteChains.get(chainKey) || Promise.resolve();
+        const next = prev.then(async () => {
+            try {
+                const json = await gmBridgeSerialize(msg);
+                const ts = Date.now();
+                const id = `${ts.toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+                const msgKey = `${GM_BRIDGE_PREFIX}msg.${ts}.${dir}.${sessionId}.${id}`;
+                let envelope;
+                if (json.length <= GM_BRIDGE_CHUNK_CHARS) {
+                    envelope = { ts, json };
+                } else {
+                    const partKeys = [];
+                    const partCount = Math.ceil(json.length / GM_BRIDGE_CHUNK_CHARS);
+                    for (let i = 0; i < partCount; i++) {
+                        const pk = `${GM_BRIDGE_PREFIX}part.${ts}.${id}.${i}`;
+                        partKeys.push(pk);
+                        await Promise.resolve(GM_setValue(pk, json.slice(i * GM_BRIDGE_CHUNK_CHARS, (i + 1) * GM_BRIDGE_CHUNK_CHARS)));
+                    }
+                    envelope = { ts, partKeys };
+                }
+                await Promise.resolve(GM_setValue(msgKey, envelope));
+                await Promise.resolve(GM_setValue(gmBridgeBellKey(dir, sessionId), { key: msgKey, ts }));
+                return true;
+            } catch (_) { return false; }
+        });
+        gmBridgeWriteChains.set(chainKey, next.catch(() => false));
+        return next;
+    }
+
+    function gmBridgeListen(dir, sessionId, handler) {
+        if (typeof GM_addValueChangeListener !== 'function' || typeof GM_getValue !== 'function') return () => {};
+        const bellKey = gmBridgeBellKey(dir, sessionId);
+        const processing = new Set();
+        const readAndDispatch = async (bellVal) => {
+            const key = bellVal && typeof bellVal === 'object' ? bellVal.key : null;
+            if (!key || typeof key !== 'string' || key.indexOf(GM_BRIDGE_PREFIX) !== 0 || processing.has(key)) return;
+            processing.add(key);
+            try {
+                const entry = await Promise.resolve(GM_getValue(key, null));
+                await Promise.resolve(GM_deleteValue(key));
+                let json = entry && typeof entry.json === 'string' ? entry.json : '';
+                if (!json && entry && Array.isArray(entry.partKeys)) {
+                    const parts = [];
+                    for (const pk of entry.partKeys) {
+                        try { parts.push(String(await Promise.resolve(GM_getValue(pk, '')) || '')); } catch (_) { parts.push(''); }
+                        try { await Promise.resolve(GM_deleteValue(pk)); } catch (_) {}
+                    }
+                    json = parts.join('');
+                }
+                if (!json) return;
+                const decoded = await gmBridgeDeserialize(json);
+                await handler(decoded.msg, decoded.buffers);
+            } catch (_) {
+            } finally {
+                processing.delete(key);
+            }
+        };
+        let dispatchChain = Promise.resolve();
+        const enqueueBell = (val) => {
+            if (!val) return;
+            dispatchChain = dispatchChain.then(() => readAndDispatch(val)).catch(() => {});
+        };
+        const listener = (_name, _oldVal, newVal) => { enqueueBell(newVal); };
+        const listenerId = GM_addValueChangeListener(bellKey, listener);
+        try {
+            const current = GM_getValue(bellKey, null);
+            if (current && typeof current.then === 'function') current.then((v) => enqueueBell(v)).catch(() => {});
+            else enqueueBell(current);
+        } catch (_) {}
+        return () => {
+            try {
+                if (listenerId !== undefined && listenerId !== null && typeof GM_removeValueChangeListener === 'function') {
+                    GM_removeValueChangeListener(listenerId);
+                }
+            } catch (_) {}
+        };
+    }
+
+    async function gmBridgeSweepStaleKeys() {
+        if (typeof GM_listValues !== 'function' || typeof GM_deleteValue !== 'function') return;
+        try {
+            const keys = await Promise.resolve(GM_listValues());
+            const cutoff = Date.now() - GM_BRIDGE_STALE_MS;
+            for (const k of keys || []) {
+                if (typeof k !== 'string' || k.indexOf(GM_BRIDGE_PREFIX) !== 0) continue;
+                const m = k.match(/^chatArchive\.gmBridge\.v1\.(?:msg|part)\.(\d+)\./);
+                if (m) {
+                    if (Number(m[1]) < cutoff) { try { await Promise.resolve(GM_deleteValue(k)); } catch (_) {} }
+                } else if (k.indexOf(`${GM_BRIDGE_PREFIX}bell.`) === 0 && typeof GM_getValue === 'function') {
+                    try {
+                        const v = await Promise.resolve(GM_getValue(k, null));
+                        if (v && typeof v.ts === 'number' && v.ts < cutoff) await Promise.resolve(GM_deleteValue(k));
+                    } catch (_) {}
+                }
+            }
+        } catch (_) {}
+    }
+
+    let sharedAudioCtx = null;
+
+    function unlockSharedAudioContext() {
+        try {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return null;
+            if (!sharedAudioCtx) sharedAudioCtx = new AC();
+            if (sharedAudioCtx.state === 'suspended' && typeof sharedAudioCtx.resume === 'function') {
+                try { const p = sharedAudioCtx.resume(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_) {}
+            }
+            const src = sharedAudioCtx.createBufferSource();
+            src.buffer = sharedAudioCtx.createBuffer(1, 1, sharedAudioCtx.sampleRate || 44100);
+            src.connect(sharedAudioCtx.destination);
+            src.start(0);
+            return sharedAudioCtx;
+        } catch (_) { return null; }
+    }
+
+    function playReadyChimeSound() {
+        try {
+            const ctx = sharedAudioCtx || unlockSharedAudioContext();
+            if (!ctx) return;
+            const t0 = ctx.currentTime + 0.01;
+            [[1046, 0, 0.12], [1318, 0.11, 0.13]].forEach(([freq, offset, dur]) => {
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq, t0 + offset);
+                gain.gain.setValueAtTime(0.0001, t0 + offset);
+                gain.gain.exponentialRampToValueAtTime(0.16, t0 + offset + 0.018);
+                gain.gain.exponentialRampToValueAtTime(0.0001, t0 + offset + dur);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start(t0 + offset);
+                osc.stop(t0 + offset + dur + 0.02);
+            });
+        } catch (_) {}
+    }
+
+    function startWorkbenchBridgeSession(sessionId) {
+        let stopped = false;
+        let appReady = false;
+        let initialReceived = false;
+        const pageQueue = [];
+        gmBridgeSweepStaleKeys();
+
+        const postToPage = (msg, bufs) => {
+            const payload = Object.assign({}, msg, { __caBridgeInject: true, viaBridge: true });
+            try {
+                if (bufs && bufs.length) { window.postMessage(payload, location.origin, bufs); return; }
+                window.postMessage(payload, location.origin);
+            } catch (_) {
+                try { window.postMessage(payload, location.origin); } catch (__) {}
+            }
+        };
+        const deliverToPage = (item) => postToPage(item.msg, item.bufs);
+        const handleSourceGm = (msg, bufs) => {
+            if (stopped || !msg || typeof msg !== 'object') return;
+            if (msg.type === 'CA_ACTIVATE_TAB') {
+                if (msg.sessionId === sessionId) { try { window.focus(); } catch (_) {} }
+                return;
+            }
+            if (msg.sessionId && msg.sessionId !== sessionId) return;
+            if (msg.type === 'LOOMINARY_LOAD_DATA') {
+                if (initialReceived) return;
+                initialReceived = true;
+            }
+            const item = { msg: Object.assign({}, msg), bufs };
+            if (appReady) deliverToPage(item); else pageQueue.push(item);
+        };
+        const onPageMessage = (event) => {
+            const d = event && event.data;
+            if (stopped || !d || typeof d !== 'object' || d.__caBridgeInject) return;
+            if (d.type === 'CA_BRIDGE_PONG') {
+                if (d.sessionId && d.sessionId !== sessionId) return;
+                if (!appReady) {
+                    appReady = true;
+                    for (const item of pageQueue.splice(0)) deliverToPage(item);
+                }
+                return;
+            }
+            if (d.sessionId !== sessionId) return;
+            if (['CA_DATA_RENDERED', 'LOOMINARY_RETRY_ASSET', 'LOOMINARY_PRIORITIZE_ASSETS', 'CA_FETCH_ASSETS_BATCH', 'LOOMINARY_DATA_APPLIED', 'CA_ASSETS_FLUSH_ACK'].includes(d.type)) {
+                gmBridgePost('w2s', sessionId, d);
+            }
+        };
+        window.addEventListener('message', onPageMessage);
+        const stopGmListen = gmBridgeListen('s2w', sessionId, handleSourceGm);
+        const sendPing = () => {
+            if (appReady || stopped) return;
+            try { window.postMessage({ type: 'CA_BRIDGE_PING', sessionId, __caBridgeInject: true }, location.origin); } catch (_) {}
+        };
+        sendPing();
+        const pingTimer = setInterval(sendPing, 250);
+        const pingStopTimer = setTimeout(() => clearInterval(pingTimer), 20000);
+        gmBridgePost('w2s', sessionId, { type: 'CA_BRIDGE_READY', sessionId });
+
+        const teardown = () => {
+            if (stopped) return;
+            stopped = true;
+            clearInterval(pingTimer);
+            clearTimeout(pingStopTimer);
+            window.removeEventListener('message', onPageMessage);
+            stopGmListen();
+        };
+        window.addEventListener('pagehide', teardown, { once: true });
+        window.addEventListener('beforeunload', teardown, { once: true });
+    }
+
+    function startWorkbenchBridgeBootstrap() {
+        const tryStart = () => {
+            if (typeof document === 'undefined' || !document.getElementById('workbench-shell')) return false;
+            let sessionId = '';
+            try { sessionId = String(new URLSearchParams(String(location.hash || '').replace(/^#/, '')).get('session') || '').trim(); }
+            catch (_) {
+                const m = String(location.hash || '').match(/[#&]session=([^&]+)/);
+                sessionId = m ? decodeURIComponent(m[1]) : '';
+            }
+            if (!sessionId) return true;
+            try { history.replaceState(history.state || null, '', location.pathname + location.search); } catch (_) {}
+            startWorkbenchBridgeSession(sessionId);
+            return true;
+        };
+        if (tryStart()) return;
+        const timer = setInterval(() => { if (tryStart()) clearInterval(timer); }, 150);
+        setTimeout(() => clearInterval(timer), 20000);
+    }
+
+    // ---------------------------------------------------------------------
+    // Browser-only runtime
     // ---------------------------------------------------------------------
 
     function startUserscript() {
+        const PLATFORM_HANDLERS = {
+            chatgpt: {
+                matchHost: (hostname) => /(^|\.)chatgpt\.com$|(^|\.)openai\.com$/.test(String(hostname || '').toLowerCase()),
+                collectText: (opts, progress) => collectChatGPTTextArchive(opts, progress)
+            },
+            gemini: {
+                matchHost: (hostname) => /(^|\.)gemini\.google\.com$/.test(String(hostname || '').toLowerCase()),
+                collectText: (opts, progress) => collectGeminiTextArchive(opts, progress)
+            }
+        };
+        const detectPlatformByHost = (hostname) =>
+            Object.keys(PLATFORM_HANDLERS).find((k) => PLATFORM_HANDLERS[k].matchHost(hostname)) || 'chatgpt';
+
         const pw = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
         const pageFetch = (pw && pw.fetch ? pw.fetch : window.fetch).bind(pw);
         const pageWindowOpen = pw.open ? pw.open.bind(pw) : window.open.bind(window);
@@ -1726,16 +1908,6 @@
                 } catch (__) {
                     el.textContent = html;
                 }
-            }
-        }
-
-        function addStyles(css) {
-            if (typeof GM_addStyle === 'function') {
-                GM_addStyle(css);
-            } else {
-                const style = document.createElement('style');
-                style.textContent = css;
-                (document.head || document.documentElement).appendChild(style);
             }
         }
 
@@ -1779,26 +1951,18 @@
         }
 
         const savedDockMode = gmGetPref(LS_KEYS.dockMode, 'composer-right');
-        const savedOtherFiles = gmGetPref(LS_KEYS.includeOtherFiles, false);
         const State = {
-            platform: location.hostname.includes('gemini.google.com') ? 'gemini' : 'chatgpt',
+            platform: detectPlatformByHost(location.hostname),
             chatgptAccessToken: null,
             isPanelPinned: false,
             panelInjected: false,
-            includeAssets: savedOtherFiles === true || savedOtherFiles === 'true',
-            includeOtherFiles: savedOtherFiles === true || savedOtherFiles === 'true',
             dockMode: DOCK_MODES.includes(savedDockMode) ? savedDockMode : 'composer-right',
             viewerUrl: gmGetPref(LS_KEYS.viewerUrl, DEFAULT_VIEWER_URL),
-            workspaceType: localStorage.getItem(LS_KEYS.workspaceType) || 'personal',
             workspaceId: localStorage.getItem(LS_KEYS.workspaceId) || '',
             preferredGmMode: readInitialGmMode(),
             preferGmTextBinary: readInitialGmTextBinary(),
             lastKnownUrl: location.href
         };
-        if (State.workspaceType === 'team' && !String(State.workspaceId || '').trim()) {
-            State.workspaceType = 'personal';
-            try { localStorage.setItem(LS_KEYS.workspaceType, 'personal'); } catch (_) {}
-        }
 
         function detectHostTheme() {
             try {
@@ -1864,9 +2028,6 @@
                     .trim()
                     .replace(/^[. ]+|[. ]+$/g, '')
                     .substring(0, 80) || 'unnamed';
-            },
-            blobToBase64(blob) {
-                return blob.arrayBuffer().then((buf) => bytesToBase64(new Uint8Array(buf)));
             },
             downloadBlob(blob, filename) {
                 const url = URL.createObjectURL(blob);
@@ -1936,7 +2097,7 @@
             });
         }
 
-        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null, onFirstStep200 = null) {
+        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null) {
             const TEXT_OVERRIDE = 'text/plain; charset=x-user-defined';
             if (State.preferGmTextBinary || (ctx && ctx.preferGmTextBinary)) {
                 return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal);
@@ -1945,7 +2106,6 @@
                 const rawIsEmptyObj = first.raw && typeof first.raw === 'object' && Object.prototype.toString.call(first.raw) !== '[object ArrayBuffer]' &&
                     !ArrayBuffer.isView(first.raw) && !(typeof first.raw.arrayBuffer === 'function') && Object.keys(first.raw).length === 0;
                 if (first.status === 200 && (first.bytes.byteLength === 0 || rawIsEmptyObj)) {
-                    if (typeof onFirstStep200 === 'function') { try { onFirstStep200(); } catch (_) {} }
                     try {
                         const fallback = await gmRequestOnce(url, {
                             ...baseDetails,
@@ -1964,8 +2124,6 @@
                 return first;
             });
         }
-
-        const GM_HEDGE_DELAY_MS = 1800;
 
         function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null, ctx = null) {
             if (signal && signal.aborted) return Promise.reject(makeAbortError());
@@ -1988,9 +2146,7 @@
             const prefRaw = ctx ? (ctx.preferredGmMode || (ctx.winningStrategy && ctx.winningStrategy.gmMode) || State.preferredGmMode) : State.preferredGmMode;
             const pref = typeof prefRaw === 'string' && byMode[prefRaw] ? prefRaw : '';
             const orderedKeys = pref ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder.slice();
-
-            let urlHost = '';
-            try { urlHost = new URL(url).hostname.toLowerCase(); } catch (_) {}
+            const perAttemptTimeout = timeoutMs === ASSET_TIMEOUT_MS ? 12000 : timeoutMs;
 
             const rememberMode = (modeKey) => {
                 if (modeKey) {
@@ -1999,10 +2155,10 @@
                 }
             };
 
-            const runOneMode = async (attempt, sig, onFirstStep200 = null) => {
+            const runOneMode = async (attempt, sig) => {
                 const details = { headers: attempt.headers, anonymous: false };
                 if (attempt.cookiePartition) details.cookiePartition = attempt.cookiePartition;
-                const res = await gmRequestWithTextFallback(url, details, timeoutMs, sig, ctx, onFirstStep200);
+                const res = await gmRequestWithTextFallback(url, details, perAttemptTimeout, sig, ctx);
                 if (res.status >= 200 && res.status < 300) {
                     if (res.bytes.byteLength === 0) throw new Error('返回空字节');
                     if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) throw new Error('返回 HTML 登录页而非资源数据');
@@ -2011,164 +2167,27 @@
                 throw new Error(`HTTP ${res.status}`);
             };
 
-            const runSequentialAuthModes = async (attempts) => {
+            return (async () => {
+                const attempts = isGoogleCookieHost(url)
+                    ? orderedKeys.map((k) => byMode[k])
+                    : [byMode.default];
                 let lastError = new Error('下载失败');
                 for (const attempt of attempts) {
                     if (signal && signal.aborted) throw makeAbortError();
                     try {
-                        return await runOneMode(attempt, signal);
+                        const res = await runOneMode(attempt, signal);
+                        rememberMode(res.gmMode);
+                        if (ctx) {
+                            ctx.winningStrategy = { hostStrategy: candidateHostStrategy(url), gmMode: res.gmMode, variantKind: candidateVariantKind(url) };
+                        }
+                        return res;
                     } catch (err) {
                         if (signal && signal.aborted) throw makeAbortError();
-                        if (isAbortError(err)) throw err;
                         lastError = err;
-                        const msg = formatErrorMessage(err);
-                        const authRetry = /返回空字节|返回 HTML 登录页|HTTP 401|HTTP 403/.test(msg);
-                        if (!authRetry) break;
                     }
                 }
                 throw lastError;
-            };
-
-            const runHedgedRace = (modeAttempts) => new Promise((resolve, reject) => {
-                if (!modeAttempts.length) { reject(new Error('无可用分区模式')); return; }
-                const localCtrl = new AbortController();
-                let settled = false;
-                let hedgeTimer = null;
-                let nextIdx = 0;
-                let inFlight = 0;
-                let lastError = new Error('下载失败');
-
-                const onOuterAbort = () => {
-                    if (settled) return;
-                    settled = true;
-                    if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
-                    try { localCtrl.abort(); } catch (_) {}
-                    reject(makeAbortError());
-                };
-                if (signal) {
-                    if (signal.aborted) { onOuterAbort(); return; }
-                    signal.addEventListener('abort', onOuterAbort, { once: true });
-                }
-                const cleanupOuter = () => {
-                    if (signal && signal.removeEventListener) signal.removeEventListener('abort', onOuterAbort);
-                };
-                const scheduleHedge = () => {
-                    if (hedgeTimer) clearTimeout(hedgeTimer);
-                    hedgeTimer = null;
-                    if (settled || nextIdx >= modeAttempts.length) return;
-                    hedgeTimer = setTimeout(() => {
-                        hedgeTimer = null;
-                        launchNext();
-                    }, GM_HEDGE_DELAY_MS);
-                };
-                const launchNext = () => {
-                    if (settled || nextIdx >= modeAttempts.length) return;
-                    const attempt = modeAttempts[nextIdx++];
-                    inFlight += 1;
-                    scheduleHedge();
-                    runOneMode(attempt, localCtrl.signal, () => { if (!settled) scheduleHedge(); }).then((res) => {
-                        inFlight -= 1;
-                        if (settled) return;
-                        settled = true;
-                        if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
-                        cleanupOuter();
-                        try { localCtrl.abort(); } catch (_) {}
-                        resolve(res);
-                    }, (err) => {
-                        inFlight -= 1;
-                        if (settled) return;
-                        if (signal && signal.aborted) { onOuterAbort(); return; }
-                        if (!isAbortError(err)) lastError = err;
-                        if (!isAbortError(err) && nextIdx < modeAttempts.length) {
-                            launchNext();
-                        } else if (nextIdx >= modeAttempts.length && inFlight === 0) {
-                            settled = true;
-                            if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
-                            cleanupOuter();
-                            reject(lastError);
-                        }
-                    });
-                };
-                launchNext();
-            });
-
-            if (urlHost === 'lh3.google.com') {
-                return (async () => {
-                    if (pref) {
-                        try {
-                            const res = await runOneMode(byMode[pref], signal);
-                            rememberMode(pref);
-                            return res;
-                        } catch (err) {
-                            if (signal && signal.aborted) throw makeAbortError();
-                            try {
-                                await sleepAbortable(400, signal);
-                            } catch (sleepErr) {
-                                throw (signal && signal.aborted) ? makeAbortError() : sleepErr;
-                            }
-                            try {
-                                const res = await runOneMode(byMode[pref], signal);
-                                rememberMode(pref);
-                                return res;
-                            } catch (retryErr) {
-                                if (signal && signal.aborted) throw makeAbortError();
-                            }
-                            writePreferredGmMode('');
-                            if (ctx && ctx.preferredGmMode === pref) ctx.preferredGmMode = '';
-                            const res = await runHedgedRace(orderedKeys.map((k) => byMode[k]));
-                            rememberMode(res.gmMode);
-                            return res;
-                        }
-                    }
-                    const res = await runHedgedRace(orderedKeys.map((k) => byMode[k]));
-                    rememberMode(res.gmMode);
-                    return res;
-                })();
-            }
-
-            if (urlHost === 'lh3.googleusercontent.com') {
-                const firstAttempt = byMode[pref || orderedKeys[0]] || byMode[baseOrder[0]];
-                return runOneMode(firstAttempt, signal).then((res) => { rememberMode(res.gmMode); return res; });
-            }
-
-            const attempts = isGoogleCookieHost(url)
-                ? orderedKeys.map((k) => byMode[k])
-                : [{ key: 'default', cookiePartition: null, headers: baseHeaders }];
-            return runSequentialAuthModes(attempts).then((res) => { if (isGoogleCookieHost(url)) rememberMode(res.gmMode); return res; });
-        }
-
-        async function processImageElement(imgElement, accessToken = null) {
-            if (!imgElement) return null;
-            const url = imgElement.src;
-            if (!url) return null;
-            try {
-                if (url.startsWith('data:')) {
-                    const [head, b64] = url.split(',');
-                    const m = head.match(/^data:([^;]+);base64$/i);
-                    if (!m || !b64) return null;
-                    const bytes = base64ToBytes(b64);
-                    return { type: 'image', format: m[1], size: bytes.byteLength, data: b64, original_src: url };
-                }
-                let blob;
-                if (url.startsWith('blob:')) {
-                    blob = await fetch(url).then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))));
-                } else {
-                    const headers = {};
-                    if ((url.includes('backend-api') || url.includes('/backend-api/files/')) && accessToken) {
-                        headers['Authorization'] = `Bearer ${accessToken}`;
-                    }
-                    const gmRes = await fetchViaGM(url, headers, 45000);
-                    const gmBytes = toUint8Bytes(gmRes.buffer) || new Uint8Array(0);
-                    const gmMime = resolveMimeType(gmRes.mimeType, gmBytes, url);
-                    return { type: 'image', format: gmMime, size: gmBytes.byteLength, data: bytesToBase64(gmBytes), original_src: url };
-                }
-                const base64Data = await Utils.blobToBase64(blob);
-                const bytes = base64ToBytes(base64Data);
-                const mimeType = resolveMimeType(blob.type, bytes, url);
-                return { type: 'image', format: mimeType, size: bytes.byteLength, data: base64Data, original_src: url };
-            } catch (e) {
-                return null;
-            }
+            })();
         }
 
         const ChatGPTAuth = {
@@ -2199,8 +2218,9 @@
                 const headers = { 'Authorization': `Bearer ${token}` };
                 const deviceId = ChatGPTAuth.getOaiDeviceId();
                 if (deviceId) headers['oai-device-id'] = deviceId;
-                if (State.workspaceType === 'team' && State.workspaceId) {
-                    headers['ChatGPT-Account-Id'] = State.workspaceId;
+                const workspaceId = String(State.workspaceId || '').trim();
+                if (workspaceId) {
+                    headers['ChatGPT-Account-Id'] = workspaceId;
                 }
                 return headers;
             }
@@ -2269,34 +2289,23 @@
 
         async function downloadJobWithFallbacks(job, signal = null, ctx = null, opts = {}) {
             if (ctx && !ctx.preferredGmMode && State.preferredGmMode) ctx.preferredGmMode = State.preferredGmMode;
-            const pureGgCookieJob = isGeminiGgCookiePathUrl(job.url) || isGeminiGgCookiePathUrl(job.rawUrl);
-            const isExcludedGgUsercontent = (u) => {
-                if (!pureGgCookieJob || typeof u !== 'string') return false;
-                try {
-                    const pu = new URL(u);
-                    return pu.hostname.toLowerCase() === 'lh3.googleusercontent.com' && GEMINI_GG_COOKIE_PATH_RE.test(pu.pathname);
-                } catch (_) { return false; }
-            };
             const urls = [];
             for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
-                if (typeof u === 'string' && /^https?:\/\//i.test(u) && !isExcludedGgUsercontent(u) && !urls.includes(u)) urls.push(u);
+                if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
             }
             const useGeminiDualChannel = job.candidateUrls || urls.some(isGeminiAssetHostUrl);
             if (!useGeminiDualChannel) {
-                return downloadUrlToBuffer(job.url, null, ASSET_TIMEOUT_MS, signal);
+                return downloadUrlToBuffer(job.url, null, 12000, signal);
             }
             let orderedUrls = urls;
             const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
             if (isImgJob && (opts.preview || opts.fullRes)) {
                 const mapped = [];
                 for (const u of urls) {
-                    if (isExcludedGgUsercontent(u)) continue;
                     const mu = opts.fullRes ? toLh3FullResUrl(u) : toLh3PreviewUrl(u, 800);
-                    if (mu && !isExcludedGgUsercontent(mu) && !mapped.includes(mu)) mapped.push(mu);
+                    if (mu && !mapped.includes(mu)) mapped.push(mu);
                 }
-                orderedUrls = opts.fullRes
-                    ? mapped
-                    : ((pureGgCookieJob && mapped.length) ? mapped : [...mapped, ...urls.filter((u) => !mapped.includes(u) && !isExcludedGgUsercontent(u))]);
+                orderedUrls = [...mapped, ...urls.filter((u) => !mapped.includes(u))];
             }
             if (ctx && ctx.winningStrategy && (ctx.winningStrategy.hostStrategy || ctx.winningStrategy.variantKind)) {
                 const winHost = ctx.winningStrategy.hostStrategy || '';
@@ -2318,9 +2327,7 @@
                 let candidateHost = '';
                 try { candidateHost = new URL(candidateUrl).hostname.toLowerCase(); } catch (_) {}
                 lastHost = candidateHost || lastHost;
-                const gmTimeoutMs = candidateHost === 'lh3.google.com'
-                    ? 15000
-                    : (candidateHost === 'lh3.googleusercontent.com' ? 6000 : (opts.preview === true ? 6000 : 12000));
+                const gmTimeoutMs = opts.preview === true ? 6000 : 12000;
                 // Channel 1 only for same-origin URLs; cross-origin image hosts go straight to GM.
                 if (isSameOriginResourceUrl(candidateUrl)) {
                     try {
@@ -2379,6 +2386,7 @@
                         fileId: id,
                         filename: info.filename || '',
                         mimeType: info.mimeType || '',
+                        sizeBytes: info.sizeBytes || 0,
                         messageRefs: [],
                         isAssistant: !!info.isAssistant,
                         sandboxPaths: []
@@ -2387,6 +2395,7 @@
                 const entry = filesById.get(id);
                 if (info.filename && !entry.filename) entry.filename = info.filename;
                 if (info.mimeType && !entry.mimeType) entry.mimeType = info.mimeType;
+                if (info.sizeBytes > 0 && !entry.sizeBytes) entry.sizeBytes = info.sizeBytes;
                 for (const r of info.messageRefs || []) uniquePush(entry.messageRefs, r);
                 if (info.isAssistant) entry.isAssistant = true;
                 return entry;
@@ -2421,7 +2430,7 @@
                     } else if (part && typeof part === 'object') {
                         const fileId = extractFileIdFromPointer(part.asset_pointer);
                         if (fileId) {
-                            ensureFile(fileId, { messageRefs: [messageId], isAssistant, originType });
+                            ensureFile(fileId, { messageRefs: [messageId], isAssistant, originType, sizeBytes: extractKnownSizeBytes(part) });
                         }
                     }
                 }
@@ -2434,7 +2443,8 @@
                         filename: att.name || '',
                         mimeType: att.mime_type || '',
                         messageRefs: [messageId],
-                        isAssistant
+                        isAssistant,
+                        sizeBytes: extractKnownSizeBytes(att)
                     });
                 }
 
@@ -2443,7 +2453,7 @@
                     for (const item of aggMessages) {
                         const u = item?.image_url || item?.url;
                         if (typeof u === 'string' && /^https?:\/\//.test(u)) {
-                            directUrls.push({ url: u, filename: filenameFromUrl(u, 'image/png'), originType, messageRefs: [messageId] });
+                            directUrls.push({ url: u, filename: filenameFromUrl(u, 'image/png'), originType, messageRefs: [messageId], sizeBytes: extractKnownSizeBytes(item) });
                         }
                     }
                 }
@@ -2502,193 +2512,6 @@
                 }
             }
             throw new Error(lastErr);
-        }
-
-        async function extractChatGPTDomImages(conversationId, accessToken, assetStore, onProgress) {
-            if (ChatGPTAuth.getCurrentConversationId() !== conversationId) return 0;
-            const groups = document.querySelectorAll('[data-testid^="conversation-turn-"]');
-            const items = [];
-            const seenSrcs = new Set();
-
-            for (const group of groups) {
-                const userContainer = group.querySelector('[data-message-author-role="user"]');
-                const assistantContainer = group.querySelector('[data-message-author-role="assistant"]');
-                const findMessageId = (el) => el?.getAttribute('data-message-id') ||
-                    el?.closest('[data-message-id]')?.getAttribute('data-message-id') ||
-                    group.querySelector('[data-message-id]')?.getAttribute('data-message-id') || '';
-
-                const collectContainerImages = (container, originType) => {
-                    if (!container) return;
-                    const messageId = findMessageId(container);
-                    const imgs = new Set(container.querySelectorAll('img'));
-                    if (originType === 'assistant_generated') {
-                        group.querySelectorAll('[id^="image-"] img, img[src*="estuary/content"], img[alt*="Generated"], img[alt*="generated"], img[alt*="生成"]').forEach((i) => imgs.add(i));
-                    }
-                    for (const img of imgs) {
-                        if (!img.src || img.src.startsWith('data:') || img.src.startsWith('blob:')) {
-                            if (!img.src || seenSrcs.has(img.src)) continue;
-                        }
-                        if (seenSrcs.has(img.src)) continue;
-                        if (originType === 'assistant_generated' && img.closest('[data-message-author-role="user"]')) continue;
-                        seenSrcs.add(img.src);
-                        items.push({ img, messageId, originType });
-                    }
-                };
-
-                collectContainerImages(userContainer, 'user_upload');
-                collectContainerImages(assistantContainer, 'assistant_generated');
-            }
-
-            await mapWithConcurrency(items, CONCURRENCY, async (item) => {
-                const imgData = await processImageElement(item.img, accessToken);
-                if (imgData) {
-                    assetStore.addFromBase64(imgData.data, {
-                        filename: filenameFromUrl(item.original_src || imgData.original_src, imgData.format),
-                        mimeType: imgData.format,
-                        origin: item.originType,
-                        messageRefs: item.messageId ? [item.messageId] : []
-                    });
-                }
-                if (onProgress) onProgress();
-            });
-            return items.length;
-        }
-
-        async function collectChatGPTArchive({ includeAssets, signal = null }, progress) {
-            progress('正在获取 ChatGPT 登录凭证...', 2);
-            const token = await ChatGPTAuth.ensureAccessToken();
-            if (signal && signal.aborted) throw makeAbortError();
-            const conversationId = ChatGPTAuth.getCurrentConversationId();
-            if (!conversationId) throw new Error('当前页面不是具体的 ChatGPT 会话（未找到 /c/{id}），请先打开一段对话');
-            const authHeaders = ChatGPTAuth.buildHeaders(token);
-
-            const resp = await pageFetch(`/backend-api/conversation/${encodeURIComponent(conversationId)}`, {
-                headers: authHeaders,
-                credentials: 'include',
-                signal
-            });
-            if (resp.status === 401 || resp.status === 403) {
-                State.chatgptAccessToken = null;
-                throw new Error(`ChatGPT 鉴权失败 (HTTP ${resp.status})，请刷新页面或检查登录状态后重试`);
-            }
-            if (resp.status === 404) {
-                throw new Error('未找到该会话 (HTTP 404)，请检查当前「个人区 / 团队空间」开关及工作区 ID 设置是否正确');
-            }
-            if (!resp.ok) throw new Error(`获取 ChatGPT 会话失败: HTTP ${resp.status}`);
-            const rawConv = await resp.json();
-            const warnings = [];
-
-            const assetStore = new AssetStore({ warnings });
-            if (includeAssets) {
-                const { fileTasks, sandboxes, directUrls } = collectChatGPTAssetTasks(rawConv);
-                const totalUnits = fileTasks.length + sandboxes.length + directUrls.length;
-                let done = 0;
-                const tick = () => {
-                    done += 1;
-                    progress(`正在下载图片与附件 (${done}/${totalUnits})…`, totalUnits ? Math.round((done / Math.max(1, totalUnits)) * 90) : 95);
-                };
-                if (totalUnits) progress(`正在下载图片与附件 (0/${totalUnits})…`, 10);
-
-                const preferredRef = { value: -1 };
-                await mapWithConcurrency(fileTasks, CONCURRENCY, async (task) => {
-                    try {
-                        const result = await fetchChatGPTFileViaTemplates(task, conversationId, authHeaders, preferredRef, signal);
-                        assetStore.addFromBytes(result.buffer, {
-                            filename: result.filename,
-                            mimeType: result.mimeType,
-                            origin: task.isAssistant ? 'assistant_generated' : 'user_upload',
-                            messageRefs: task.messageRefs
-                        });
-                    } catch (err) {
-                        if (isAbortError(err) || (signal && signal.aborted)) return;
-                        assetStore.addFailed({
-                            filename: task.filename || `file_${task.fileId}`,
-                            mimeType: task.mimeType,
-                            origin: task.isAssistant ? 'assistant_generated' : 'user_upload',
-                            messageRefs: task.messageRefs,
-                            error: formatErrorMessage(err)
-                        });
-                    }
-                    if (!(signal && signal.aborted)) tick();
-                }, signal);
-
-                await mapWithConcurrency(sandboxes, CONCURRENCY, async (task) => {
-                    try {
-                        const url = `/backend-api/conversation/${encodeURIComponent(conversationId)}/interpreter/download?message_id=${encodeURIComponent(task.messageId)}&sandbox_path=${encodeURIComponent(task.sandboxPath)}`;
-                        const metaResp = await pageFetch(url, { headers: authHeaders, credentials: 'include', signal });
-                        if (!metaResp.ok) throw new Error(`HTTP ${metaResp.status}`);
-                        const meta = await metaResp.json();
-                        if (!meta?.download_url) throw new Error('Missing download_url');
-                        const downloaded = await downloadUrlToBuffer(meta.download_url, authHeaders, ASSET_TIMEOUT_MS, signal);
-                        assetStore.addFromBytes(downloaded.buffer, {
-                            filename: task.filename,
-                            mimeType: downloaded.mimeType || meta.mime_type || '',
-                            origin: task.originType,
-                            messageRefs: [task.messageId]
-                        });
-                    } catch (err) {
-                        if (isAbortError(err) || (signal && signal.aborted)) return;
-                        assetStore.addFailed({
-                            filename: task.filename,
-                            origin: task.originType,
-                            messageRefs: [task.messageId],
-                            error: formatErrorMessage(err)
-                        });
-                    }
-                    if (!(signal && signal.aborted)) tick();
-                }, signal);
-
-                await mapWithConcurrency(directUrls, CONCURRENCY, async (task) => {
-                    try {
-                        const downloaded = await downloadUrlToBuffer(task.url, null, ASSET_TIMEOUT_MS, signal);
-                        assetStore.addFromBytes(downloaded.buffer, {
-                            filename: task.filename,
-                            mimeType: downloaded.mimeType || '',
-                            origin: task.originType,
-                            messageRefs: task.messageRefs
-                        });
-                    } catch (err) {
-                        if (isAbortError(err) || (signal && signal.aborted)) return;
-                        assetStore.addFailed({
-                            filename: task.filename,
-                            origin: task.originType,
-                            messageRefs: task.messageRefs,
-                            error: formatErrorMessage(err)
-                        });
-                    }
-                    if (!(signal && signal.aborted)) tick();
-                }, signal);
-
-                if (signal && signal.aborted) throw makeAbortError();
-                progress('正在补充当前页面 DOM 中的图片...', 94);
-                try {
-                    await extractChatGPTDomImages(conversationId, token, assetStore, () => {});
-                } catch (err) {
-                    warnings.push(`DOM 图片补充采集异常: ${formatErrorMessage(err)}`);
-                }
-            }
-
-            return {
-                archive_format: 'conversation-archive',
-                schema_version: '1.0',
-                metadata: {
-                    platform: 'chatgpt',
-                    mode: 'chat',
-                    conversation_id: conversationId,
-                    title: (typeof rawConv.title === 'string' && rawConv.title.trim()) || 'ChatGPT Conversation',
-                    source_url: `${location.origin}${location.pathname}`,
-                    exported_at: new Date().toISOString(),
-                    warnings
-                },
-                raw_snapshot: {
-                    endpoint: 'chatgpt-backend-api',
-                    pages_fetched: 1,
-                    payload: rawConv
-                },
-                realtime_patches: [],
-                assets: assetStore.assets,
-                highlights: extractVoyagerDomHighlights('chatgpt')
-            };
         }
 
         // ----- Gemini network & archive -----
@@ -2869,53 +2692,8 @@
             };
         }
 
-        async function collectGeminiArchive({ includeAssets, signal = null }, progress) {
-            const { rawPages, warnings, loc, allTurnsOldestFirst } = await fetchGeminiRawPages({ signal }, progress);
-            const assetStore = new AssetStore({ warnings });
-            if (includeAssets) {
-                const planned = planGeminiAssetJobs(allTurnsOldestFirst, true, location.origin, warnings);
-                const jobs = planned.jobs;
-                attachGeminiCandidateUrls(planned.allJobs, {
-                    originBase: location.origin,
-                    accountPrefix: loc.accountPrefix,
-                    domHints: collectGeminiDomImageHints(document)
-                });
-                let done = 0;
-                const dlCtx = {};
-                progress(`正在下载图片与附件 (0/${jobs.length})…`, 50);
-                await mapWithConcurrency(prioritizeTwoStageJobs(jobs), CONCURRENCY, async (job) => {
-                    try {
-                        const downloaded = await downloadJobWithFallbacks(job, signal, dlCtx);
-                        assetStore.addFromBytes(downloaded.buffer, {
-                            filename: job.filename,
-                            mimeType: downloaded.mimeType || job.mime,
-                            origin: job.origin,
-                            url: job.url,
-                            messageRefs: job.messageRefs
-                        });
-                    } catch (err) {
-                        if (isAbortError(err) || (signal && signal.aborted)) return;
-                        assetStore.addFailed({
-                            filename: job.filename,
-                            mimeType: job.mime,
-                            origin: job.origin,
-                            url: job.url,
-                            messageRefs: job.messageRefs,
-                            error: formatErrorMessage(err)
-                        });
-                    }
-                    if (!(signal && signal.aborted)) {
-                        done += 1;
-                        progress(`正在下载图片与附件 (${done}/${jobs.length})…`, jobs.length ? Math.round(50 + (done / jobs.length) * 48) : 95);
-                    }
-                }, signal);
-                if (signal && signal.aborted) throw makeAbortError();
-            }
-            return buildGeminiArchiveObject(rawPages, allTurnsOldestFirst, loc, warnings, assetStore.assets);
-        }
-
-        async function collectGeminiTextArchive({ assetMode, includeAssets, signal = null } = {}, progress = () => {}) {
-            const mode = resolveAssetMode({ assetMode, includeAssets }, 'all');
+        async function collectGeminiTextArchive({ assetMode, signal = null } = {}, progress = () => {}) {
+            const mode = resolveAssetMode({ assetMode }, 'images');
             const { rawPages, warnings, loc, allTurnsOldestFirst } = await fetchGeminiRawPages({ signal }, progress);
             const planned = planGeminiAssetJobs(allTurnsOldestFirst, mode, location.origin, warnings);
             attachGeminiCandidateUrls(planned.allJobs, {
@@ -2932,15 +2710,15 @@
             const { fileTasks, sandboxes, directUrls } = collectChatGPTAssetTasks(rawConv);
             const rawJobs = [
                 ...fileTasks.map((task) => ({
-                    kind: 'file', task, filename: task.filename || `file_${task.fileId}`, mime: task.mimeType || '',
+                    kind: 'file', task, filename: task.filename || `file_${task.fileId}`, mime: task.mimeType || '', sizeBytes: task.sizeBytes || 0,
                     origin: task.isAssistant ? 'assistant_generated' : 'user_upload', messageRefs: task.messageRefs || [], url: ''
                 })),
                 ...sandboxes.map((task) => ({
-                    kind: 'sandbox', task, filename: task.filename || 'file', mime: '',
+                    kind: 'sandbox', task, filename: task.filename || 'file', mime: '', sizeBytes: task.sizeBytes || 0,
                     origin: task.originType || 'assistant_generated', messageRefs: [task.messageId], url: ''
                 })),
                 ...directUrls.map((task) => ({
-                    kind: 'url', task, url: task.url, filename: task.filename || 'attachment', mime: task.mimeType || '',
+                    kind: 'url', task, url: task.url, filename: task.filename || 'attachment', mime: task.mimeType || '', sizeBytes: task.sizeBytes || 0,
                     origin: task.originType || 'assistant_generated', messageRefs: task.messageRefs || []
                 }))
             ];
@@ -2976,7 +2754,7 @@
             const jobs = [];
             const pendingAssets = {};
             for (const job of allJobs) {
-                const runThis = mode === 'all' || (mode === 'images' && job.isImage);
+                const runThis = mode === 'all' || (mode === 'images' && (job.isImage || isAutoFetchTextJob(job)));
                 if (runThis) {
                     jobs.push(job);
                     pendingAssets[job.assetId] = buildPendingAssetRecord(job);
@@ -2987,7 +2765,7 @@
             return { allJobs, jobs, pendingAssets };
         }
 
-        async function collectChatGPTTextArchive({ assetMode, includeAssets, signal = null } = {}, progress = () => {}) {
+        async function collectChatGPTTextArchive({ assetMode, signal = null } = {}, progress = () => {}) {
             progress('正在获取 ChatGPT 登录凭证...', 2);
             const token = await ChatGPTAuth.ensureAccessToken();
             if (signal && signal.aborted) throw makeAbortError();
@@ -3006,7 +2784,7 @@
             if (!resp.ok) throw new Error(`获取 ChatGPT 会话失败: HTTP ${resp.status}`);
             const rawConv = await resp.json();
             const warnings = [];
-            const mode = resolveAssetMode({ assetMode, includeAssets }, 'all');
+            const mode = resolveAssetMode({ assetMode }, 'images');
             const planned = buildChatGPTAssetPlan(rawConv, mode);
             const { jobs, pendingAssets } = planned;
             progress('会话文字数据已读取', 50);
@@ -3047,12 +2825,67 @@
             return (job && job.rawUrl) || (Array.isArray(job?.candidateUrls) ? job.candidateUrls[0] : '') || u || '';
         }
 
+        function parseDataUrlBytes(dataUrl) {
+            const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/i.exec(String(dataUrl || ''));
+            if (!m) return null;
+            const mime = m[1] || 'image/png';
+            try {
+                if (m[2]) {
+                    const bin = atob(m[3].replace(/\s+/g, ''));
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    return { buffer: bytes.buffer, mimeType: mime };
+                }
+                const bytes = new TextEncoder().encode(decodeURIComponent(m[3]));
+                return { buffer: bytes.buffer, mimeType: mime };
+            } catch (_) { return null; }
+        }
+
+        async function readLoadedDomImageBytes(job) {
+            const hint = job && job.domImgHint;
+            const img = hint && hint.img;
+            if (!img || !(img.complete && img.naturalWidth > 0)) return null;
+            const src = img.currentSrc || img.src || hint.url || '';
+            try {
+                if (src.startsWith('data:')) return parseDataUrlBytes(src);
+                if (src.startsWith('blob:')) {
+                    try {
+                        if (new URL(src).origin !== location.origin) return null;
+                    } catch (_) { return null; }
+                    const resp = await fetch(src);
+                    if (!resp.ok) return null;
+                    const buffer = await resp.arrayBuffer();
+                    return buffer.byteLength ? { buffer, mimeType: resp.headers.get('content-type') || 'image/png' } : null;
+                }
+            } catch (_) {}
+            try {
+                const canvas = document.createElement('canvas');
+                canvas.width = img.naturalWidth;
+                canvas.height = img.naturalHeight;
+                const c2d = canvas.getContext('2d');
+                if (!c2d) return null;
+                c2d.drawImage(img, 0, 0);
+                return parseDataUrlBytes(canvas.toDataURL('image/png'));
+            } catch (_) {
+                return null;
+            }
+        }
+
         async function runTwoStageAssetJob(job, ctx, signal, opts = {}) {
             const commonMeta = { filename: job.filename, mimeType: job.mime, origin: job.origin, messageRefs: job.messageRefs };
+            const skippedWithSize = (byteLength, extraMeta = {}) => {
+                const rec = buildSkippedAssetRecord(job);
+                rec.size = byteLength || 0;
+                if (extraMeta.url && !rec.remote_url) rec.remote_url = extraMeta.url;
+                return rec;
+            };
             try {
                 if (job.kind === 'file') {
                     const preferredRef = ctx.preferredRef || (ctx.preferredRef = { value: -1 });
                     const result = await fetchChatGPTFileViaTemplates(job.task, ctx.conversationId, ctx.authHeaders, preferredRef, signal);
+                    if (isOversizeTextPayload(result.buffer && result.buffer.byteLength, job, result.mimeType)) {
+                        return skippedWithSize(result.buffer.byteLength);
+                    }
                     return buildEmbeddedAssetRecord(result.buffer, {
                         ...commonMeta, filename: result.filename || job.filename, mimeType: result.mimeType || job.mime, url: job.url || ''
                     });
@@ -3064,12 +2897,28 @@
                     const meta = await metaResp.json();
                     if (!meta?.download_url) throw new Error('Missing download_url');
                     job.url = meta.download_url;
-                    const downloaded = await downloadUrlToBuffer(meta.download_url, ctx.authHeaders, ASSET_TIMEOUT_MS, signal);
+                    const downloaded = await downloadUrlToBuffer(meta.download_url, ctx.authHeaders, 12000, signal);
+                    if (isOversizeTextPayload(downloaded.buffer && downloaded.buffer.byteLength, job, downloaded.mimeType || meta.mime_type)) {
+                        return skippedWithSize(downloaded.buffer.byteLength, { url: meta.download_url });
+                    }
                     return buildEmbeddedAssetRecord(downloaded.buffer, {
                         ...commonMeta, mimeType: downloaded.mimeType || meta.mime_type || '', url: meta.download_url
                     });
                 }
                 const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
+                if (isImgJob && !opts.fullRes) {
+                    const domRes = await readLoadedDomImageBytes(job);
+                    if (domRes && domRes.buffer && domRes.buffer.byteLength > 0) {
+                        const domUrl = preferredGeminiRemoteUrl(job) || job.url || '';
+                        return opts.binaryTransport
+                            ? buildBinaryEmbeddedRecord(domRes.buffer, {
+                                ...commonMeta, mimeType: domRes.mimeType || commonMeta.mimeType, url: domUrl, quality: 'preview'
+                            })
+                            : buildEmbeddedAssetRecord(domRes.buffer, {
+                                ...commonMeta, mimeType: domRes.mimeType || commonMeta.mimeType, url: domUrl
+                            });
+                    }
+                }
                 if (opts.binaryTransport && isImgJob) {
                     const isFull = Boolean(opts.fullRes);
                     const downloaded = await downloadJobWithFallbacks(job, signal, ctx, { preview: !isFull, fullRes: isFull });
@@ -3079,37 +2928,14 @@
                     });
                 }
                 const downloaded = await downloadJobWithFallbacks(job, signal, ctx, opts);
+                if (isOversizeTextPayload(downloaded.buffer && downloaded.buffer.byteLength, job, downloaded.mimeType)) {
+                    return skippedWithSize(downloaded.buffer.byteLength);
+                }
                 return buildEmbeddedAssetRecord(downloaded.buffer, { ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: job.url });
             } catch (err) {
                 if (isAbortError(err) || (signal && signal.aborted)) return null;
                 return buildFailedAssetRecord({ ...commonMeta, url: job.url || '', error: formatErrorMessage(err) });
             }
-        }
-
-        async function buildCurrentArchive({ assetMode, includeAssets, signal = null } = {}, progress = () => {}) {
-            const mode = resolveAssetMode({ assetMode, includeAssets }, State.includeOtherFiles ? 'all' : 'images');
-            progress('开始读取会话数据...', 1);
-            const res = State.platform === 'gemini'
-                ? await collectGeminiTextArchive({ assetMode: mode, signal }, progress)
-                : await collectChatGPTTextArchive({ assetMode: mode, signal }, progress);
-            if (signal && signal.aborted) throw makeAbortError();
-            const jobs = prioritizeTwoStageJobs(res.jobs || []);
-            if (jobs.length) {
-                let done = 0;
-                const jobCtx = res.ctx || (res.ctx = {});
-                progress(`正在下载对话附件 (0/${jobs.length})…`, 55);
-                await mapWithConcurrency(jobs, CONCURRENCY, async (job) => {
-                    const record = await runTwoStageAssetJob(job, jobCtx, signal);
-                    if (record) res.archive.assets[job.assetId] = record;
-                    if (!(signal && signal.aborted)) {
-                        done += 1;
-                        progress(`正在下载对话附件 (${done}/${jobs.length})…`, jobs.length ? Math.round(55 + (done / jobs.length) * 43) : 98);
-                    }
-                }, signal);
-            }
-            if (signal && signal.aborted) throw makeAbortError();
-            progress('归档数据已生成', 100);
-            return res.archive;
         }
 
         // ----- Docked edge bookmark ear UI (hover slide-out, pin on click) -----
@@ -3151,18 +2977,6 @@
                 transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1), background 160ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 160ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 160ms cubic-bezier(0.2, 0.8, 0.2, 1), color 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
             }
             #chat-archive-toggle svg { opacity: 0.52; transition: opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-            :host([data-dock-mode="screen-right"]) #chat-archive-toggle {
-                border-radius: 16px 0 0 16px; border-right: none; transform: translateX(10px);
-                background: rgba(255, 255, 255, 0.86); border-color: rgba(0, 0, 0, 0.10);
-            }
-            :host(.ca-dark[data-dock-mode="screen-right"]) #chat-archive-toggle {
-                background: rgba(40, 42, 48, 0.88); border-color: rgba(255, 255, 255, 0.10);
-            }
-            :host([data-dock-mode="screen-right"]:hover) #chat-archive-toggle,
-            :host([data-dock-mode="screen-right"].chat-archive-open) #chat-archive-toggle {
-                transform: translateX(0); opacity: 1; background: var(--ca-panel);
-                border-color: var(--ca-border); color: var(--ca-accent); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
-            }
             :host(:hover) #chat-archive-toggle,
             :host(.chat-archive-open) #chat-archive-toggle,
             :host(.ca-collecting) #chat-archive-toggle {
@@ -3171,11 +2985,8 @@
             }
             :host(:hover) #chat-archive-toggle svg,
             :host(.chat-archive-open) #chat-archive-toggle svg,
-            :host(.ca-collecting) #chat-archive-toggle svg,
-            :host([data-dock-mode="screen-right"]:hover) #chat-archive-toggle svg,
-            :host([data-dock-mode="screen-right"].chat-archive-open) #chat-archive-toggle svg { opacity: 1; }
+            :host(.ca-collecting) #chat-archive-toggle svg { opacity: 1; }
             #chat-archive-toggle:active { transform: scale(0.95); }
-            :host([data-dock-mode="screen-right"]) #chat-archive-toggle:active { transform: translateX(0) scale(0.95); }
             :host(.ca-collecting) #chat-archive-toggle::after {
                 content: ''; position: absolute; inset: 2px; border-radius: 50%;
                 border: 1.5px solid transparent; border-top-color: var(--ca-ear-fg);
@@ -3187,7 +2998,7 @@
                 background: transparent; pointer-events: auto;
             }
             #chat-archive-panel {
-                display: none; position: absolute; width: 212px;
+                display: none; position: absolute; width: 232px;
                 max-height: calc(100vh - 20px); overflow-y: auto;
                 background: var(--ca-panel); color: var(--ca-text);
                 border: 1px solid var(--ca-border); border-radius: 10px; padding: 6px 8px;
@@ -3217,8 +3028,6 @@
                 height: 28px; padding: 0 8px; border: 1px solid var(--ca-border); border-radius: 6px;
                 background: var(--ca-sub-bg); color: var(--ca-text); font-size: 11.5px; font-weight: 500; cursor: pointer; flex-shrink: 0;
             }
-            .ca-inline-toggle { flex: 1; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ca-text); cursor: pointer; white-space: nowrap; user-select: none; }
-            .ca-inline-toggle input { width: 13px; height: 13px; margin: 0; flex-shrink: 0; }
             .ca-icon-btn {
                 width: 28px; height: 28px; flex: 0 0 28px; padding: 0;
                 display: inline-flex; align-items: center; justify-content: center;
@@ -3226,9 +3035,15 @@
                 background: transparent; color: var(--ca-muted); cursor: pointer;
             }
             .ca-icon-btn:hover, .ca-icon-btn.active { color: var(--ca-text); background: var(--ca-sub-bg); }
+            .ca-tool-btn:disabled { opacity: 0.55; cursor: wait; }
+            .ca-row-md .ca-tool-btn, .ca-row-archive .ca-tool-btn { flex: 1; min-width: 0; padding: 0 5px; font-size: 11px; font-weight: 500; overflow: hidden; white-space: nowrap; }
+            .ca-tool-btn svg { flex: 0 0 auto; }
             .ca-btn-cancel { width: 100%; height: 24px; margin-top: 4px; font-size: 11px; background: var(--ca-error-bg); color: var(--ca-error-text); }
+            .ca-btn-view-now { width: 100%; height: 23px; margin-top: 4px; font-size: 11px; font-weight: 500; border: 1px solid var(--ca-accent); border-radius: 5px; background: transparent; color: var(--ca-accent); cursor: pointer; }
+            .ca-btn-view-now:hover { background: var(--ca-sub-bg); }
             .ca-status-wrap { margin-top: 6px; }
             .ca-status { font-size: 11px; color: var(--ca-muted); background: var(--ca-status-bg); border-radius: 5px; padding: 5px 6px; line-height: 1.4; word-break: break-word; }
+            .ca-status.ca-ready-link { color: var(--ca-accent); cursor: pointer; }
             .ca-status.ca-error { color: var(--ca-error-text); background: var(--ca-error-bg); }
             .ca-progress-track { height: 3px; background: var(--ca-border); border-radius: 3px; margin-top: 4px; overflow: hidden; }
             .ca-progress-bar { height: 100%; width: 0%; background: var(--ca-accent); transition: width 0.2s ease; }
@@ -3248,13 +3063,13 @@
         let activeShadowRoot = null;
         let collectAbortCtrl = null;
         let activeTwoStage = null;
-        let pendingReadyArchive = null;
-        let pendingReadyFilename = '';
+        let activePreviewSession = null;
+        let readySessionAction = null;
+        let activeGmSessionStop = null;
         let hostThemeObserver = null;
         let dockResizeObserver = null;
         let dockObservedTargets = [];
         let dockRafId = 0;
-        let hoverOpenTimer = null;
         let hoverCloseTimer = null;
         let hostPointerInside = false;
         let statusHideTimer = null;
@@ -3262,7 +3077,6 @@
         let lastStatusIsError = false;
 
         function clearUiTimers() {
-            if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
             if (hoverCloseTimer) { clearTimeout(hoverCloseTimer); hoverCloseTimer = null; }
             if (statusHideTimer) { clearTimeout(statusHideTimer); statusHideTimer = null; }
             if (dockRafId) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(dockRafId); else clearTimeout(dockRafId); dockRafId = 0; }
@@ -3272,7 +3086,7 @@
             if (!activeHost || !activeHost.isConnected || !document.body) return;
             const vw = window.innerWidth || 1280;
             const vh = window.innerHeight || 800;
-            const anchor = State.dockMode === 'screen-right' ? null : findVisibleComposerAnchor(document, State.platform);
+            const anchor = findVisibleComposerAnchor(document, State.platform);
             const layout = computeDockLayout({
                 dockMode: State.dockMode,
                 anchor,
@@ -3280,6 +3094,11 @@
                 leftLimit: anchor ? anchor.leftLimit : 0,
                 vw, vh
             });
+            if (!layout) {
+                activeHost.style.display = 'none';
+                return;
+            }
+            activeHost.style.display = 'block';
             activeHost.dataset.dockMode = layout.effectiveMode;
             activeHost.dataset.dockRadius = layout.radiusSide;
             activeHost.style.left = layout.left + 'px';
@@ -3312,13 +3131,12 @@
             if (opts.pinned === true) State.isPanelPinned = true;
             else if (opts.pinned === false) State.isPanelPinned = false;
             activeHost.classList.toggle('chat-archive-open', next);
-            if (!next && hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
             if (next) refreshDockPosition();
         }
 
         function canAutoClosePanel() {
             if (State.isPanelPinned) return false;
-            if (collectAbortCtrl || pendingReadyArchive) return false;
+            if (collectAbortCtrl) return false;
             const adv = activeShadowRoot && activeShadowRoot.querySelector('[data-role="advanced-details"]');
             if (adv && adv.open) return false;
             const ae = activeShadowRoot && activeShadowRoot.activeElement;
@@ -3330,7 +3148,9 @@
             if (!activeShadowRoot) return;
             const wrap = activeShadowRoot.querySelector('.ca-status-wrap');
             if (!wrap) return;
-            const show = Boolean(collectAbortCtrl) || Boolean(pendingReadyArchive) || lastStatusIsError || Date.now() < statusVisibleUntil;
+            const viewBtn = wrap.querySelector('[data-role="view-now"]');
+            if (viewBtn) viewBtn.hidden = !readySessionAction;
+            const show = Boolean(collectAbortCtrl) || Boolean(readySessionAction) || lastStatusIsError || Date.now() < statusVisibleUntil;
             wrap.hidden = !show;
         }
 
@@ -3344,6 +3164,7 @@
             if (st) {
                 st.textContent = text;
                 st.classList.toggle('ca-error', Boolean(isError));
+                st.classList.toggle('ca-ready-link', Boolean(readySessionAction) && !isError);
             }
             if (bar && Number.isFinite(percent)) bar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
             if (statusHideTimer) clearTimeout(statusHideTimer);
@@ -3358,39 +3179,37 @@
         function syncCollectButtons() {
             if (!activeShadowRoot || !activeHost) return;
             const previewBtn = activeShadowRoot.querySelector('[data-role="preview"]');
-            const previewTextBtn = activeShadowRoot.querySelector('[data-role="preview-text-only"]');
-            const downloadBtn = activeShadowRoot.querySelector('[data-role="download"]');
             const cancelBtn = activeShadowRoot.querySelector('[data-role="cancel"]');
-            if (!previewBtn || !downloadBtn || !cancelBtn) return;
-
+            if (!previewBtn || !cancelBtn) return;
+            const actionBtns = activeShadowRoot.querySelectorAll('[data-role="preview"], [data-role="md-text"], [data-role="md-images"], [data-role="download-zip"], [data-role="download-json"]');
             const busy = Boolean(collectAbortCtrl);
             activeHost.classList.toggle('ca-collecting', busy);
-            const setLabel = (txt) => {
-                const lbl = previewBtn.querySelector('.ca-btn-label');
-                if (lbl) lbl.textContent = txt; else previewBtn.textContent = txt;
-            };
-            if (busy) {
-                previewBtn.disabled = true;
-                downloadBtn.disabled = true;
-                if (previewTextBtn) { previewTextBtn.hidden = false; previewTextBtn.disabled = true; }
-                setLabel('正在采集…');
-                previewBtn.classList.remove('ca-ready-btn');
-                cancelBtn.hidden = false;
-                updateStatusWrapVisibility();
-                return;
-            }
-            previewBtn.disabled = false;
-            downloadBtn.disabled = false;
-            cancelBtn.hidden = true;
-            if (previewTextBtn) { previewTextBtn.hidden = Boolean(pendingReadyArchive); previewTextBtn.disabled = Boolean(pendingReadyArchive); }
-            if (pendingReadyArchive) {
-                setLabel('打开工作台查看');
-                previewBtn.classList.add('ca-ready-btn');
-            } else {
-                setLabel('预览对话');
-                previewBtn.classList.remove('ca-ready-btn');
-            }
+            const lbl = previewBtn.querySelector('.ca-btn-label');
+            for (const b of actionBtns) b.disabled = busy;
+            if (lbl) lbl.textContent = busy ? '后台准备中…' : '在工作台打开';
+            cancelBtn.hidden = !busy;
             updateStatusWrapVisibility();
+        }
+
+        const READY_TITLE_PREFIX = '【工作台已就绪】';
+        let readyTitleHookBound = false;
+        function clearReadyTitlePrefix() {
+            if (String(document.title || '').startsWith(READY_TITLE_PREFIX)) {
+                document.title = document.title.slice(READY_TITLE_PREFIX.length);
+            }
+        }
+        function showReadyTitlePrefix() {
+            clearReadyTitlePrefix();
+            document.title = READY_TITLE_PREFIX + document.title;
+            if (!readyTitleHookBound) {
+                readyTitleHookBound = true;
+                const onReturn = () => {
+                    if (document.visibilityState === 'visible' && document.hasFocus()) clearReadyTitlePrefix();
+                };
+                window.addEventListener('focus', onReturn);
+                document.addEventListener('visibilitychange', onReturn);
+                document.addEventListener('pointerdown', () => clearReadyTitlePrefix(), true);
+            }
         }
 
         function resolveViewerTarget() {
@@ -3402,69 +3221,6 @@
             } catch (_) {
                 return { error: '工作台地址 URL 格式无效，请检查输入' };
             }
-        }
-
-        function pushArchiveToViewer(viewerWin, archive, filename, targetOrigin, extra = {}) {
-            const openerWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-            return new Promise((resolve) => {
-                const nonce = Math.random().toString(36).slice(2);
-                const lang = (navigator.language || 'zh-CN').toLowerCase().startsWith('zh') ? 'zh' : 'en';
-                const theme = detectHostTheme();
-                let settled = false;
-
-                const cleanup = () => {
-                    if (pollTimer) clearInterval(pollTimer);
-                    clearTimeout(timeoutTimer);
-                    openerWin.removeEventListener('message', onMessage);
-                };
-                const finish = (ok, msg, isErr) => {
-                    if (settled) return;
-                    settled = true;
-                    cleanup();
-                    setPanelStatus(msg, isErr, ok ? 100 : undefined);
-                    resolve(ok);
-                };
-                const sendData = () => {
-                    try {
-                        viewerWin.postMessage({
-                            type: 'LOOMINARY_LOAD_DATA',
-                            nonce,
-                            ...(extra.sessionId ? { sessionId: extra.sessionId } : {}),
-                            data: {
-                                content: archive, filename, lang, theme,
-                                ...(extra.sessionId ? { sessionId: extra.sessionId } : {}),
-                                ...(extra.deferredAssets ? { deferredAssets: true, assetTotal: extra.assetTotal || 0 } : {})
-                            }
-                        }, targetOrigin);
-                    } catch (_) {}
-                };
-                const onMessage = (event) => {
-                    if (settled) return;
-                    if (event.source !== viewerWin || event.origin !== targetOrigin) return;
-                    if (event.data?.type === 'LOOMINARY_VIEWER_READY') {
-                        try { viewerWin.postMessage({ type: 'LOOMINARY_HANDSHAKE', nonce }, targetOrigin); } catch (_) {}
-                        return;
-                    }
-                    if (event.data?.type !== 'LOOMINARY_READY') return;
-                    if (event.data.nonce !== undefined && event.data.nonce !== nonce) return;
-                    settled = true;
-                    cleanup();
-                    sendData();
-                    setPanelStatus('已发送到工作台', false, 100);
-                    resolve(true);
-                };
-                const pollTimer = setInterval(() => {
-                    if (settled) return;
-                    if (viewerWin.closed) { finish(false, '工作台标签页已被关闭', true); return; }
-                    try { viewerWin.postMessage({ type: 'LOOMINARY_HANDSHAKE', nonce }, targetOrigin); } catch (_) {}
-                }, 400);
-                const timeoutTimer = setTimeout(() => {
-                    finish(false, '工作台握手超时（20 秒）：请确认工作台已正常加载，或改用「下载 JSON」手动导入', true);
-                }, 20000);
-
-                openerWin.addEventListener('message', onMessage);
-                try { viewerWin.postMessage({ type: 'LOOMINARY_HANDSHAKE', nonce }, targetOrigin); } catch (_) {}
-            });
         }
 
         function makeDefaultFilename(archive) {
@@ -3487,6 +3243,7 @@
             if (!assetCtx.preferredGmMode && State.preferredGmMode) assetCtx.preferredGmMode = State.preferredGmMode;
             if (!assetCtx.preferGmTextBinary && State.preferGmTextBinary) assetCtx.preferGmTextBinary = true;
             const ctrl = opts.ctrl || { signal: null };
+            const silentStatus = opts.silentStatus === true;
             const streamStartMs = Date.now();
             const total = jobs.length;
             let done = 0, okCount = 0, failCount = 0;
@@ -3519,10 +3276,19 @@
                 const orderedJobs = prioritizeTwoStageJobs(jobs);
                 const qState = { arr: orderedJobs.slice(), idx: 0 };
                 const processJob = async (job) => {
-                    const record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { binaryTransport });
+                    const isImg = Boolean(job && (job.isImage || isImageAssetJob(job)));
+                    const getFullSet = () => (activeTwoStage && activeTwoStage.sessionId === sessionId ? activeTwoStage.fullQualityAssetIds : null);
+                    const fullBefore = getFullSet();
+                    const wantFull = Boolean(isImg && fullBefore && fullBefore.has(job.assetId));
+                    let record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, wantFull ? { binaryTransport, fullRes: true } : { binaryTransport });
+                    const fullAfter = getFullSet();
+                    if (record && !wantFull && isImg && fullAfter && fullAfter.has(job.assetId)) {
+                        record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { binaryTransport, fullRes: true }) || record;
+                    }
                     if ((ctrl.signal && ctrl.signal.aborted) || !record) return;
                     archive.assets[job.assetId] = record;
-                    if (record.status === 'embedded') okCount += 1; else failCount += 1;
+                    if (record.status === 'embedded') okCount += 1;
+                    else if (record.status !== 'skipped') failCount += 1;
                     done += 1;
                     enqueueUpdate(job.assetId, record, Boolean(job.isImage || isImageAssetJob(job)));
                     onProgress(done, total);
@@ -3537,8 +3303,7 @@
                 }
 
                 const imageCount = qState.arr.reduce((n, j) => n + (j && (j.isImage || isImageAssetJob(j)) ? 1 : 0), 0);
-                const hasKnownGmMode = Boolean(assetCtx.winningStrategy || assetCtx.preferredGmMode || State.preferredGmMode);
-                if (!hasKnownGmMode && imageCount > 1) {
+                if (!assetCtx.winningStrategy && imageCount > 0) {
                     const probePos = qState.arr.findIndex((j) => j && (j.isImage || isImageAssetJob(j)));
                     if (probePos >= qState.idx && probePos >= 0) {
                         const probeJob = qState.arr.splice(probePos, 1)[0];
@@ -3557,7 +3322,7 @@
 
                 flushQueue();
                 if (ctrl.signal && ctrl.signal.aborted) {
-                    setPanelStatus(`已取消剩余附件下载（正文保留，已同步 ${done}/${total}）`, false, 0);
+                    if (!silentStatus) setPanelStatus(`已取消剩余附件下载（正文保留，已同步 ${done}/${total}）`, false, 0);
                     return { done, okCount, failCount, aborted: true };
                 }
                 sendMsg({
@@ -3575,199 +3340,294 @@
                         }
                     }
                 }, null);
-                setPanelStatus(`全部完成：正文与 ${okCount}/${total} 项附件已同步${failCount ? `（${failCount} 项失败，已保留原链接回退）` : ''}`, false, 100);
+                if (!silentStatus) setPanelStatus(`全部完成：正文与 ${okCount}/${total} 项附件已同步${failCount ? `（${failCount} 项失败，已保留原链接回退）` : ''}`, false, 100);
                 return { done, okCount, failCount, aborted: false };
             } finally {
                 if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
             }
         }
 
-        function onPreviewClicked(opts = {}) {
-            if (collectAbortCtrl) return;
-            const assetMode = opts.assetMode || (typeof opts.forceIncludeAssets === 'boolean' ? (opts.forceIncludeAssets ? 'all' : 'none') : (State.includeOtherFiles ? 'all' : 'images'));
+        function onPreviewClicked() {
+            if (collectAbortCtrl) { setPanelOpen(true); return; }
+            unlockSharedAudioContext();
             const target = resolveViewerTarget();
             if (target.error) { setPanelStatus(target.error, true); return; }
-            const openerWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-            if (pendingReadyArchive) {
-                const cachedArchive = pendingReadyArchive;
-                const cachedFilename = pendingReadyFilename || makeDefaultFilename(cachedArchive);
-                const cachedWin = openerWin.open('', 'conversation_archive_workbench') || openerWin.open(target.viewerUrl, 'conversation_archive_workbench');
-                if (!cachedWin) {
-                    setPanelStatus('浏览器仍拦截弹窗，请允许本站弹窗后再次点击该按钮', true, 100);
-                    return;
-                }
-                try { if (cachedWin.location.href === 'about:blank') cachedWin.location.href = target.viewerUrl; } catch (_) {}
-                pendingReadyArchive = null;
-                pendingReadyFilename = '';
-                syncCollectButtons();
-                try { cachedWin.focus(); } catch (_) {}
-                setPanelStatus('正在推送到工作台…', false, 100);
-                pushArchiveToViewer(cachedWin, cachedArchive, cachedFilename, target.targetOrigin);
-                return;
-            }
-
-            // Synchronous user-gesture window reservation; empty URL reuses an existing tab without reloading it.
-            const viewerWin = openerWin.open('', 'conversation_archive_workbench');
+            const sessionId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+            let viewerBootUrl = target.viewerUrl;
+            try { const u = new URL(target.viewerUrl); u.hash = `session=${sessionId}`; viewerBootUrl = u.toString(); } catch (_) {}
+            let tabRef = null;
             try {
-                if (viewerWin && viewerWin.location.href === 'about:blank') viewerWin.location.href = target.viewerUrl;
-            } catch (_) {}
+                if (typeof GM_openInTab === 'function') tabRef = GM_openInTab(viewerBootUrl, { active: false, insert: true });
+                else tabRef = pageWindowOpen(viewerBootUrl, '_blank');
+            } catch (_) {
+                try { tabRef = pageWindowOpen(viewerBootUrl, '_blank'); } catch (__) {}
+            }
+            if (!tabRef) { setPanelStatus('无法打开工作台标签页，请允许本站打开标签页后重试', true); return; }
+
+            if (activeGmSessionStop) { try { activeGmSessionStop(); } catch (_) {} activeGmSessionStop = null; }
+            clearReadyTitlePrefix();
+            readySessionAction = null;
+
+            const ps = { sessionId, userLeftTab: false, tabRef };
+            activePreviewSession = ps;
+            const onVisHidden = () => { if (document.visibilityState === 'hidden') ps.userLeftTab = true; };
+            const onWinBlur = () => { ps.userLeftTab = true; };
+            document.addEventListener('visibilitychange', onVisHidden);
+            window.addEventListener('blur', onWinBlur);
+            const removeLeftSignals = () => {
+                document.removeEventListener('visibilitychange', onVisHidden);
+                window.removeEventListener('blur', onWinBlur);
+            };
+            ps.activateWorkbench = () => {
+                clearReadyTitlePrefix();
+                gmBridgePost('s2w', sessionId, { type: 'CA_ACTIVATE_TAB', sessionId });
+            };
 
             const ctrl = new AbortController();
             collectAbortCtrl = ctrl;
-            pendingReadyArchive = null;
-            pendingReadyFilename = '';
-            const sessionId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+            setPanelOpen(true);
             syncCollectButtons();
-            setPanelStatus('开始拉取会话文字分页…', false, 1);
+            setPanelStatus('后台拉取会话文字…', false, 2);
 
-            if (!viewerWin) {
-                // Popup blocked even on direct click: fall back to full one-shot collection + manual open button.
-                (async () => {
-                    try {
-                        const archive = await buildCurrentArchive(
-                            { assetMode, signal: ctrl.signal },
-                            (text, pct) => setPanelStatus(text, false, pct)
-                        );
-                        if (ctrl.signal.aborted) throw makeAbortError();
-                        pendingReadyArchive = archive;
-                        pendingReadyFilename = makeDefaultFilename(archive);
-                        setPanelStatus('采集已完成！浏览器拦截了自动弹窗，请点击下方「打开工作台查看」', false, 100);
-                    } catch (err) {
-                        setPanelStatus(isAbortError(err) || ctrl.signal.aborted ? '已取消采集' : formatErrorMessage(err), isAbortError(err) || ctrl.signal.aborted ? false : true, 0);
-                    } finally {
-                        if (collectAbortCtrl === ctrl) collectAbortCtrl = null;
-                        syncCollectButtons();
+            let dataApplied = false;
+            let renderedDone = false;
+            let assetsSettled = false;
+            let notified = false;
+            let loadRetryTimer = null;
+            let loadMsg = null;
+            const flushMarkerId = `mk_${sessionId}`;
+            const clearLoadRetry = () => { if (loadRetryTimer) { clearInterval(loadRetryTimer); loadRetryTimer = null; } };
+            const finishBusyState = () => {
+                if (collectAbortCtrl === ctrl) collectAbortCtrl = null;
+                syncCollectButtons();
+            };
+            let readyTimeout = null;
+            const maybeNotifyReady = () => {
+                if (notified || !renderedDone || !assetsSettled || ctrl.signal.aborted) return;
+                notified = true;
+                if (readyTimeout) { clearTimeout(readyTimeout); readyTimeout = null; }
+                clearLoadRetry();
+                removeLeftSignals();
+                const stayedOnChat = !ps.userLeftTab && document.visibilityState === 'visible' && document.hasFocus();
+                readySessionAction = sessionId;
+                if (stayedOnChat) {
+                    ps.activateWorkbench();
+                    setPanelStatus('工作台已就绪（文字与图片已加载）', false, 100);
+                } else {
+                    playReadyChimeSound();
+                    showReadyTitlePrefix();
+                    setPanelStatus('工作台已就绪（点击「立即查看」前往）', false, 100);
+                }
+                finishBusyState();
+            };
+            const sendSessionGm = (m) => gmBridgePost('s2w', sessionId, m);
+            const stopGm = gmBridgeListen('w2s', sessionId, (msg) => {
+                if (!msg || msg.sessionId !== sessionId || ctrl.signal.aborted) return;
+                if (msg.type === 'CA_BRIDGE_READY') {
+                    if (loadMsg && !dataApplied) gmBridgePost('s2w', sessionId, loadMsg);
+                } else if (msg.type === 'LOOMINARY_DATA_APPLIED') {
+                    dataApplied = true;
+                    clearLoadRetry();
+                } else if (msg.type === 'CA_DATA_RENDERED') {
+                    renderedDone = true;
+                    dataApplied = true;
+                    clearLoadRetry();
+                    maybeNotifyReady();
+                } else if (msg.type === 'CA_ASSETS_FLUSH_ACK') {
+                    if (msg.markerId === flushMarkerId) {
+                        assetsSettled = true;
+                        maybeNotifyReady();
                     }
-                })();
-                return;
-            }
+                } else if (activeTwoStage && activeTwoStage.sessionId === sessionId) {
+                    handleSourceGmControlMessage(activeTwoStage, msg, sendSessionGm);
+                }
+            });
+            activeGmSessionStop = () => { stopGm(); clearLoadRetry(); removeLeftSignals(); if (readyTimeout) clearTimeout(readyTimeout); };
+            readyTimeout = setTimeout(() => {
+                if (notified || ctrl.signal.aborted) return;
+                notified = true;
+                clearLoadRetry();
+                removeLeftSignals();
+                readySessionAction = sessionId;
+                setPanelStatus('等待工作台响应超时（点击「立即查看」前往检查）', false, 100);
+                finishBusyState();
+            }, 60000);
 
             (async () => {
                 try {
-                    const { archive, jobs, allJobs, ctx: chatCtx } = State.platform === 'gemini'
-                        ? await collectGeminiTextArchive({ assetMode, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct))
-                        : await collectChatGPTTextArchive({ assetMode, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct));
+                    const handler = PLATFORM_HANDLERS[State.platform] || PLATFORM_HANDLERS.chatgpt;
+                    const { archive, jobs, allJobs, ctx: chatCtx } = await handler.collectText(
+                        { assetMode: 'images', signal: ctrl.signal },
+                        (text, pct) => { if (!ctrl.signal.aborted) setPanelStatus(text, false, pct); }
+                    );
                     if (ctrl.signal.aborted) throw makeAbortError();
-
-                    const filename = makeDefaultFilename(archive);
                     const assetCtx = chatCtx || {};
-                    activeTwoStage = { sessionId, viewerWin, targetOrigin: target.targetOrigin, jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])), archive, ctx: assetCtx, retrying: new Set(), prioritize: null, pendingPrioritizeIds: [] };
+                    activeTwoStage = {
+                        sessionId, viewerWin: null, useGmBridge: true, targetOrigin: target.targetOrigin,
+                        jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])),
+                        archive, ctx: assetCtx, ctrl, retrying: new Set(), prioritize: null, pendingPrioritizeIds: [],
+                        fullQualityAssetIds: new Set(), runningBatches: new Set(), completedBatchIds: new Set()
+                    };
+                    const lang = (navigator.language || 'zh-CN').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+                    loadMsg = {
+                        type: 'LOOMINARY_LOAD_DATA', sessionId,
+                        data: {
+                            content: archive, filename: makeDefaultFilename(archive), lang, theme: detectHostTheme(), sessionId,
+                            deferredAssets: jobs.length > 0, assetTotal: jobs.length
+                        }
+                    };
+                    gmBridgePost('s2w', sessionId, loadMsg);
+                    loadRetryTimer = setInterval(() => {
+                        if (dataApplied || ctrl.signal.aborted) { clearLoadRetry(); return; }
+                        gmBridgePost('s2w', sessionId, loadMsg);
+                    }, 1600);
+
                     if (!jobs.length) {
-                        const pushed = await pushArchiveToViewer(viewerWin, archive, filename, target.targetOrigin, {
-                            sessionId, deferredAssets: false, assetTotal: 0
-                        });
-                        if (pushed && !ctrl.signal.aborted) setPanelStatus('已发送到工作台（无后台附件下载任务）', false, 100);
+                        gmBridgePost('s2w', sessionId, { type: 'CA_ASSETS_FLUSH_MARKER', sessionId, markerId: flushMarkerId });
+                        setPanelStatus('正文已发送，等待工作台首屏渲染…', false, 95);
                         return;
                     }
-
-                    let pushDone = false;
-                    let flushedCount = 0;
-                    const pendingOutbound = [];
-                    const bufferedSend = (msg, rawBuf) => {
-                        if (pushDone) postMessageToViewer(viewerWin, msg, target.targetOrigin, rawBuf);
-                        else pendingOutbound.push({ msg, rawBuf });
-                    };
-                    let streamSettled = false;
-                    const streamPromise = streamAssetsToOpener({
-                        viewerWin, targetOrigin: target.targetOrigin, sessionId, jobs, archive, assetCtx,
-                        ctrl, binaryTransport: true, sendMessage: bufferedSend,
+                    const res = await streamAssetsToOpener({
+                        viewerWin: null, targetOrigin: target.targetOrigin, sessionId, jobs, archive, assetCtx,
+                        ctrl, binaryTransport: true, silentStatus: true,
+                        sendMessage: (msg) => { gmBridgePost('s2w', sessionId, msg); },
                         onProgress: (done, total) => {
-                            if (pushDone) setPanelStatus(`正文已在工作台显示 · 后台下载附件 ${done}/${total}（可取消）`, false, Math.round(50 + (done / total) * 50));
+                            if (!ctrl.signal.aborted) {
+                                const pct = total ? Math.round((done / total) * 100) : 100;
+                                setPanelStatus(`后台准备中：图片与附件 ${done}/${total}…`, false, pct);
+                            }
                         }
                     });
-                    streamPromise.then(() => { streamSettled = true; }, () => { streamSettled = true; });
-                    const pushed = await pushArchiveToViewer(viewerWin, archive, filename, target.targetOrigin, {
-                        sessionId, deferredAssets: true, assetTotal: jobs.length
-                    });
-                    if (!pushed || ctrl.signal.aborted) {
-                        ctrl.abort();
-                        try { await streamPromise; } catch (_) {}
+                    if (ctrl.signal.aborted || (res && res.aborted)) {
+                        clearTimeout(readyTimeout);
+                        if (activeGmSessionStop) { activeGmSessionStop(); activeGmSessionStop = null; }
+                        if (activeTwoStage && activeTwoStage.sessionId === sessionId) activeTwoStage = null;
+                        setPanelStatus('已取消后台准备', false, 0);
                         return;
                     }
-                    try { viewerWin.focus(); } catch (_) {}
-                    for (const item of pendingOutbound) {
-                        postMessageToViewer(viewerWin, item.msg, target.targetOrigin, item.rawBuf);
-                        flushedCount += 1;
-                    }
-                    pendingOutbound.length = 0;
-                    pushDone = true;
-                    if (!ctrl.signal.aborted && !streamSettled) {
-                        setPanelStatus('正文已在工作台显示 · 附件后台下载中（可取消）', false, 50);
-                    }
-                    await streamPromise;
+                    gmBridgePost('s2w', sessionId, { type: 'CA_ASSETS_FLUSH_MARKER', sessionId, markerId: flushMarkerId });
+                    if (!renderedDone) setPanelStatus(`附件已拉取 ${res.okCount}/${res.total}，等待工作台接收落定…`, false, 98);
+                    maybeNotifyReady();
                 } catch (err) {
-                    if (isAbortError(err) || ctrl.signal.aborted) {
-                        setPanelStatus('已取消采集', false, 0);
-                    } else {
-                        setPanelStatus(formatErrorMessage(err), true);
-                    }
+                    clearTimeout(readyTimeout);
+                    if (activeGmSessionStop) { activeGmSessionStop(); activeGmSessionStop = null; }
+                    if (activeTwoStage && activeTwoStage.sessionId === sessionId) activeTwoStage = null;
+                    const aborted = isAbortError(err) || ctrl.signal.aborted;
+                    setPanelStatus(aborted ? '已取消采集' : formatErrorMessage(err), !aborted, aborted ? 0 : undefined);
+                    if (aborted) readySessionAction = null;
                 } finally {
-                    if (collectAbortCtrl === ctrl) collectAbortCtrl = null;
-                    if (activeTwoStage && activeTwoStage.sessionId === sessionId && ctrl.signal.aborted) activeTwoStage = null;
-                    syncCollectButtons();
+                    if (ctrl.signal.aborted) { clearTimeout(readyTimeout); finishBusyState(); }
                 }
             })();
         }
 
-        async function handleRetryAssetMessage(event) {
-            const s = activeTwoStage;
-            if (!s || !event || event.data?.type !== 'LOOMINARY_RETRY_ASSET') return;
-            if (event.origin !== s.targetOrigin) return;
-            if (event.data.sessionId !== s.sessionId) return;
-            const innerD = event.data.data && typeof event.data.data === 'object' ? event.data.data : null;
-            const assetId = String(event.data.assetId || (innerD && innerD.assetId) || '');
-            const fullRes = event.data.fullRes === true || (innerD && innerD.fullRes === true);
+        async function runSingleAssetRetry(s, assetId, fullRes, sendMsg, binaryTransport) {
+            if (!s || !assetId || s !== activeTwoStage) return;
             const job = s.jobsByAssetId.get(assetId);
             const busyKey = fullRes ? assetId + ':full' : assetId;
             if (!job || s.retrying.has(busyKey)) return;
             s.retrying.add(busyKey);
-            const sendRetryResult = (record) => {
-                const dest = (s.viewerWin && !s.viewerWin.closed) ? s.viewerWin : event.source;
-                const rb = record && record.encoding === 'binary' && record.rawBuffer ? record.rawBuffer : null;
-                postMessageToViewer(dest, {
-                    type: 'LOOMINARY_ASSET_UPDATE',
-                    sessionId: s.sessionId,
-                    updates: [{ assetId, record }],
-                    retry: true
-                }, s.targetOrigin, rb);
-            };
             try {
-                const ctrl = new AbortController();
-                const record = await runTwoStageAssetJob(job, s.ctx, ctrl.signal, { binaryTransport: fullRes, fullRes });
+                    const signal = new AbortController().signal;
+                const record = await runTwoStageAssetJob(job, s.ctx, signal, { binaryTransport, fullRes });
                 if (record) {
                     s.archive.assets[assetId] = record;
-                    sendRetryResult(record);
+                    sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: s.sessionId, updates: [{ assetId, record }], retry: true },
+                        record.encoding === 'binary' ? record.rawBuffer : null);
                 }
             } catch (err) {
                 const failedRecord = buildFailedAssetRecord({
-                    filename: job.filename,
-                    mimeType: job.mime,
-                    origin: job.origin,
-                    url: job.url || '',
-                    messageRefs: job.messageRefs,
-                    error: formatErrorMessage(err)
+                    filename: job.filename, mimeType: job.mime, origin: job.origin, url: job.url || '',
+                    messageRefs: job.messageRefs, error: formatErrorMessage(err)
                 });
-                sendRetryResult(failedRecord);
+                sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: s.sessionId, updates: [{ assetId, record: failedRecord }], retry: true }, null);
             } finally {
                 s.retrying.delete(busyKey);
             }
         }
-        function handlePrioritizeAssetsMessage(event) {
-            const s = activeTwoStage;
-            if (!s || !event || !event.data || event.data.type !== 'LOOMINARY_PRIORITIZE_ASSETS') return;
-            if (event.origin !== s.targetOrigin) return;
-            if (event.data.sessionId !== s.sessionId) return;
-            if (!Array.isArray(event.data.assetIds)) return;
+
+        function prioritizeIdsForSession(s, assetIds) {
+            if (!s || !Array.isArray(assetIds)) return;
             if (typeof s.prioritize === 'function') {
-                try { s.prioritize(event.data.assetIds); } catch (_) {}
+                try { s.prioritize(assetIds); } catch (_) {}
             } else {
                 if (!Array.isArray(s.pendingPrioritizeIds)) s.pendingPrioritizeIds = [];
-                for (const raw of event.data.assetIds) {
+                for (const raw of assetIds) {
                     const id = String(raw || '');
                     if (id && !s.pendingPrioritizeIds.includes(id)) s.pendingPrioritizeIds.push(id);
                 }
             }
+        }
+
+        async function runBatchFetchForSession(s, msg, sendGm) {
+            const batchId = String(msg.batchId || '');
+            if (!batchId || s.runningBatches.has(batchId) || s.completedBatchIds.has(batchId)) return;
+            s.runningBatches.add(batchId);
+            const merged = new Map();
+            for (const it of (Array.isArray(msg.items) ? msg.items : [])) {
+                const id = String((it && it.assetId) || '');
+                if (!id) continue;
+                const prev = merged.get(id);
+                merged.set(id, { assetId: id, fullRes: Boolean((prev && prev.fullRes) || (it && it.fullRes)) });
+            }
+            const items = Array.from(merged.values());
+            const signal = new AbortController().signal;
+            let done = 0, ok = 0, failed = 0;
+            try {
+                await mapWithConcurrency(items, 4, async (item) => {
+                    const job = s.jobsByAssetId.get(item.assetId);
+                    let record = null;
+                    if (job && !signal?.aborted) {
+                        record = await runTwoStageAssetJob(job, s.ctx, signal, { binaryTransport: true, fullRes: item.fullRes });
+                        if (record) {
+                            if (item.fullRes && (job.isImage || isImageAssetJob(job)) && record.status === 'embedded') {
+                                record.quality = 'full';
+                                if (s.fullQualityAssetIds) s.fullQualityAssetIds.add(job.assetId);
+                            }
+                            s.archive.assets[job.assetId] = record;
+                        }
+                    }
+                    if (record && record.status === 'embedded') ok += 1;
+                    else if (record && record.status !== 'skipped') failed += 1;
+                    done += 1;
+                    if (record) {
+                        sendGm({ type: 'LOOMINARY_ASSET_UPDATE', sessionId: s.sessionId, updates: [{ assetId: item.assetId, record }], progress: { done, total: items.length } });
+                    }
+                }, signal);
+            } finally {
+                s.runningBatches.delete(batchId);
+                s.completedBatchIds.add(batchId);
+                sendGm({ type: 'CA_ASSETS_BATCH_DONE', sessionId: s.sessionId, batchId, done, total: items.length, stats: { total: items.length, ok, failed } });
+            }
+        }
+
+        function handleSourceGmControlMessage(s, msg, sendGm) {
+            if (!s || s !== activeTwoStage || !msg || msg.sessionId !== s.sessionId) return;
+            if (msg.type === 'LOOMINARY_RETRY_ASSET') {
+                runSingleAssetRetry(s, String(msg.assetId || ''), msg.fullRes === true, sendGm, true);
+            } else if (msg.type === 'LOOMINARY_PRIORITIZE_ASSETS') {
+                prioritizeIdsForSession(s, msg.assetIds);
+            } else if (msg.type === 'CA_FETCH_ASSETS_BATCH') {
+                runBatchFetchForSession(s, msg, sendGm);
+            }
+        }
+
+        async function handleRetryAssetMessage(event) {
+            const s = activeTwoStage;
+            if (!s || s.useGmBridge || !event || event.data?.type !== 'LOOMINARY_RETRY_ASSET') return;
+            if (event.origin !== s.targetOrigin || event.data.sessionId !== s.sessionId) return;
+            const innerD = event.data.data && typeof event.data.data === 'object' ? event.data.data : null;
+            const assetId = String(event.data.assetId || (innerD && innerD.assetId) || '');
+            const fullRes = event.data.fullRes === true || (innerD && innerD.fullRes === true);
+            const dest = (s.viewerWin && !s.viewerWin.closed) ? s.viewerWin : event.source;
+            await runSingleAssetRetry(s, assetId, fullRes, (msg, rb) => postMessageToViewer(dest, msg, s.targetOrigin, rb), fullRes);
+        }
+        function handlePrioritizeAssetsMessage(event) {
+            const s = activeTwoStage;
+            if (!s || s.useGmBridge || !event || !event.data || event.data.type !== 'LOOMINARY_PRIORITIZE_ASSETS') return;
+            if (event.origin !== s.targetOrigin || event.data.sessionId !== s.sessionId) return;
+            prioritizeIdsForSession(s, event.data.assetIds);
         }
 
         const openerWinForRetry = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
@@ -3782,33 +3642,110 @@
             window.addEventListener('message', onTwoStageControlMessage);
         }
 
-        function onDownloadClicked() {
+        function getDirectExportModules() {
+            const w = (typeof window !== 'undefined' && window) ? window : globalThis;
+            const ca = w.ChatArchive || (typeof globalThis !== 'undefined' ? globalThis.ChatArchive : null) || {};
+            if (!ca.Adapters || !ca.MarkdownBuilder) throw new Error('同仓 Markdown/解析模块未加载（请检查脚本管理器的 @require 是否成功获取 GitHub Pages 脚本）');
+            const JSZipCtor = w.JSZip || (typeof globalThis !== 'undefined' ? globalThis.JSZip : null) || (pw && pw.JSZip);
+            return { AdaptersMod: ca.Adapters, MarkdownBuilder: ca.MarkdownBuilder, JSZipCtor };
+        }
+
+        function onDirectExportClicked(kind) {
             if (collectAbortCtrl) return;
+            unlockSharedAudioContext();
+            const cfg = {
+                'md-text': { assetMode: 'none', label: '纯文本 .md 文本附件', fullRes: false },
+                'md-images': { assetMode: 'images', label: '带图 .md 图片与附件', fullRes: false },
+                zip: { assetMode: 'all', label: '全量 ZIP 高清原图与附件', fullRes: true },
+                json: { assetMode: 'images', label: 'JSON 图片与附件', fullRes: false }
+            }[kind] || { assetMode: 'images', label: '导出附件', fullRes: false };
+
             const ctrl = new AbortController();
             collectAbortCtrl = ctrl;
+            let directLeftTab = false;
+            const onVis = () => { if (document.visibilityState === 'hidden') directLeftTab = true; };
+            const onBlur = () => { directLeftTab = true; };
+            document.addEventListener('visibilitychange', onVis);
+            window.addEventListener('blur', onBlur);
+            setPanelOpen(true);
             syncCollectButtons();
-            setPanelStatus('开始采集并准备下载…', false, 1);
+            setPanelStatus('后台拉取会话文字…', false, 1);
+
             (async () => {
                 try {
-                    const assetMode = State.includeOtherFiles ? 'all' : 'images';
-                    const archive = await buildCurrentArchive(
-                        { assetMode, signal: ctrl.signal },
-                        (text, pct) => setPanelStatus(text, false, pct)
+                    const handler = PLATFORM_HANDLERS[State.platform] || PLATFORM_HANDLERS.chatgpt;
+                    const { archive, jobs, allJobs, ctx: chatCtx } = await handler.collectText(
+                        { assetMode: cfg.assetMode, signal: ctrl.signal },
+                        (text, pct) => { if (!ctrl.signal.aborted) setPanelStatus(text, false, Math.min(45, pct || 0)); }
                     );
                     if (ctrl.signal.aborted) throw makeAbortError();
-                    const filename = makeDefaultFilename(archive);
-                    Utils.downloadJSON(JSON.stringify(archive), filename);
-                    const recs = Object.values(archive.assets || {});
-                    const embeddedCount = recs.filter((r) => r && r.status === 'embedded').length;
-                    const skippedCount = recs.filter((r) => r && r.status === 'skipped').length;
-                    setPanelStatus(`已下载 ${filename}（内嵌 ${embeddedCount} 项${skippedCount ? ` · 按需跳过 ${skippedCount} 项` : ''}）`, false, 100);
-                } catch (err) {
-                    if (isAbortError(err) || ctrl.signal.aborted) {
-                        setPanelStatus('已取消下载', false, 0);
+                    const assetCtx = chatCtx || {};
+
+                    let targetJobs = jobs || [];
+                    if (kind === 'md-text') targetJobs = (allJobs || []).filter((j) => isAutoFetchTextJob(j));
+                    else if (kind === 'zip') targetJobs = (allJobs && allJobs.length ? allJobs : jobs) || [];
+
+                    const orderedJobs = prioritizeTwoStageJobs(targetJobs);
+                    const total = orderedJobs.length;
+                    let done = 0;
+                    const workers = archive.metadata?.platform === 'gemini' ? GEMINI_STREAM_CONCURRENCY : CONCURRENCY;
+                    await mapWithConcurrency(orderedJobs, workers, async (job) => {
+                        const rec = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { binaryTransport: false, fullRes: cfg.fullRes });
+                        if (rec) {
+                            archive.assets[job.assetId] = rec;
+                            if (cfg.fullRes && (job.isImage || isImageAssetJob(job)) && rec.status === 'embedded') rec.quality = 'full';
+                        }
+                        done += 1;
+                        if (!ctrl.signal.aborted) {
+                            setPanelStatus(`${cfg.label}：${done}/${total}…`, false, total ? Math.round(45 + (done / total) * 50) : 95);
+                        }
+                    }, ctrl.signal);
+                    if (ctrl.signal.aborted) throw makeAbortError();
+
+                    const title = String(archive.metadata?.title || 'conversation');
+                    const baseName = Utils.sanitizeFilename(title || 'conversation');
+                    if (kind === 'json') {
+                        const filename = makeDefaultFilename(archive);
+                        Utils.downloadJSON(JSON.stringify(archive), filename);
+                        const recs = Object.values(archive.assets || {});
+                        const embeddedCount = recs.filter((r) => r && r.status === 'embedded').length;
+                        const skippedCount = recs.filter((r) => r && r.status === 'skipped').length;
+                        setPanelStatus(`已下载 ${filename}（内嵌 ${embeddedCount} 项${skippedCount ? ` · 跳过 ${skippedCount} 项` : ''}）`, false, 100);
+                    } else if (kind === 'zip') {
+                        const { AdaptersMod, MarkdownBuilder, JSZipCtor } = getDirectExportModules();
+                        if (!JSZipCtor) throw new Error('JSZip 未加载，无法打包 ZIP');
+                        const parsed = AdaptersMod.parseArchive(archive);
+                        const conv = parsed && parsed.conversations && parsed.conversations[0];
+                        if (!conv) throw new Error('未解析到可导出的会话');
+                        const plan = MarkdownBuilder.buildExportPlan(conv, { imageMode: 'relative', includeTextAttachments: true, citationMode: 'links' });
+                        const zip = new JSZipCtor();
+                        zip.file('conversation.md', plan.markdown);
+                        for (const f of plan.attachmentFiles || []) {
+                            if (f.blob) zip.file(f.path, f.blob);
+                            else if (f.rawBuffer) zip.file(f.path, f.rawBuffer);
+                            else if (f.encoding === 'utf8') zip.file(f.path, f.data || '');
+                            else zip.file(f.path, String(f.data || '').replace(/^data:[^,]+,/, ''), { base64: true });
+                        }
+                        const bytes = await zip.generateAsync({ type: 'uint8array' });
+                        Utils.downloadBlob(new Blob([bytes], { type: 'application/zip' }), `${baseName}.zip`);
+                        setPanelStatus(`已下载全量 ZIP（内嵌 ${(plan.attachmentFiles || []).length} 项文件${plan.attachmentMissingCount ? ` · ${plan.attachmentMissingCount} 项外链回退` : ''}）`, false, 100);
                     } else {
-                        setPanelStatus(formatErrorMessage(err), true);
+                        const { AdaptersMod, MarkdownBuilder } = getDirectExportModules();
+                        const parsed = AdaptersMod.parseArchive(archive);
+                        const conv = parsed && parsed.conversations && parsed.conversations[0];
+                        if (!conv) throw new Error('未解析到可导出的会话');
+                        const imageMode = kind === 'md-text' ? 'link' : 'inline-data';
+                        const plan = MarkdownBuilder.buildMarkdown(conv, { imageMode, includeTextAttachments: true, citationMode: 'links' });
+                        Utils.downloadBlob(new Blob([plan.markdown], { type: 'text/markdown;charset=utf-8' }), `${baseName}.md`);
+                        setPanelStatus(`已下载 ${imageMode === 'link' ? '纯文本' : '带图'} Markdown（${plan.stats.floors} 楼${kind === 'md-text' ? '，0 图片请求' : ''}）`, false, 100);
                     }
+                    if (directLeftTab || document.visibilityState !== 'visible' || !document.hasFocus()) playReadyChimeSound();
+                } catch (err) {
+                    if (isAbortError(err) || ctrl.signal.aborted) setPanelStatus('已取消下载', false, 0);
+                    else setPanelStatus(formatErrorMessage(err), true, 0);
                 } finally {
+                    document.removeEventListener('visibilitychange', onVis);
+                    window.removeEventListener('blur', onBlur);
                     if (collectAbortCtrl === ctrl) collectAbortCtrl = null;
                     syncCollectButtons();
                 }
@@ -3843,51 +3780,52 @@
             const toggle = document.createElement('button');
             toggle.type = 'button';
             toggle.id = 'chat-archive-toggle';
-            toggle.title = '点击直接预览对话（悬停展开更多选项）';
-            toggle.setAttribute('aria-label', 'Chat Archive 菜单');
+            toggle.title = '在工作台打开（后台静默准备，悬停展开直下与设置）';
+            toggle.setAttribute('aria-label', 'Chat Archive 在工作台打开');
             safeSetInnerHTML(toggle, archiveBoxIcon);
             earClip.appendChild(toggle);
 
             const panel = document.createElement('div');
             panel.id = 'chat-archive-panel';
             const previewIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M19 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h6"/></svg>';
-            const docIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg>';
             const dlIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7.5 11.5 12 16l4.5-4.5M4 20h16"/></svg>';
             const gearIcon = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82.33l.06.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
             const codeIcon = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/></svg>';
+            const mdIcon = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>';
+            const imgIcon = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></svg>';
+            const zipIcon = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/></svg>';
             safeSetInnerHTML(panel, `
                 <div class="ca-row-main">
-                    <button type="button" class="ca-main-btn ca-btn-primary" data-role="preview" title="预览对话：秒开文字并自动加载对话图片（勾选含文件则连同大附件一起加载）">${previewIcon}<span class="ca-btn-label">预览对话</span></button>
-                    <button type="button" class="ca-main-btn ca-btn-secondary" data-role="preview-text-only" title="0 后台附件请求，纯文字秒开（图片与文件可在工作台按需加载）">${docIcon}<span>纯文字</span></button>
+                    <button type="button" class="ca-main-btn ca-btn-primary" data-role="preview" title="在工作台后台静默打开：文字、图片与 ≤5MB 文本附件就绪后自动呈现">${previewIcon}<span class="ca-btn-label">在工作台打开</span></button>
                 </div>
-                <div class="ca-row-tools">
-                    <button type="button" class="ca-tool-btn" data-role="download" title="下载 JSON 归档文件">${dlIcon}<span>JSON</span></button>
-                    <label class="ca-inline-toggle" title="勾选后一并下载非图片大附件（.zip / .pdf / 文档等）；未勾选时默认仅自动加载对话图片"><input type="checkbox" data-role="include-assets"><span>含文件</span></label>
-                    <button type="button" class="ca-icon-btn" data-role="toggle-advanced" aria-expanded="false" title="高级设置" aria-label="高级设置">${gearIcon}</button>
+                <div class="ca-row-tools ca-row-md">
+                    <button type="button" class="ca-tool-btn" data-role="md-text" title="纯文本直下：仅拉取文字与 ≤5MB 文本/代码附件，0 图片请求">${mdIcon}<span>纯文本 .md</span></button>
+                    <button type="button" class="ca-tool-btn" data-role="md-images" title="带图直下：拉齐文字、轻量文本附件与全部图片，生成内嵌 Base64 的单文件 .md">${imgIcon}<span>带图 .md</span></button>
+                </div>
+                <div class="ca-row-tools ca-row-archive">
+                    <button type="button" class="ca-tool-btn" data-role="download-zip" title="全量离线 ZIP：高清原图（=s0）与全部二进制附件打包">${zipIcon}<span>下载 ZIP</span></button>
+                    <button type="button" class="ca-tool-btn" data-role="download-json" title="后台生成完整 conversation-archive JSON 并下载">${dlIcon}<span>下载 JSON</span></button>
+                    <button type="button" class="ca-icon-btn" data-role="toggle-advanced" aria-expanded="false" title="设置" aria-label="设置">${gearIcon}</button>
                 </div>
                 <div class="ca-status-wrap" hidden>
                     <div class="ca-status" data-role="status">就绪</div>
                     <div class="ca-progress-track"><div class="ca-progress-bar" data-role="progress-bar"></div></div>
                     <button type="button" class="ca-btn-cancel" data-role="cancel" hidden>取消</button>
+                    <button type="button" class="ca-btn-view-now" data-role="view-now" hidden>立即查看</button>
                 </div>
                 <details class="ca-details" data-role="advanced-details">
-                    <summary>连接与高级设置</summary>
-                    <div class="ca-dock-seg" role="group" aria-label="停靠位置">
+                    <summary>设置</summary>
+                    <label class="ca-label" style="margin-top:0">工作台 URL</label>
+                    <input type="text" class="ca-input" data-role="viewer-url" placeholder="https://sgndai.github.io/chat-archive/" spellcheck="false" aria-label="工作台 URL">
+                    <div class="ca-dock-seg" role="group" aria-label="停靠位置" style="margin-top:6px">
                         <button type="button" data-dock-value="composer-right">输入框右</button>
                         <button type="button" data-dock-value="composer-left">输入框左</button>
-                        <button type="button" data-dock-value="screen-right">屏幕右缘</button>
                     </div>
-                    <label class="ca-label">工作台地址（Viewer URL）</label>
-                    <input type="text" class="ca-input" data-role="viewer-url" placeholder="https://sgndai.github.io/chat-archive/" spellcheck="false" aria-label="工作台地址 Viewer URL">
                     <div data-role="chatgpt-workspace-wrap" class="ca-field-block">
-                        <label class="ca-row"><span>团队空间（ChatGPT-Account-Id）</span><input type="checkbox" data-role="team-mode"></label>
-                        <div data-role="workspace-id-wrap" style="display:none;">
-                            <label class="ca-label">工作区 ID</label>
-                            <input type="text" class="ca-input" data-role="workspace-id" placeholder="输入 ChatGPT-Account-Id" spellcheck="false">
-                        </div>
+                        <label class="ca-label">ChatGPT Team Account ID（留空则不携带）</label>
+                        <input type="text" class="ca-input" data-role="workspace-id" placeholder="ChatGPT-Account-Id" spellcheck="false">
                     </div>
                     <button type="button" class="ca-main-btn ca-btn-secondary" data-role="download-clean-dom" style="width:100%;font-size:11.5px;margin-top:8px;">${codeIcon}<span>精简排障 DOM (.txt)</span></button>
-                    <small style="display:block;font-weight:400;opacity:0.82;line-height:1.35;color:var(--ca-muted);margin-top:4px">仅提取主对话区结构，剔除字体/样式/侧边栏与账号信息</small>
                 </details>
             `);
             wrapEl.appendChild(panel);
@@ -3907,14 +3845,6 @@
             }
 
             const q = (sel) => panel.querySelector(sel);
-            const includeCb = q('[data-role="include-assets"]');
-            includeCb.checked = State.includeOtherFiles;
-            includeCb.addEventListener('change', () => {
-                State.includeOtherFiles = Boolean(includeCb.checked);
-                State.includeAssets = State.includeOtherFiles;
-                gmSetPref(LS_KEYS.includeOtherFiles, State.includeOtherFiles);
-            });
-
             const advDetails = q('[data-role="advanced-details"]');
             const advBtn = q('[data-role="toggle-advanced"]');
             advBtn.addEventListener('click', (e) => {
@@ -3952,18 +3882,9 @@
             }
 
             const wsWrap = q('[data-role="chatgpt-workspace-wrap"]');
-            const wsIdWrap = q('[data-role="workspace-id-wrap"]');
-            const teamCb = q('[data-role="team-mode"]');
             const wsIdInput = q('[data-role="workspace-id"]');
             wsWrap.style.display = State.platform === 'chatgpt' ? 'block' : 'none';
-            teamCb.checked = State.workspaceType === 'team';
-            wsIdWrap.style.display = teamCb.checked ? 'block' : 'none';
             wsIdInput.value = State.workspaceId;
-            teamCb.addEventListener('change', () => {
-                State.workspaceType = teamCb.checked ? 'team' : 'personal';
-                localStorage.setItem(LS_KEYS.workspaceType, State.workspaceType);
-                wsIdWrap.style.display = teamCb.checked ? 'block' : 'none';
-            });
             wsIdInput.addEventListener('change', () => {
                 State.workspaceId = wsIdInput.value.trim();
                 localStorage.setItem(LS_KEYS.workspaceId, State.workspaceId);
@@ -3981,8 +3902,22 @@
             urlInput.addEventListener('blur', persistViewerUrl);
 
             syncCollectButtons();
-            q('[data-role="preview"]').addEventListener('click', () => onPreviewClicked());
-            q('[data-role="preview-text-only"]').addEventListener('click', () => onPreviewClicked({ assetMode: 'none' }));
+            const activateReadyWorkbench = (e) => {
+                e.stopPropagation();
+                if (readySessionAction && activePreviewSession && typeof activePreviewSession.activateWorkbench === 'function') {
+                    activePreviewSession.activateWorkbench();
+                    readySessionAction = null;
+                    setPanelStatus('已请求切换到工作台', false, 100);
+                    updateStatusWrapVisibility();
+                }
+            };
+            q('[data-role="view-now"]').addEventListener('click', activateReadyWorkbench);
+            q('[data-role="status"]').addEventListener('click', (e) => { if (readySessionAction) activateReadyWorkbench(e); });
+            q('[data-role="preview"]').addEventListener('click', (e) => { e.stopPropagation(); onPreviewClicked(); });
+            q('[data-role="md-text"]').addEventListener('click', (e) => { e.stopPropagation(); onDirectExportClicked('md-text'); });
+            q('[data-role="md-images"]').addEventListener('click', (e) => { e.stopPropagation(); onDirectExportClicked('md-images'); });
+            q('[data-role="download-zip"]').addEventListener('click', (e) => { e.stopPropagation(); onDirectExportClicked('zip'); });
+            q('[data-role="download-json"]').addEventListener('click', (e) => { e.stopPropagation(); onDirectExportClicked('json'); });
             q('[data-role="download-clean-dom"]').addEventListener('click', () => {
                 try {
                     const content = buildCleanDebugDomSnapshot(document, State.platform, location.href);
@@ -4001,24 +3936,18 @@
                 e.stopPropagation();
                 if (collectAbortCtrl) {
                     try { collectAbortCtrl.abort(); } catch (_) {}
+                    readySessionAction = null;
                     setPanelStatus('正在取消采集…', false);
                 }
             });
-            q('[data-role="download"]').addEventListener('click', (e) => { e.stopPropagation(); onDownloadClicked(); });
 
             const onHostEnter = () => {
                 hostPointerInside = true;
                 if (hoverCloseTimer) { clearTimeout(hoverCloseTimer); hoverCloseTimer = null; }
-                if (container.classList.contains('chat-archive-open')) return;
-                if (hoverOpenTimer) clearTimeout(hoverOpenTimer);
-                hoverOpenTimer = setTimeout(() => {
-                    hoverOpenTimer = null;
-                    if (activeHost === container && !container.classList.contains('chat-archive-open')) setPanelOpen(true);
-                }, 45);
+                if (!container.classList.contains('chat-archive-open')) setPanelOpen(true);
             };
             const onHostLeave = () => {
                 hostPointerInside = false;
-                if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
                 if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
                 hoverCloseTimer = setTimeout(() => {
                     hoverCloseTimer = null;
@@ -4034,14 +3963,7 @@
 
             toggle.addEventListener('click', (e) => {
                 e.stopPropagation();
-                if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
-                if (collectAbortCtrl) {
-                    setPanelOpen(true);
-                    if (activeTwoStage && activeTwoStage.viewerWin && !activeTwoStage.viewerWin.closed) {
-                        try { activeTwoStage.viewerWin.focus(); } catch (_) {}
-                    }
-                    return;
-                }
+                if (collectAbortCtrl) { setPanelOpen(true); return; }
                 setPanelOpen(true);
                 onPreviewClicked();
             });
@@ -4087,7 +4009,7 @@
                         createPanel();
                         return;
                     }
-                    const platformNow = location.hostname.includes('gemini.google.com') ? 'gemini' : 'chatgpt';
+                    const platformNow = detectPlatformByHost(location.hostname);
                     if (platformNow !== State.platform || location.href !== State.lastKnownUrl) {
                         State.platform = platformNow;
                         State.lastKnownUrl = location.href;
@@ -4118,76 +4040,9 @@
 
     if (typeof window !== 'undefined' && typeof document !== 'undefined' &&
         typeof document.location !== 'undefined' && /^https?:$/.test(document.location.protocol)) {
-        startUserscript();
-    }
-
-    if (typeof module !== 'undefined' && module.exports) {
-        module.exports = {
-            PAGE_SIZE,
-            CONCURRENCY,
-            DEFAULT_VIEWER_URL,
-            FILE_ENDPOINT_TEMPLATES,
-            AssetStore,
-            getAssetFingerprint,
-            isTextAsset,
-            buildEmbeddedAssetRecord,
-            buildFailedAssetRecord,
-            buildPendingAssetRecord,
-            buildSkippedAssetRecord,
-            isImageAssetJob,
-            prioritizeTwoStageJobs,
-            resolveAssetMode,
-            validateDownloadedAssetBytes,
-            buildGeminiCandidateUrls,
-            collectGeminiDomImageHints,
-            attachGeminiCandidateUrls,
-            computeDockLayout,
-            computeDockGeometry: computeDockLayout,
-            findVisibleComposerAnchor,
-            getGeminiCodeGeneratedFileRefs,
-            planGeminiAssetJobs,
-            resolveMimeType,
-            sniffMimeType,
-            extractGmResponseBytes,
-            bytesToBase64,
-            base64ToBytes,
-            stripFilePointerPrefix,
-            mapWithConcurrency,
-            parseGeminiLocation,
-            buildHnvqhbBody,
-            extractBalancedJsonSlice,
-            parseBatchexecuteEnvelope,
-            isGeminiTurn,
-            getGeminiTurnsFromPageInner,
-            collectGeminiTurnsFromPages,
-            getGeminiCandidateList,
-            extractGeminiThinking,
-            normalizeLh3OriginalUrl,
-            toLh3FullResUrl,
-            toLh3PreviewUrl,
-            buildBinaryEmbeddedRecord,
-            extractVoyagerDomHighlights,
-            normalizeHighlightColor,
-            candidateVariantKind,
-            candidateHostStrategy,
-            isGeminiGgPrivateUrl,
-            isGeminiGgCookiePathUrl,
-            GEMINI_STREAM_CONCURRENCY,
-            prioritizePendingJobsInPlace,
-            isGeminiGeneratedImageLeaf,
-            extractGeminiGeneratedImages,
-            getGeminiUserAttachmentRefs,
-            computeGeminiTitle,
-            clampBallPosition,
-            isGenericGeminiTitle,
-            ASSET_TIMEOUT_MS,
-            GEMINI_PAGE_TIMEOUT_MS,
-            makeAbortError,
-            isAbortError,
-            sleepAbortable,
-            runWithTimeoutRetry,
-            resolveHostTheme,
-            buildCleanDebugDomSnapshot
-        };
+        const hostNow = String(location.hostname || '').toLowerCase();
+        const isChatHostNow = /(^|\.)chatgpt\.com$|(^|\.)openai\.com$|(^|\.)gemini\.google\.com$/.test(hostNow);
+        if (isChatHostNow) startUserscript();
+        else startWorkbenchBridgeBootstrap();
     }
 })();

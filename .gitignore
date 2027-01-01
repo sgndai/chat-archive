@@ -3,11 +3,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 
-# Local browser test artifacts
-tests/.tmp-*
-tests/screenshots/
-
-# Personal / local chat exports and scratch samples (source fixtures under tests/fixtures are kept)
+# Personal / local chat exports and scratch samples
 *.sample.json
 local_exports/
 local-samples/

@@ -2335,22 +2335,10 @@
         return out;
     }
 
-    function parseArchive(input) {
-        let data = input;
-        if (typeof input === 'string') {
-            try { data = JSON.parse(input); } catch (e) { throw new Error(`JSON 解析失败: ${e.message}`); }
-        }
-        const format = detectFormat(data);
-        const globalWarnings = [];
-
-        if (format === 'conversation-archive-v1') {
-            const platform = data.metadata?.platform;
-            if (platform === 'gemini') {
-                const conv = data.metadata?.mode === 'task' ? parseGeminiTaskArchive(data) : parseGeminiArchive(data);
-                conv.highlights = resolveConvHighlights(conv, data.highlights);
-                return { conversations: [conv], warnings: globalWarnings };
-            }
-            if (platform === 'chatgpt') {
+    const PLATFORM_ADAPTERS = new Map([
+        ['chatgpt', {
+            platform: 'chatgpt',
+            parseArchive(data) {
                 const conv = parseChatGPTNative(data.raw_snapshot?.payload || {}, data.assets || {}, {
                     title: data.metadata?.title || 'ChatGPT Conversation',
                     sourceUrl: data.metadata?.source_url || '',
@@ -2361,8 +2349,31 @@
                     marks: data.marks
                 });
                 conv.highlights = resolveConvHighlights(conv, data.highlights);
-                return { conversations: [conv], warnings: globalWarnings };
+                return [conv];
             }
+        }],
+        ['gemini', {
+            platform: 'gemini',
+            parseArchive(data) {
+                const conv = data.metadata?.mode === 'task' ? parseGeminiTaskArchive(data) : parseGeminiArchive(data);
+                conv.highlights = resolveConvHighlights(conv, data.highlights);
+                return [conv];
+            }
+        }]
+    ]);
+
+    function parseArchive(input) {
+        let data = input;
+        if (typeof input === 'string') {
+            try { data = JSON.parse(input); } catch (e) { throw new Error(`JSON 解析失败: ${e.message}`); }
+        }
+        const format = detectFormat(data);
+        const globalWarnings = [];
+
+        if (format === 'conversation-archive-v1') {
+            const platform = data.metadata?.platform;
+            const adapter = PLATFORM_ADAPTERS.get(platform);
+            if (adapter) return { conversations: adapter.parseArchive(data), warnings: globalWarnings };
             throw new Error(`不支持的归档平台: ${platform || '未知'}`);
         }
 
@@ -2374,8 +2385,6 @@
 
         throw new Error('无法识别的 JSON 格式：支持自有 conversation-archive v1 与 ChatGPT 原生会话 JSON');
     }
-
-    function applyGeminiRealtimePatches(tree) { return tree; }
 
     function buildProcessGroups(visiblePathNodes) {
         const groups = [];
@@ -2394,6 +2403,7 @@
         VIRTUAL_ROOT,
         PROCESS_KINDS,
         detectFormat,
+        PLATFORM_ADAPTERS,
         parseArchive,
         parseChatGPTNative,
         parseGeminiArchive,
@@ -2404,7 +2414,6 @@
         getActivePathIds,
         getBranchInfo,
         buildProcessGroups,
-        applyGeminiRealtimePatches,
         parseGeminiTaskArchive,
         collectGeminiTurnsFromPages,
         getGeminiUserAttachmentMeta,

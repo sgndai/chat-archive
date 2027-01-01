@@ -17,8 +17,7 @@
     const DEFAULT_OPTIONS = {
         scope: 'current',             // 'current' active branch | 'all' all branches
         commentaryMode: 'omit',       // 'omit' | 'merge' | 'separate'
-        citationMode: 'strip',        // 'strip' | 'links'
-        dilPriority: 'dil',           // 'dil' | 'fallback'
+        citationMode: 'links',        // 'strip' | 'links'
         includeThinking: false,
         includeTools: false,
         includeTextAttachments: true,
@@ -32,24 +31,10 @@
         imageMode: 'relative'
     };
 
-    const MARKDOWN_PRESETS = {
-        concise: { key: 'concise', label: '精简档', includeThinking: false, includeTools: false },
-        reasoning: { key: 'reasoning', label: '推理复盘档', includeThinking: true, includeTools: false },
-        debug: { key: 'debug', label: '全量排障档', includeThinking: true, includeTools: true }
-    };
-
-    function resolveMarkdownPreset(options) {
-        const opts = options || {};
-        if (opts.includeTools) return 'debug';
-        if (opts.includeThinking) return 'reasoning';
-        return 'concise';
-    }
-
     function normalizeOptions(options) {
         const merged = Object.assign({}, DEFAULT_OPTIONS, options || {});
         if (!['omit', 'merge', 'separate'].includes(merged.commentaryMode)) merged.commentaryMode = 'omit';
         merged.citationMode = merged.citationMode === 'links' ? 'links' : 'strip';
-        merged.dilPriority = merged.dilPriority === 'fallback' ? 'fallback' : 'dil';
         if (!['relative', 'inline-data', 'link'].includes(merged.imageMode)) merged.imageMode = 'relative';
         return merged;
     }
@@ -145,9 +130,9 @@
 
     function looksLikeTextAsset(rec) {
         if (!rec) return false;
-        const mime = String(rec.mime_type || '').toLowerCase();
-        if (mime.startsWith('text/') || mime.includes('json') || mime.includes('xml') || mime.includes('javascript') || mime.includes('csv')) return true;
-        return /\.(txt|md|markdown|csv|json|jsonl|py|js|ts|tsx|jsx|html|css|xml|yaml|yml|toml|sql|sh|c|cpp|h|java|rs|go)$/i.test(String(rec.filename || ''));
+        const mime = String(rec.mime_type || rec.mimeType || rec.mime || '').toLowerCase();
+        if (mime.startsWith('text/') || /json|xml|javascript|x-sh|csv/.test(mime)) return true;
+        return /\.(txt|md|markdown|json|jsonl|csv|tsv|py|js|jsx|ts|tsx|mjs|cjs|html|htm|css|scss|less|xml|yaml|yml|toml|ini|cfg|conf|env|sql|sh|bash|zsh|ps1|bat|tex|c|cpp|cc|h|hpp|java|kt|swift|rs|go|rb|php|lua|r|vue|svelte|log)$/i.test(String(rec.filename || ''));
     }
 
     function dynamicFence(content, minLen = 3) {
@@ -262,9 +247,23 @@
     }
 
     function decodeAssetTextContent(rec) {
-        if (!rec || typeof rec.data !== 'string') return '';
-        if (rec.encoding === 'utf8') return rec.data;
-        return decodeBase64Utf8(rec.data);
+        if (!rec || typeof rec !== 'object') return '';
+        if (typeof rec._decodedText === 'string' && rec._decodedText) return rec._decodedText;
+        if (rec.encoding === 'utf8' && typeof rec.data === 'string' && rec.data) return rec.data;
+        if (typeof rec.data === 'string' && rec.data.trim()) {
+            const fromB64 = decodeBase64Utf8(rec.data.replace(/^data:[^,]+,/, '').trim());
+            if (fromB64) return fromB64;
+        }
+        const rb = rec.rawBuffer;
+        if (rb) {
+            try {
+                const dec = new TextDecoder('utf-8');
+                if (Object.prototype.toString.call(rb) === '[object ArrayBuffer]') return dec.decode(new Uint8Array(rb));
+                if (ArrayBuffer.isView(rb) && rb.byteLength > 0) return dec.decode(new Uint8Array(rb.buffer, rb.byteOffset, rb.byteLength));
+                if (typeof rb.byteLength === 'number' && rb.byteLength > 0) return dec.decode(new Uint8Array(rb));
+            } catch (_) {}
+        }
+        return '';
     }
 
     function renderAssetBlocks(conv, blocks, opts, pathByBlock, onPathEmitted, inlineSink) {
@@ -281,7 +280,7 @@
                     if (b64) {
                         const mime = String(rec.mime_type || rec.mime || b.mimeType || 'image/png').split(';')[0].trim() || 'image/png';
                         const idx = inlineSink ? inlineSink.length : 0;
-                        if (inlineSink) inlineSink.push(`[data:${mime};base64,${b64}]`);
+                        if (inlineSink) inlineSink.push(`![${name}](data:${mime};base64,${b64})`);
                         out.push(`\u0000LOOMINARY_INLINE_IMG_${idx}\u0000`);
                     } else if (remoteUrl) {
                         out.push(`[图片: ${name}](${encodeMarkdownLinkPath(remoteUrl)})`);
@@ -302,21 +301,26 @@
                     }
                 }
             } else if (b.type === 'attachment') {
-                if (relPath) {
-                    onPathEmitted && onPathEmitted(relPath);
-                    out.push(`[附件: ${escapeBracketText(b.filename || 'attachment')}](${encodeMarkdownLinkPath(relPath)})`);
-                    if (opts.includeTextAttachments && rec && looksLikeTextAsset(rec)) {
-                        const text = decodeAssetTextContent(rec);
-                        if (text.trim()) {
-                            const fence = dynamicFence(text, 4);
-                            const extMatch = String(b.filename || '').match(/\.([A-Za-z0-9]+)$/);
-                            const langTag = extMatch ? (extMatch[1].toLowerCase() === 'md' ? 'markdown' : extMatch[1].toLowerCase()) : 'text';
-                            out.push(`<attachments>\n<file name="${String(b.filename || 'file.txt').replace(/"/g, '')}">\n${fence}${langTag}\n${text}\n${fence}\n</file>\n</attachments>`);
-                        }
+                const label = escapeBracketText(b.filename || rec?.filename || 'attachment');
+                const remote = plainAssetRemoteUrl(b, rec);
+                const text = (opts.includeTextAttachments && rec && looksLikeTextAsset(rec)) ? decodeAssetTextContent(rec) : '';
+                const pushInlineText = () => {
+                    const fence = dynamicFence(text, 4);
+                    const extMatch = String(b.filename || '').match(/\.([A-Za-z0-9]+)$/);
+                    const langTag = extMatch ? (extMatch[1].toLowerCase() === 'md' ? 'markdown' : extMatch[1].toLowerCase()) : 'text';
+                    out.push(`<attachments>\n<file name="${String(b.filename || 'file.txt').replace(/"/g, '')}">\n${fence}${langTag}\n${text}\n${fence}\n</file>\n</attachments>`);
+                };
+                if (opts.imageMode === 'relative') {
+                    if (relPath) {
+                        onPathEmitted && onPathEmitted(relPath);
+                        out.push(`[附件: ${label}](${encodeMarkdownLinkPath(relPath)})`);
+                        if (text.trim()) pushInlineText();
+                    } else {
+                        out.push(remote ? `[附件: ${label}](${encodeMarkdownLinkPath(remote)})` : `[附件: ${label}]`);
                     }
+                } else if (text.trim()) {
+                    pushInlineText();
                 } else {
-                    const remote = plainAssetRemoteUrl(b, rec);
-                    const label = escapeBracketText(b.filename || rec?.filename || 'attachment');
                     out.push(remote ? `[附件: ${label}](${encodeMarkdownLinkPath(remote)})` : `[附件: ${label}]`);
                 }
             } else if (b.type === 'artifact') {
@@ -363,7 +367,7 @@
 
             if (pn.kind === 'thinking' && opts.includeThinking) {
                 const texts = blocks.filter((b) => b.type === 'thinking' && b.text && b.text.trim())
-                    .map((b) => ContentNormalizer.normalizeMarkdown(b.text, { citationMode: opts.citationMode, dilPriority: opts.dilPriority }));
+                    .map((b) => ContentNormalizer.normalizeMarkdown(b.text, { citationMode: opts.citationMode }));
                 if (texts.length) { chunks.push(`**思考摘要**\n\n${texts.join('\n\n')}`); renderedAny = true; }
             } else if (pn.kind === 'tool_call' && opts.includeTools) {
                 for (const b of blocks) {
@@ -612,7 +616,6 @@
             const normalized = ContentNormalizer.normalizeMarkdown(rawRun || '', {
                 metadata,
                 citationMode: opts.citationMode,
-                dilPriority: opts.dilPriority,
                 fallbackMarkdown: node.fallbackMarkdown || ''
             });
             if (normalized.trim()) parts.push(normalized);
@@ -650,7 +653,7 @@
         flushText();
         if (!parts.length && node.rawText && String(node.rawText).trim()) {
             const fallbackText = ContentNormalizer.normalizeMarkdown(node.rawText, {
-                metadata, citationMode: opts.citationMode, dilPriority: opts.dilPriority, fallbackMarkdown: node.fallbackMarkdown || ''
+                metadata, citationMode: opts.citationMode, fallbackMarkdown: node.fallbackMarkdown || ''
             });
             if (fallbackText.trim()) parts.push(fallbackText);
         }
@@ -823,8 +826,6 @@
 
     root.ChatArchive.MarkdownBuilder = {
         DEFAULT_OPTIONS,
-        MARKDOWN_PRESETS,
-        resolveMarkdownPreset,
         normalizeOptions,
         isNodeChecked,
         computeArtifactDownloadName,

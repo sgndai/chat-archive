@@ -41,6 +41,8 @@
         readingWidth: DEFAULT_READING_WIDTH,
         readingFullWidth: false,
         activeSessionId: null,
+        sessionBridgeConnected: false,
+        activeBatchStatus: null,
         activeLibraryConvId: null,
         titleEditing: false,
         openerOrigin: null,
@@ -48,15 +50,13 @@
         settings: {
             commentaryMode: 'omit',
             citationMode: 'links',
-            dilPriority: 'dil',
             includeThinking: false,
             includeTools: false,
             includeTextAttachments: true,
             includeArtifactContent: true,
             includeTimestamps: false,
-            artifactNamingRule: 'original',
-            confirmDownloadName: false,
-            codeWrap: true
+            codeWrap: true,
+            mdEmbedImages: false
         },
         convUi: new Map()
     };
@@ -128,7 +128,7 @@
         const targets = all.length ? all : [b];
         for (const blk of targets) {
             const name = Builder().computeArtifactDownloadName({
-                rule: state.settings.artifactNamingRule,
+                rule: 'original',
                 convTitle: conv ? conv.title : '',
                 title: blk.title,
                 origFilename: blk.filename,
@@ -141,7 +141,7 @@
         }
         if (!result) {
             result = Builder().computeArtifactDownloadName({
-                rule: state.settings.artifactNamingRule,
+                rule: 'original',
                 convTitle: conv ? conv.title : '',
                 title: b.title,
                 origFilename: b.filename,
@@ -229,7 +229,6 @@
                 branchSelection: Adapters().initBranchSelection(conv),
                 scope: scopeSaved === 'all' ? 'all' : 'current',
                 detailTab: 'content',
-                contentSource: 'clean',
                 defaultChecked: savedSel && typeof savedSel.defaultChecked === 'boolean' ? savedSel.defaultChecked : state.defaultSelectionMode !== 'none',
                 manualOverrides: seedManualOverrides(conv, savedSel && savedSel.overrides && typeof savedSel.overrides === 'object' ? savedSel.overrides : {}),
                 markFilter: ['all', 'starred', 'highlighted', 'completed', 'undeleted'].includes(mfSaved) ? mfSaved : 'all',
@@ -311,7 +310,6 @@
         renderLeftList({ keepListScroll: true });
         renderReadingPane();
         refreshMarkExportCounts();
-        refreshOpenExportPreview();
         if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
     }
 
@@ -377,23 +375,14 @@
         return wrap;
     }
 
-    function getNodeSourceText(conv, node, sourceKey) {
-        if (sourceKey === 'json') return formatNodeRawJson(node);
-        if (sourceKey === 'raw') return nodeRawText(node);
-        if (sourceKey === 'fallback') return getCleanedText(conv, node, 'fallback');
-        return getCleanedText(conv, node, 'clean');
-    }
-
-    async function copyNodeText(nodeId, sourceKey) {
+    async function copyNodeText(nodeId) {
         const conv = currentConv();
         if (!conv) return false;
         const node = conv.nodesById.get(nodeId);
         if (!node) return false;
-        const key = sourceKey || getConvUi(conv).contentSource || 'clean';
-        const text = getNodeSourceText(conv, node, key);
+        const text = getCleanedText(conv, node);
         const ok = await copyText(text);
-        const label = key === 'raw' ? '原文' : key === 'json' ? 'JSON' : key === 'fallback' ? 'fallbackMarkdown' : '清洗后';
-        if (ok) showToast(`已复制本条消息（${label}，${text.length} 字符）`);
+        if (ok) showToast(`已复制本条消息（${text.length} 字符）`);
         else showToast('复制失败，请检查浏览器剪贴板权限');
         return ok;
     }
@@ -479,13 +468,11 @@
         return fromBlocks || node.rawText || '';
     }
 
-    function getCleanedText(conv, node, sourceMode) {
+    function getCleanedText(conv, node) {
         const meta = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
-        const dilPriority = sourceMode === 'fallback' ? 'fallback' : state.settings.dilPriority;
         return Normalizer().normalizeMarkdown(nodeRawText(node), {
             metadata: meta,
             citationMode: 'links',
-            dilPriority,
             fallbackMarkdown: node.fallbackMarkdown || ''
         });
     }
@@ -500,7 +487,7 @@
     }
 
     function summaryOf(conv, node) {
-        const clean = getCleanedText(conv, node, 'clean');
+        const clean = getCleanedText(conv, node);
         const codeBlocks = [];
         clean.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code) => { codeBlocks.push(code); return ' '; });
         let summary;
@@ -560,7 +547,6 @@
         setNodeChecked(conv, node, checked);
         updateCheckedSummary();
         syncDetailCheckDom();
-        refreshOpenExportPreview();
         persistSelectionSnapshot(conv);
     }
 
@@ -666,12 +652,6 @@
         applyBranchIndex(conv, node, info, nextIdx);
     }
 
-    function switchBranchToIndex(conv, node, targetIdx) {
-        const info = Adapters().getBranchInfo(conv, node, getConvUi(conv).branchSelection);
-        if (!info || targetIdx < 0 || targetIdx >= info.siblings.length) return;
-        applyBranchIndex(conv, node, info, targetIdx);
-    }
-
     // ----- DOM builders for controls -----
 
     function makeCheckbox(checked, onChange, labelText, onShiftClick = null) {
@@ -739,7 +719,6 @@
         setTimeout(syncAllRowDomChecked, 0);
         updateCheckedSummary();
         syncDetailCheckDom();
-        refreshOpenExportPreview();
         persistSelectionSnapshot(conv);
     }
 
@@ -1342,60 +1321,6 @@
         }
     }
 
-    function normalizeContentSource(view, node) {
-        if (view === 'json' || view === 'raw') return view;
-        if (view === 'fallback' && node && node.fallbackMarkdown && node.fallbackMarkdown.trim()) return 'fallback';
-        return 'clean';
-    }
-
-    function buildViewModeSegment(conv, node) {
-        const ui = getConvUi(conv);
-        const seg = document.createElement('div');
-        seg.className = 'seg-group source-switch detail-view-seg';
-        const modes = [{ key: 'clean', label: '渲染' }];
-        if (node.fallbackMarkdown && node.fallbackMarkdown.trim()) modes.push({ key: 'fallback', label: 'Fallback' });
-        modes.push({ key: 'raw', label: '原文' });
-        modes.push({ key: 'json', label: 'JSON' });
-        const activeKey = normalizeContentSource(ui.contentSource, node);
-        for (const s of modes) {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = 'seg-btn' + (s.key === 'json' ? ' source-json-btn' : '') + (activeKey === s.key ? ' active' : '');
-            b.textContent = s.label;
-            b.dataset.contentSource = s.key;
-            b.dataset.view = s.key;
-            b.addEventListener('click', (e) => { e.stopPropagation(); ui.contentSource = s.key; renderReadingPane(); });
-            seg.appendChild(b);
-        }
-        wireWheelCycle(seg, { key: 'detail-view' });
-        return seg;
-    }
-
-    function formatNodeRawJson(node) {
-        try { return JSON.stringify(node ? node.rawRef : null, null, 2) ?? 'null'; } catch (_) { return String(node && node.rawRef); }
-    }
-
-    function buildInlineJsonView(node) {
-        const text = formatNodeRawJson(node);
-        const wrap = document.createElement('div');
-        wrap.className = 'code-wrap json-inline-wrap';
-        const pre = document.createElement('pre');
-        pre.className = 'raw-original-text json-view-pre';
-        pre.textContent = text;
-        markCodeWrapTarget(pre);
-        wrap.appendChild(pre);
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'copy-code-btn copy-json-btn';
-        btn.textContent = '复制 JSON';
-        btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            copyText(text).then(() => showToast('JSON 已复制'));
-        });
-        wrap.appendChild(btn);
-        return wrap;
-    }
-
     const HL5_COLORS = ['yellow', 'green', 'blue', 'pink', 'purple'];
     const HL5_LABELS = { yellow: '黄色', green: '绿色', blue: '蓝色', pink: '粉色', purple: '紫色' };
     const HL_TRASH_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></svg>';
@@ -1973,26 +1898,12 @@
     }
 
     function renderNodeBodyForCurrentView(bodyEl, conv, node) {
-        const ui = getConvUi(conv);
-        const view = normalizeContentSource(ui.contentSource, node);
-        if (view === 'json') {
-            bodyEl.appendChild(buildInlineJsonView(node));
-            return;
-        }
-        if (view === 'raw' && (node.rawSourceText || nodeRawText(node)).trim()) {
-            const pre = document.createElement('pre');
-            pre.className = 'raw-original-text raw-view-text';
-            pre.textContent = node.rawSourceText || nodeRawText(node);
-            bodyEl.appendChild(pre);
-            return;
-        }
-        renderOrderedContentBlocks(bodyEl, conv, node, view === 'fallback' ? 'fallback' : 'clean');
+        renderOrderedContentBlocks(bodyEl, conv, node, 'clean');
         bodyEl.dataset.nodeId = node.id;
         applyHighlightsToContainer(bodyEl, highlightsForNode(conv, node.id));
     }
 
     function buildDetailCard(conv, node, base) {
-        const ui = getConvUi(conv);
         const wrap = document.createElement('div');
         wrap.className = 'detail-container';
         const card = document.createElement('div');
@@ -2038,13 +1949,6 @@
         const actions = document.createElement('div');
         actions.className = 'detail-header-actions';
 
-        actions.appendChild(buildViewModeSegment(conv, node));
-
-        const sep1 = document.createElement('span');
-        sep1.className = 'header-sep';
-        sep1.setAttribute('aria-hidden', 'true');
-        actions.appendChild(sep1);
-
         actions.appendChild(buildMarkButtons(conv, node, true));
 
         const sep2 = document.createElement('span');
@@ -2052,7 +1956,7 @@
         sep2.setAttribute('aria-hidden', 'true');
         actions.appendChild(sep2);
 
-        actions.appendChild(makeCopyNodeButton(conv, node, ui.contentSource));
+        actions.appendChild(makeCopyNodeButton(conv, node));
 
         const checkLabel = document.createElement('label');
         checkLabel.className = 'check-inline';
@@ -2230,12 +2134,9 @@
     function downloadArtifactBlock(conv, b) {
         const targetConv = conv || currentConv();
         const fallbackExt = artifactExtOf(b);
-        const defName = targetConv ? computeArtifactNameFor(targetConv, b) : safeDownloadFileName(b.filename, `${b.title || 'artifact'}${fallbackExt}`);
-        confirmDownloadNameDialog(defName, '确认产物下载文件名').then((chosen) => {
-            if (!chosen) return;
-            downloadBlob(b.content || '', chosen, mimeForLanguage(b.language, chosen));
-            showToast(`已下载产物：${chosen}`);
-        });
+        const chosen = targetConv ? computeArtifactNameFor(targetConv, b) : safeDownloadFileName(b.filename, `${b.title || 'artifact'}${fallbackExt}`);
+        downloadBlob(b.content || '', chosen, mimeForLanguage(b.language, chosen));
+        showToast(`已下载产物：${chosen}`);
     }
 
     function buildArtifactCardElement(b, conv) {
@@ -2441,19 +2342,19 @@
         return box;
     }
 
-    function makeCopyNodeButton(conv, node, sourceKey) {
+    function makeCopyNodeButton(conv, node) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn btn-small btn-copy-node';
         btn.dataset.copyNodeId = node.id;
-        btn.title = '复制本条消息当前文本源内容';
+        btn.title = '复制本条消息 Markdown 文本';
         btn.innerHTML = COPY_BTN_ICON_SVG;
         const label = document.createElement('span');
         label.textContent = '复制本条';
         btn.appendChild(label);
         btn.addEventListener('click', async (e) => {
             e.stopPropagation();
-            const ok = await copyNodeText(node.id, sourceKey || 'clean');
+            const ok = await copyNodeText(node.id);
             if (ok) {
                 label.textContent = '已复制';
                 setTimeout(() => { if (label.isConnected) label.textContent = '复制本条'; }, 1200);
@@ -2464,8 +2365,8 @@
 
     function looksLikeTextMime(mime, filename) {
         const m = String(mime || '').toLowerCase();
-        if (m.startsWith('text/') || /json|csv|xml|javascript|markdown/.test(m)) return true;
-        return /\.(txt|md|markdown|csv|json|jsonl|py|js|ts|html|css|xml|yaml|yml|sql)$/i.test(String(filename || ''));
+        if (m.startsWith('text/') || /json|xml|javascript|x-sh|csv/.test(m)) return true;
+        return /\.(txt|md|markdown|json|jsonl|csv|tsv|py|js|jsx|ts|tsx|mjs|cjs|html|htm|css|scss|less|xml|yaml|yml|toml|ini|cfg|conf|env|sql|sh|bash|zsh|ps1|bat|tex|c|cpp|cc|h|hpp|java|kt|swift|rs|go|rb|php|lua|r|vue|svelte|log)$/i.test(String(filename || ''));
     }
 
     function isSafeHttpUrl(u) { return /^https?:\/\//i.test(String(u || '')); }
@@ -2482,18 +2383,30 @@
         retryWatchdogTimers.clear();
     }
 
+    function hasLiveSourceSession() {
+        return Boolean(state.activeSessionId && (
+            state.sessionBridgeConnected ||
+            (window.opener && !window.opener.closed)
+        ));
+    }
+
+    function sendToSourceSession(payload) {
+        const sessionId = (payload && payload.sessionId) || state.activeSessionId || '';
+        const body = Object.assign({}, payload, { sessionId });
+        let delivered = false;
+        try { window.postMessage(body, window.location.origin); delivered = true; }
+        catch (_) { try { window.postMessage(body, '*'); delivered = true; } catch (__) {} }
+        if (window.opener && !window.opener.closed) {
+            const origin = resolveOpenerTargetOrigin() || '*';
+            try { window.opener.postMessage(body, origin); delivered = true; }
+            catch (_) { try { window.opener.postMessage(body, '*'); delivered = true; } catch (__) {} }
+        }
+        return delivered;
+    }
+
     function retryAssetInBackground(assetId) {
-        const opener = window.opener;
-        if (!opener || opener.closed) {
-            showToast('原采集页已关闭：请点「下载/查看原文件」直接下载，或回原采集页重新打开预览');
-            return false;
-        }
-        let targetOrigin = state.openerOrigin || '';
-        if (!targetOrigin && document.referrer) {
-            try { targetOrigin = new URL(document.referrer).origin; } catch (_) {}
-        }
-        if (!targetOrigin) {
-            showToast('无法确认原采集页来源，请点原链接直接下载');
+        if (!hasLiveSourceSession()) {
+            showToast('原采集页不在线：请点「下载/查看原文件」直接下载，或回原采集页重新打开预览');
             return false;
         }
         const sessionId = state.activeSessionId || '';
@@ -2506,8 +2419,8 @@
             const conv = currentConv();
             if (conv) patchAssetSlotsInDom(conv, assetId);
             showToast('原采集页未响应，请确认原标签页未刷新或关闭');
-        }, 25000));
-        try { opener.postMessage({ type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId }, targetOrigin); } catch (_) {}
+        }, state.sessionBridgeConnected ? 90000 : 25000));
+        sendToSourceSession({ type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId });
         showToast('已请求原采集页后台重试内嵌该附件');
         return true;
     }
@@ -2557,7 +2470,7 @@
         nameEl.textContent = fullName;
         box.appendChild(nameEl);
 
-        const embedded = Boolean(rec && rec.data && rec.status !== 'failed' && !b.failed);
+        const embedded = Boolean(rec && (rec.data || rec.blob || rec.rawBuffer || rec._decodedText) && rec.status !== 'failed' && !b.failed);
         const rawError = String(b.error || rec?.error || '下载失败');
         const size = b.size || rec?.size || 0;
         const mime = b.mimeType || rec?.mime_type || '';
@@ -2614,17 +2527,16 @@
         const detailParts = [];
         if (mime) detailParts.push(mime);
         if (size) detailParts.push(Adapters().formatBytes(size));
-        if (isPendingAsset) shortParts.push('离线转存中…');
+        if (isPendingAsset) shortParts.push('下载中');
         else if (embedded) shortParts.push('已内嵌');
         else if (rec?.status === 'skipped' || b.status === 'skipped') shortParts.push('未内嵌');
         else if (b.error || rec?.error) shortParts.push('未内嵌');
-        else shortParts.push(b.remoteUrl ? '在线' : '仅文件名');
+        else shortParts.push(b.remoteUrl ? '在线' : '未内嵌');
 
         if (embedded) detailParts.push('已内嵌');
-        else if (isPendingAsset) detailParts.push('离线转存中，可点原链接查看');
-        else if (rec?.status === 'skipped' || b.status === 'skipped') detailParts.push('已跳过内嵌（可在线按需加载）');
+        else if (isPendingAsset) detailParts.push('下载中');
         else if (b.error || rec?.error) detailParts.push(`未内嵌（${rawError}）`);
-        else detailParts.push(b.remoteUrl ? '未内嵌，提供原链接' : '仅保留文件名记录');
+        else detailParts.push(b.remoteUrl ? '未内嵌 · 在线' : '未内嵌');
 
         metaEl.textContent = shortParts.join(' · ');
         metaEl.title = detailParts.join(' · ');
@@ -2635,9 +2547,10 @@
             actions.appendChild(makeChipActionBtn('button', 'attachment-download-btn', '下载附件', DOWNLOAD_ICON_SVG, () => {
                 try {
                     const mimeType = b.mimeType || rec.mime_type || 'application/octet-stream';
-                    const blob = rec.encoding === 'utf8'
-                        ? new Blob([rec.data], { type: `${mimeType};charset=utf-8` })
-                        : new Blob([base64ToUint8Array(rec.data)], { type: mimeType });
+                    const blob = ensureRecordBlob(rec, mimeType) || (rec.encoding === 'utf8' || typeof rec.data === 'string'
+                        ? new Blob([rec.data || ''], { type: `${mimeType};charset=utf-8` })
+                        : null);
+                    if (!blob) throw new Error('附件内容尚未就绪');
                     downloadBlob(blob, b.filename || rec.filename || 'attachment', mimeType);
                     showToast(`已下载附件：${b.filename || rec.filename}`);
                 } catch (err) { showToast(`附件下载失败：${err.message || err}`); }
@@ -2645,7 +2558,7 @@
         }
 
         const isSkippedAsset = rec?.status === 'skipped' || b.status === 'skipped';
-        const hasOnlineSource = Boolean(state.activeSessionId && window.opener && !window.opener.closed);
+        const hasOnlineSource = hasLiveSourceSession();
         if (!isPendingAsset && !embedded && b.assetId && (isSkippedAsset || hasOnlineSource)) {
             const aid = b.assetId;
             const isRetrying = state.retryingAssetIds.has(aid);
@@ -2684,20 +2597,6 @@
             nameEl.setAttribute('tabindex', '0');
             nameEl.title = `${fullName}（点击展开/收起文本预览） · ${detailParts.join(' · ')}`;
         }
-        return box;
-    }
-
-    function buildPendingMediaElement(b, labelKind) {
-        const box = document.createElement('div');
-        box.className = 'media-block asset-pending';
-        const spin = document.createElement('span');
-        spin.className = 'asset-spinner';
-        spin.setAttribute('aria-hidden', 'true');
-        box.appendChild(spin);
-        const txt = document.createElement('span');
-        txt.className = 'asset-pending-text';
-        txt.textContent = `${labelKind || (b.type === 'image' ? '图片' : '附件')}后台下载中… · ${b.filename || 'attachment'}`;
-        box.appendChild(txt);
         return box;
     }
 
@@ -2844,17 +2743,12 @@
         if (!clean.length) return false;
         const key = `${state.activeSessionId}:${clean.join(',')}`;
         if (key === lastPrioritizeKey) return false;
-        const opener = window.opener;
-        if (!opener || opener.closed) return false;
-        const targetOrigin = resolveOpenerTargetOrigin();
-        if (!targetOrigin || targetOrigin === 'null') return false;
-        try {
-            opener.postMessage({ type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId: state.activeSessionId, assetIds: clean }, targetOrigin);
+        if (!hasLiveSourceSession()) return false;
+        if (sendToSourceSession({ type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId: state.activeSessionId, assetIds: clean })) {
             lastPrioritizeKey = key;
             return true;
-        } catch (_) {
-            return false;
         }
+        return false;
     }
 
     function requestPrioritizeForContainer(rootEl) {
@@ -3211,10 +3105,9 @@
         return rec.encoding === 'utf8' ? rec.data : new TextDecoder('utf-8').decode(base64ToUint8Array(rec.data));
     }
 
-    function renderOrderedContentBlocks(container, conv, node, sourceMode) {
+    function renderOrderedContentBlocks(container, conv, node) {
         const blocks = Array.isArray(node.blocks) ? node.blocks : [];
         const meta = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
-        const dilPriority = sourceMode === 'fallback' ? 'fallback' : state.settings.dilPriority;
         const textBuf = [];
         const imageBlocks = [];
         const attachBlocks = [];
@@ -3240,7 +3133,6 @@
             const md = rawRun.trim() ? Normalizer().normalizeMarkdown(rawRun, {
                 metadata: meta,
                 citationMode: 'links',
-                dilPriority,
                 fallbackMarkdown: node.fallbackMarkdown || ''
             }) : '';
             if (md.trim()) {
@@ -3315,7 +3207,7 @@
         for (const b of otherBlocks) renderSingleNonTextBlock(container, conv, b);
 
         if (!container.children.length) {
-            const md = getCleanedText(conv, node, sourceMode);
+            const md = getCleanedText(conv, node);
             if (md && md.trim()) {
                 const mdDiv = document.createElement('div');
                 mdDiv.className = 'md-content';
@@ -3328,10 +3220,6 @@
                 container.appendChild(p);
             }
         }
-    }
-
-    function appendMediaBlocks(container, conv, blocks) {
-        for (const b of blocks || []) renderSingleNonTextBlock(container, conv, b);
     }
 
     function blocksSomeSubagent(blocks) {
@@ -3454,7 +3342,7 @@
                 if (b.type === 'thinking') {
                     const mdDiv = document.createElement('div');
                     mdDiv.className = 'md-content';
-                    const clean = Normalizer().normalizeMarkdown(b.text || '', { citationMode: 'links', dilPriority: state.settings.dilPriority });
+                    const clean = Normalizer().normalizeMarkdown(b.text || '', { citationMode: 'links' });
                     renderMarkdownSafeInto(mdDiv, clean);
                     body.appendChild(mdDiv);
                 } else if (b.type === 'subagent') {
@@ -3547,8 +3435,7 @@
 
             const actions = document.createElement('span');
             actions.className = 'stream-item-actions';
-            actions.appendChild(buildViewModeSegment(conv, node));
-            actions.appendChild(makeCopyNodeButton(conv, node, normalizeContentSource(ui.contentSource, node)));
+            actions.appendChild(makeCopyNodeButton(conv, node));
             actions.appendChild(detailBtn);
             head.appendChild(actions);
 
@@ -4325,24 +4212,14 @@
         if (!conv) { showToast('请先打开归档'); return false; }
         if (!root.JSZip && !(typeof globalThis !== 'undefined' && globalThis.JSZip)) { showToast('ZIP 组件未加载，请刷新页面重试'); return false; }
         const targetNodes = getExportTargetNodes(conv);
-        await waitForPendingAssetsInNodes(conv, targetNodes);
-        const plan = Builder().buildExportPlan(conv, Object.assign({}, builderOptions(conv), { imageMode: 'relative' }));
         const baseName = sanitizeFilename(conv.title || 'conversation');
-        const chosen = await confirmDownloadNameDialog(`${baseName}.zip`, '确认 ZIP 下载文件名');
-        if (!chosen) return false;
-        const innerBase = chosen.replace(/\.zip$/i, '') || baseName;
-        const blob = await buildZipBlobFromPlan(plan, innerBase);
-        downloadBlob(blob, chosen, 'application/zip');
-        showToast(`已导出 ZIP（内嵌附件 ${plan.attachmentFiles.length} 个${plan.attachmentMissingCount ? `，${plan.attachmentMissingCount} 个仅保留文件名标记` : ''}）`);
-        return true;
-    }
-
-    function openRawModal(data, title) {
-        let text = '';
-        try { text = JSON.stringify(data, null, 2); } catch (_) { text = String(data); }
-        $('raw-modal-title').textContent = title || '原始数据';
-        $('raw-modal-body').textContent = text;
-        $('raw-modal').hidden = false;
+        return runWithExportLock('zip:current', async () => {
+            return performZipDownload(
+                conv, targetNodes,
+                (mode) => Builder().buildExportPlan(conv, Object.assign({}, builderOptions(conv), { imageMode: mode })),
+                `${baseName}.zip`, baseName, ''
+            );
+        });
     }
 
     let lbItems = [];
@@ -4354,22 +4231,18 @@
     const hdFullRequested = new Map();
 
     function hasLiveFullResSession() {
-        const op = window.opener;
-        const origin = resolveOpenerTargetOrigin();
-        return Boolean(state.activeSessionId && op && !op.closed && origin && origin !== 'null');
+        return hasLiveSourceSession();
     }
 
     function sendFullResAssetRequest(assetId) {
         if (!assetId || !hasLiveFullResSession()) return false;
         const key = state.activeSessionId + ':' + assetId;
         if (hdFullRequested.has(key)) return true;
-        const op = window.opener;
-        const origin = resolveOpenerTargetOrigin();
-        try {
-            op.postMessage({ type: 'LOOMINARY_RETRY_ASSET', sessionId: state.activeSessionId, assetId, fullRes: true }, origin);
+        if (sendToSourceSession({ type: 'LOOMINARY_RETRY_ASSET', sessionId: state.activeSessionId, assetId, fullRes: true })) {
             hdFullRequested.set(key, Date.now());
             return true;
-        } catch (_) { return false; }
+        }
+        return false;
     }
 
     function maybeUpgradeLightboxFullRes() {
@@ -4572,54 +4445,177 @@
         return Builder().getCandidateMessageNodes(conv, opts).filter((n) => Builder().isNodeChecked(n, opts));
     }
 
-    function waitForPendingAssetsInNodes(conv, targetNodes, timeoutMs = 25000) {
-        if (!conv || !Array.isArray(targetNodes)) return Promise.resolve(true);
-        const pendingIds = [];
-        const seen = new Set();
-        for (const n of targetNodes) {
-            for (const b of (n && n.blocks) || []) {
-                if (!b || !b.assetId || seen.has(b.assetId)) continue;
-                const rec = conv.assets ? conv.assets[b.assetId] : null;
-                if (rec && rec.status === 'pending') { seen.add(b.assetId); pendingIds.push(b.assetId); }
-            }
-        }
-        if (!pendingIds.length) return Promise.resolve(true);
-        const opener = typeof window !== 'undefined' ? window.opener : null;
-        if (!state.activeSessionId || !opener || opener.closed) return Promise.resolve(false);
+    const exportInFlightLocks = new Set();
 
-        showToast(`正在等待所选消息的 ${pendingIds.length} 项附件转存完成…`);
+    function runWithExportLock(lockKey, fn) {
+        if (exportInFlightLocks.has(lockKey)) return Promise.resolve(false);
+        exportInFlightLocks.add(lockKey);
+        return Promise.resolve()
+            .then(fn)
+            .catch((err) => { showToast('导出失败：' + (err && err.message ? err.message : String(err))); return false; })
+            .finally(() => { exportInFlightLocks.delete(lockKey); });
+    }
+
+    function requestSourceAssetsBatch(rawItems, labelPrefix = '正在拉取 ZIP 完整附件') {
+        const merged = new Map();
+        for (const it of rawItems || []) {
+            const id = String((it && it.assetId) || '');
+            if (!id) continue;
+            const prev = merged.get(id);
+            merged.set(id, { assetId: id, fullRes: Boolean((prev && prev.fullRes) || (it && it.fullRes)) });
+        }
+        const items = Array.from(merged.values());
+        if (!items.length) return Promise.resolve({ online: true, total: 0, updated: 0 });
+        if (!hasLiveSourceSession()) return Promise.resolve({ online: false, total: items.length, updated: 0 });
+        const sessionId = state.activeSessionId;
+        const batchId = `batch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        const idSet = new Set(items.map((x) => x.assetId));
+        const updatedIds = new Set();
         return new Promise((resolve) => {
-            let done = false;
-            const finish = (val) => {
-                if (done) return;
-                done = true;
-                window.removeEventListener('message', onMsg);
-                clearInterval(pollTimer);
-                clearTimeout(timer);
-                resolve(val);
+            let settled = false;
+            const bumpStatus = () => {
+                state.activeBatchStatus = { text: `${labelPrefix} (${updatedIds.size}/${items.length})…` };
+                updateAssetSyncStatus();
             };
-            const allSettled = () => pendingIds.every((id) => {
-                const rec = conv.assets ? conv.assets[id] : null;
-                return !rec || rec.status !== 'pending';
-            });
+            const finish = (online, timedOut = false) => {
+                if (settled) return;
+                settled = true;
+                window.removeEventListener('message', onMsg);
+                clearTimeout(timer);
+                state.activeBatchStatus = null;
+                updateAssetSyncStatus();
+                resolve({ online, timedOut, total: items.length, updated: updatedIds.size });
+            };
             const onMsg = (event) => {
-                const data = event && event.data;
-                if (!data || typeof data !== 'object') return;
-                if (data.sessionId !== state.activeSessionId) return;
-                if (data.type === 'LOOMINARY_ASSETS_DONE') finish(true);
-                else if (data.type === 'LOOMINARY_ASSET_UPDATE' || data.type === 'LOOMINARY_ASSET_BATCH') {
-                    if (allSettled()) finish(true);
+                const d = event && event.data;
+                if (!d || typeof d !== 'object' || d.sessionId !== sessionId) return;
+                if (d.type === 'CA_ASSETS_BATCH_DONE' && d.batchId === batchId) { finish(true); return; }
+                if (d.type === 'LOOMINARY_ASSET_UPDATE' || d.type === 'LOOMINARY_ASSET_BATCH') {
+                    const list = Array.isArray(d.updates) ? d.updates : (d.assetId ? [{ assetId: d.assetId, record: d.record }] : []);
+                    for (const u of list) {
+                        const aid = String((u && u.assetId) || '');
+                        if (aid && idSet.has(aid)) updatedIds.add(aid);
+                    }
+                    bumpStatus();
+                    if (updatedIds.size >= items.length) finish(true);
                 }
             };
             window.addEventListener('message', onMsg);
-            const pollTimer = setInterval(() => { if (allSettled()) finish(true); }, 200);
-            const timer = setTimeout(() => finish(allSettled()), timeoutMs);
-            try {
-                const origin = resolveOpenerTargetOrigin();
-                opener.postMessage({ type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId: state.activeSessionId, assetIds: pendingIds }, origin);
-            } catch (_) {}
-            if (allSettled()) finish(true);
+            const timer = setTimeout(() => finish(true, true), 180000);
+            bumpStatus();
+            sendToSourceSession({ type: 'CA_FETCH_ASSETS_BATCH', sessionId, batchId, items });
         });
+    }
+
+    function collectZipBackfillItems(conv, targetNodes) {
+        const byId = new Map();
+        for (const n of targetNodes || []) {
+            for (const b of (n && n.blocks) || []) {
+                if (!b || (b.type !== 'image' && b.type !== 'attachment') || !b.assetId || byId.has(b.assetId)) continue;
+                const rec = conv.assets ? conv.assets[b.assetId] : null;
+                if (b.type === 'image') {
+                    if (!rec || rec.status !== 'embedded' || rec.quality !== 'full') byId.set(b.assetId, { assetId: b.assetId, fullRes: true });
+                } else {
+                    const hasContent = Boolean(rec && (rec.data || rec.blob || rec.rawBuffer || (typeof rec._decodedText === 'string' && rec._decodedText)));
+                    if (!rec || rec.status !== 'embedded' || !hasContent) byId.set(b.assetId, { assetId: b.assetId, fullRes: false });
+                }
+            }
+        }
+        return Array.from(byId.values());
+    }
+
+    function collectMissingImageItems(conv, targetNodes) {
+        const seen = new Set();
+        const out = [];
+        for (const n of targetNodes || []) {
+            for (const b of (n && n.blocks) || []) {
+                if (!b || b.type !== 'image' || !b.assetId || seen.has(b.assetId)) continue;
+                seen.add(b.assetId);
+                const rec = conv.assets ? conv.assets[b.assetId] : null;
+                if (!rec || rec.status !== 'embedded' || (!rec.data && !rec.blob && !rec.rawBuffer)) {
+                    out.push({ assetId: b.assetId, fullRes: false });
+                }
+            }
+        }
+        return out;
+    }
+
+    async function performMarkdownDownload(conv, targetNodes, embedImages, buildPlanFn, chosen) {
+        if (!embedImages) {
+            await ensureTextAttachmentsDecoded(conv, targetNodes);
+            const plan = buildPlanFn('link');
+            if (!plan || !plan.markdown || !plan.markdown.trim()) { showToast('当前没有可导出的内容'); return false; }
+            downloadBlob(plan.markdown, chosen, 'text/markdown;charset=utf-8');
+            showToast(`已下载纯文本 Markdown（${plan.stats ? plan.stats.floors : 0} 楼，未嵌图）`);
+            return true;
+        }
+        const missingImages = collectMissingImageItems(conv, targetNodes);
+        let note = '';
+        if (missingImages.length) {
+            if (hasLiveSourceSession()) {
+                sendToSourceSession({ type: 'LOOMINARY_PRIORITIZE_ASSETS', sessionId: state.activeSessionId, assetIds: missingImages.map((x) => x.assetId) });
+                const res = await requestSourceAssetsBatch(missingImages, '正在补拉 Markdown 图片');
+                if (res.timedOut) note = '部分图片补拉超时，已回退远程链接';
+            } else {
+                note = '源页面不在线，未内嵌图片保留远程链接';
+            }
+        }
+        await hydrateInlineBase64ForNodes(conv, targetNodes);
+        await ensureTextAttachmentsDecoded(conv, targetNodes);
+        const plan = buildPlanFn('inline-data');
+        if (!plan || !plan.markdown || !plan.markdown.trim()) { showToast('当前没有可导出的内容'); return false; }
+        downloadBlob(plan.markdown, chosen, 'text/markdown;charset=utf-8');
+        showToast(`已下载带图 Markdown（${plan.stats ? plan.stats.floors : 0} 楼）${note ? ' · ' + note : ''}`);
+        return true;
+    }
+
+    async function performZipDownload(conv, targetNodes, buildPlanFn, chosen, innerBase, extraLabel = '') {
+        const backfillItems = collectZipBackfillItems(conv, targetNodes);
+        let note = '';
+        if (backfillItems.length) {
+            if (hasLiveSourceSession()) {
+                const res = await requestSourceAssetsBatch(backfillItems, '正在拉取 ZIP 完整附件');
+                if (res.timedOut) note = '部分附件补拉超时，已按当前内嵌内容打包';
+            } else {
+                note = `源页面不在线，${backfillItems.length} 项附件未在线补拉，已按当前内嵌内容打包`;
+            }
+        }
+        await ensureTextAttachmentsDecoded(conv, targetNodes);
+        const plan = buildPlanFn('relative');
+        if (!plan || !plan.markdown || !plan.markdown.trim()) { showToast('当前没有可导出的正文内容'); return false; }
+        const blob = await buildZipBlobFromPlan(plan, innerBase);
+        downloadBlob(blob, chosen, 'application/zip');
+        const embeddedCount = (plan.attachmentFiles || []).length;
+        const missing = plan.attachmentMissingCount || 0;
+        const baseSummary = `${extraLabel}内嵌附件 ${embeddedCount} 个${missing ? `，${missing} 项保留外链/文件名` : ''}`;
+        showToast(`已导出 ZIP（${baseSummary}${note ? '；' + note : ''}）`);
+        return true;
+    }
+
+    function ensureTextAttachmentsDecoded(conv, targetNodes) {
+        if (!conv || !conv.assets || !Array.isArray(targetNodes)) return Promise.resolve();
+        const seen = new Set();
+        const pendingBlobs = [];
+        for (const n of targetNodes) {
+            for (const b of (n && n.blocks) || []) {
+                if (!b || b.type !== 'attachment' || !b.assetId || seen.has(b.assetId)) continue;
+                seen.add(b.assetId);
+                const rec = conv.assets[b.assetId];
+                if (!rec || rec.status === 'failed' || b.failed) continue;
+                if (typeof rec._decodedText === 'string') continue;
+                if (typeof rec.data === 'string' && rec.data) continue;
+                if (rec.blob && typeof rec.blob.text === 'function' && looksLikeTextMime(b.mimeType || rec.mime_type, b.filename || rec.filename)) {
+                    pendingBlobs.push(rec);
+                }
+            }
+        }
+        if (!pendingBlobs.length) return Promise.resolve();
+        return Promise.all(pendingBlobs.map(async (rec) => {
+            try {
+                const text = await rec.blob.text();
+                Object.defineProperty(rec, '_decodedText', { value: text, writable: true, configurable: true, enumerable: false });
+            } catch (_) {}
+        })).then(() => undefined);
     }
 
     async function hydrateInlineBase64ForNodes(conv, targetNodes) {
@@ -4647,73 +4643,27 @@
     function syncExportSettingsControls() {
         document.querySelectorAll('input[name="opt-commentary"]').forEach((r) => { r.checked = r.value === state.settings.commentaryMode; });
         document.querySelectorAll('input[name="opt-citation"]').forEach((r) => { r.checked = r.value === state.settings.citationMode; });
-        document.querySelectorAll('input[name="opt-dil"]').forEach((r) => { r.checked = r.value === state.settings.dilPriority; });
+        document.querySelectorAll('input[name="opt-md-embed-images"]').forEach((r) => { r.checked = (r.value === 'true') === Boolean(state.settings.mdEmbedImages); });
         $('opt-include-thinking').checked = Boolean(state.settings.includeThinking);
         $('opt-include-tools').checked = Boolean(state.settings.includeTools);
         $('opt-include-text-attachments').checked = Boolean(state.settings.includeTextAttachments);
         $('opt-include-artifact').checked = Boolean(state.settings.includeArtifactContent);
         if ($('opt-include-timestamps')) $('opt-include-timestamps').checked = Boolean(state.settings.includeTimestamps);
-        if ($('artifact-naming-rule')) $('artifact-naming-rule').value = state.settings.artifactNamingRule || 'original';
-        if ($('opt-confirm-download-name')) $('opt-confirm-download-name').checked = Boolean(state.settings.confirmDownloadName);
-        syncMdPresetButtons();
-    }
-
-    function syncMdPresetButtons() {
-        const active = Builder().resolveMarkdownPreset(state.settings);
-        document.querySelectorAll('#md-preset-group [data-md-preset]').forEach((btn) => {
-            const on = btn.dataset.mdPreset === active;
-            btn.classList.toggle('active', on);
-            btn.setAttribute('aria-pressed', String(on));
-        });
-    }
-
-    function applyMarkdownPreset(presetKey, persist = true) {
-        const preset = Builder().MARKDOWN_PRESETS[presetKey];
-        if (!preset) return false;
-        state.settings.includeThinking = Boolean(preset.includeThinking);
-        state.settings.includeTools = Boolean(preset.includeTools);
-        if (persist) persistSettings();
-        syncExportSettingsControls();
-        renderExportPreview();
-        return true;
     }
 
     function persistSettings() { lsSet(LS_KEYS.settings, JSON.stringify(state.settings)); }
 
-    function renderExportPreview() {
-        if (typeof document === 'undefined' || !document.getElementById('export-preview-source')) return;
-        const details = $('export-source-details');
-        const summary = $('export-source-summary');
-        if (!details || !summary || !details.isConnected) return;
-        const isOpen = Boolean(details.open);
-        if (isOpen) {
-            const { markdown, stats } = buildCurrentExport({ imageMode: 'link' });
-            summary.textContent = `展开预览将导出的 Markdown 文本（当前左侧已勾选 ${stats.floors} 条消息 · 共 ${stats.charCount.toLocaleString()} 字）`;
-            $('export-preview-source').value = markdown;
-        } else {
-            const conv = currentConv();
-            if (conv) {
-                const { stats } = buildCurrentExport({ imageMode: 'link' });
-                summary.textContent = `展开预览将导出的 Markdown 文本（当前左侧已勾选 ${stats.floors} 条消息 · 共 ${stats.charCount.toLocaleString()} 字）`;
-            }
-            $('export-preview-source').value = '';
-        }
-    }
-
-    function refreshOpenExportPreview() {
-        if (!$('export-modal').hidden) renderExportPreview();
-    }
-
     function openExportModal() {
         if (!currentConv()) { showToast('请先打开一份 .json 归档'); return; }
         syncExportSettingsControls();
-        renderExportPreview();
         $('export-modal').hidden = false;
     }
 
     function closeExportModal() { $('export-modal').hidden = true; }
 
     async function copyMarkdown() {
+        const conv = currentConv();
+        if (conv) await ensureTextAttachmentsDecoded(conv, getExportTargetNodes(conv));
         const { markdown, stats } = buildCurrentExport({ imageMode: 'link' });
         if (!markdown.trim()) { showToast('当前没有可导出的内容'); return false; }
         await copyText(markdown);
@@ -4721,17 +4671,15 @@
         return true;
     }
 
-    async function downloadMarkdown() {
+    async function downloadMarkdown(embedImages) {
         const conv = currentConv();
         if (!conv) { showToast('请先打开归档'); return false; }
+        const embed = embedImages === undefined ? Boolean(state.settings.mdEmbedImages) : Boolean(embedImages);
         const targetNodes = getExportTargetNodes(conv);
-        await waitForPendingAssetsInNodes(conv, targetNodes);
-        await hydrateInlineBase64ForNodes(conv, targetNodes);
-        const { markdown } = buildCurrentExport({ imageMode: 'inline-data' });
-        const chosen = await confirmDownloadNameDialog(`${sanitizeFilename(conv.title)}.md`, '确认 Markdown 下载文件名');
-        if (!chosen) return false;
-        downloadBlob(markdown, chosen, 'text/markdown;charset=utf-8');
-        return true;
+        const chosen = `${sanitizeFilename(conv.title || 'conversation')}.md`;
+        return runWithExportLock('md:current', () =>
+            performMarkdownDownload(conv, targetNodes, embed, (mode) => buildCurrentExport({ imageMode: mode }), chosen)
+        );
     }
 
     function cleanAssetMetaForJson(rec) {
@@ -4858,66 +4806,18 @@
     async function downloadCurrentJson() {
         const conv = currentConv();
         if (!conv) { showToast('请先打开归档'); return false; }
-        const pendingCount = countPendingAssets(conv);
-        const text = await buildSaveArchiveJsonAsync();
-        const chosen = await confirmDownloadNameDialog(sanitizeFilename(conv.title) + '.json', '确认归档 JSON 文件名');
-        if (!chosen) return false;
-        downloadBlob(text, chosen, 'application/json;charset=utf-8');
-        if (pendingCount > 0) {
-            showToast('已另存 JSON：仍有 ' + pendingCount + ' 项附件在后台下载中，当前保存已保留 remote_url 原链接回退（下完后再另存可含完整内嵌）');
-        } else {
-            showToast('已另存 JSON（含当前标题与标记）');
-        }
-        return true;
-    }
-
-    // ----- Lightweight pre-download filename confirmation popover -----
-    let nameConfirmResolve = null;
-
-    function settleNameConfirm(value) {
-        const modal = $('name-confirm-modal');
-        if (modal) modal.hidden = true;
-        const fn = nameConfirmResolve;
-        nameConfirmResolve = null;
-        if (fn) fn(value);
-    }
-
-    function confirmDownloadNameDialog(defaultName, titleText) {
-        if (!state.settings.confirmDownloadName) return Promise.resolve(defaultName);
-        return new Promise((resolve) => {
-            if (nameConfirmResolve) settleNameConfirm(null);
-            nameConfirmResolve = resolve;
-            const modal = $('name-confirm-modal');
-            const input = $('name-confirm-input');
-            const remember = $('name-confirm-remember');
-            if ($('name-confirm-title') && titleText) $('name-confirm-title').textContent = titleText;
-            modal.hidden = false;
-            input.value = defaultName;
-            if (remember) remember.checked = false;
-            const focusInput = () => {
-                if (modal.hidden || !nameConfirmResolve) return;
-                try {
-                    input.focus();
-                    const dot = defaultName.lastIndexOf('.');
-                    if (dot > 0) input.setSelectionRange(0, dot); else input.select();
-                } catch (_) {}
-            };
-            setTimeout(focusInput, 0);
+        return runWithExportLock('json:current', async () => {
+            const pendingCount = countPendingAssets(conv);
+            const text = await buildSaveArchiveJsonAsync();
+            const chosen = sanitizeFilename(conv.title) + '.json';
+            downloadBlob(text, chosen, 'application/json;charset=utf-8');
+            if (pendingCount > 0) {
+                showToast('已另存 JSON：仍有 ' + pendingCount + ' 项附件在后台下载中，当前保存已保留 remote_url 原链接回退（下完后再另存可含完整内嵌）');
+            } else {
+                showToast('已另存 JSON（含当前标题与标记）');
+            }
+            return true;
         });
-    }
-
-    function confirmNameFromDialog() {
-        const input = $('name-confirm-input');
-        const remember = $('name-confirm-remember');
-        const fallback = input.value.trim() || input.value;
-        if (!fallback || !fallback.trim()) return;
-        const val = fallback.trim();
-        if (remember && remember.checked) {
-            state.settings.confirmDownloadName = false;
-            persistSettings();
-            syncExportSettingsControls();
-        }
-        settleNameConfirm(val);
     }
 
     async function runDownloadMenuItem(exportKind, format) {
@@ -4972,6 +4872,12 @@
         if (btn) btn.setAttribute('aria-expanded', 'false');
     }
 
+    function closeMdDownloadMenu() {
+        const menu = $('md-download-menu'), btn = $('btn-download-md-menu');
+        if (menu) menu.hidden = true;
+        if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+
     function buildMarkedExportPlan(conv, markType, imageMode = 'relative') {
         const ids = getMarkedTargetIds(conv, markType);
         if (!ids.length) return { ids, plan: null };
@@ -5006,7 +4912,6 @@
         renderReadingPane();
         renderLeftHeader(conv);
         refreshMarkExportCounts();
-        refreshOpenExportPreview();
         if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
         const label = type === 'starred' ? '星标' : type === 'completed' ? '已完成' : '删除';
         showToast(`已将 ${nodes.length} 条已选消息标为 ${label}`);
@@ -5022,53 +4927,45 @@
         const ids = getMarkedTargetIds(conv, markType);
         if (!ids.length) { showToast(`当前范围内暂无${label}消息`); return false; }
 
+        const targetNodes = ids.map((id) => conv.nodesById.get(id)).filter(Boolean);
         if (mode === 'copy') {
+            await ensureTextAttachmentsDecoded(conv, targetNodes);
             const { plan } = buildMarkedExportPlan(conv, markType, 'link');
             if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
             const ok = await copyText(plan.markdown);
             showToast(ok ? `已直导出 ${plan.stats.floors} 条${label}消息 Markdown（未改勾选）` : '复制失败，请检查剪贴板权限');
             return ok;
         }
-        const targetNodes = ids.map((id) => conv.nodesById.get(id)).filter(Boolean);
         if (mode === 'md') {
-            await waitForPendingAssetsInNodes(conv, targetNodes);
-            await hydrateInlineBase64ForNodes(conv, targetNodes);
-            const { plan } = buildMarkedExportPlan(conv, markType, 'inline-data');
-            if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
-            const base = `${sanitizeFilename(conv.title)}_${tagMap[markType] || label}`;
-            const chosen = await confirmDownloadNameDialog(`${base}.md`, `确认 ${label} 消息下载文件名`);
-            if (!chosen) return false;
-            downloadBlob(plan.markdown, chosen, 'text/markdown;charset=utf-8');
-            showToast(`已下载 ${plan.stats.floors} 条${label}消息 .md（未改勾选）`);
-            return true;
+            const base = `${sanitizeFilename(conv.title || 'conversation')}_${tagMap[markType] || label}`;
+            return runWithExportLock(`md:mark:${markType}`, async () => {
+                const res = await performMarkdownDownload(conv, targetNodes, Boolean(state.settings.mdEmbedImages), (m) => buildMarkedExportPlan(conv, markType, m).plan, `${base}.md`);
+                return res;
+            });
         }
         if (mode === 'zip') {
-            try {
-                await waitForPendingAssetsInNodes(conv, targetNodes);
-                const { plan } = buildMarkedExportPlan(conv, markType, 'relative');
-                if (!plan || !plan.stats.floors || !plan.markdown.trim()) { showToast(`${label}消息正文为空，无可导出内容`); return false; }
-                const base = `${sanitizeFilename(conv.title)}_${tagMap[markType] || label}`;
-                const chosen = await confirmDownloadNameDialog(`${base}.zip`, `确认 ${label} 消息 ZIP 文件名`);
-                if (!chosen) return false;
-                const innerBase = chosen.replace(/\.zip$/i, '') || base;
-                const blob = await buildZipBlobFromPlan(plan, innerBase);
-                downloadBlob(blob, chosen, 'application/zip');
-                showToast(`已下载 ${plan.stats.floors} 条${label}消息 .zip（含内嵌附件，未改勾选）`);
-                return true;
-            } catch (err) { showToast(`导出 ZIP 失败：${err.message || err}`); return false; }
+            const base = `${sanitizeFilename(conv.title || 'conversation')}_${tagMap[markType] || label}`;
+            return runWithExportLock(`zip:mark:${markType}`, () =>
+                performZipDownload(conv, targetNodes, (m) => buildMarkedExportPlan(conv, markType, m).plan, `${base}.zip`, base, `${label}消息 · `)
+            );
         }
         return false;
     }
 
     // ----- Two-stage asset sync status & incremental updates -----
 
-    let assetPreviewTimer = null;
     let assetDoneHideTimer = null;
     let lastAssetProgress = null;
 
     function updateAssetSyncStatus(doneMsg) {
         const el = $('asset-sync-status');
         if (!el) return;
+        if (state.activeBatchStatus) {
+            if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
+            el.textContent = state.activeBatchStatus.text;
+            el.hidden = false;
+            return;
+        }
         if (doneMsg) {
             const failed = doneMsg.stats && doneMsg.stats.failed ? doneMsg.stats.failed : 0;
             const ok = doneMsg.stats && doneMsg.stats.ok !== undefined ? doneMsg.stats.ok : 0;
@@ -5144,8 +5041,6 @@
         }
         if (assetDoneHideTimer) clearTimeout(assetDoneHideTimer);
         updateAssetSyncStatus();
-        if (assetPreviewTimer) clearTimeout(assetPreviewTimer);
-        assetPreviewTimer = setTimeout(() => { assetPreviewTimer = null; refreshOpenExportPreview(); }, 300);
         if (upgradedIds.length) {
             const conv = currentConv();
             for (const aid of upgradedIds) {
@@ -5239,6 +5134,8 @@
             state.convUi = new Map();
             state.searchQuery = '';
             state.activeSessionId = sessionId || null;
+            state.sessionBridgeConnected = false;
+            state.activeBatchStatus = null;
             state.activeLibraryConvId = libraryConvId || null;
             state.titleEditing = false;
             state.retryingAssetIds = new Set();
@@ -5276,6 +5173,8 @@
         state.activeConvIndex = 0;
         state.convUi = new Map();
         state.activeSessionId = null;
+        state.sessionBridgeConnected = false;
+        state.activeBatchStatus = null;
         state.retryingAssetIds = new Set();
         clearAllRetryWatchdogs();
         lastAssetProgress = null;
@@ -5422,13 +5321,9 @@
         const empty = $('lib-empty');
         empty.hidden = filtered.length > 0;
         if (!filtered.length) {
-            if (!libMetasCache.length) {
-                $('lib-empty-title').textContent = '总库还是空的';
-                $('lib-empty-desc').textContent = '导入 .json / .zip 或选择文件夹即可建立本地总库；把油猴工作台地址设为当前站点地址时，推送的会话也会自动入库。';
-            } else {
-                $('lib-empty-title').textContent = '没有符合当前筛选条件的对话';
-                $('lib-empty-desc').textContent = '可调整关键词、平台、时间或状态筛选；已标“会话删除”的对话需切换到「已归档删除」查看。';
-            }
+            $('lib-empty-title').textContent = libMetasCache.length
+                ? '没有符合当前筛选条件的对话'
+                : '总库还是空的';
         }
 
         for (const m of filtered) {
@@ -5700,7 +5595,6 @@
         updateCheckedSummary();
         syncDetailCheckDom();
         renderReadingPane();
-        renderExportPreview();
         persistSelectionSnapshot(conv);
     }
 
@@ -5876,8 +5770,7 @@
                 setRowDomChecked(rowEl, dragState.targetChecked);
                 updateCheckedSummary();
                 syncDetailCheckDom();
-                refreshOpenExportPreview();
-                return;
+                        return;
             }
 
             if (e.target.closest('button, a, input, select, textarea, .row-branch, .mark-btn')) return;
@@ -5907,8 +5800,7 @@
                     dragState.lastSweptIdx = rowIndex(curRow);
                     updateCheckedSummary();
                     syncDetailCheckDom();
-                    refreshOpenExportPreview();
-                }
+                            }
                 return;
             }
             if (dragState.active) {
@@ -5931,8 +5823,7 @@
                     persistSelectionSnapshot(conv);
                     updateCheckedSummary();
                     syncDetailCheckDom();
-                    refreshOpenExportPreview();
-                }
+                            }
                 dragState.suppressClick = true;
                 setTimeout(() => { dragState.suppressClick = false; }, 0);
             } else {
@@ -6094,7 +5985,6 @@
         renderLeftHeader(conv);
         renderLeftList({ keepListScroll: Boolean(opts.keepListScroll) });
         renderReadingPane();
-        refreshOpenExportPreview();
     }
 
     // ----- Public branch navigation -----
@@ -6173,6 +6063,7 @@
                 for (const k of Object.keys(state.settings)) {
                     if (saved[k] !== undefined) state.settings[k] = saved[k];
                 }
+                state.settings.mdEmbedImages = Boolean(state.settings.mdEmbedImages);
             }
         } catch (_) {}
 
@@ -6199,11 +6090,25 @@
             applyTheme(cur === 'dark' ? 'light' : 'dark', true);
         });
 
-        onClick('btn-copy-md', () => { copyMarkdown(); });
-        onClick('btn-download-md', () => { downloadMarkdown(); });
-        onClick('btn-download-zip', async () => {
-            try { await downloadExportZip(); } catch (err) { showToast(`导出 ZIP 失败：${err.message || err}`); }
+        onClick('btn-copy-md', () => { copyMarkdown().catch((err) => showToast('复制失败：' + (err.message || err))); });
+        onClick('btn-download-md', () => { downloadMarkdown(state.settings.mdEmbedImages); });
+        onClick('btn-download-md-menu', (e) => {
+            e.stopPropagation();
+            const menu = $('md-download-menu');
+            if (!menu) return;
+            const nextHidden = !menu.hidden;
+            menu.hidden = nextHidden;
+            $('btn-download-md-menu').setAttribute('aria-expanded', String(!nextHidden));
+            if (!nextHidden) closeDownloadMenu();
         });
+        document.querySelectorAll('#md-download-menu [data-md-image-mode]').forEach((item) => {
+            item.addEventListener('click', (e) => {
+                e.stopPropagation();
+                closeMdDownloadMenu();
+                downloadMarkdown(item.dataset.mdImageMode === 'embed');
+            });
+        });
+        onClick('btn-download-zip', () => { downloadExportZip(); });
         onClick('btn-download-json', () => { downloadCurrentJson(); });
         onClick('btn-download-menu', (e) => {
             e.stopPropagation();
@@ -6213,11 +6118,13 @@
             menu.hidden = nextHidden;
             const menuBtn = $('btn-download-menu');
             if (menuBtn) menuBtn.setAttribute('aria-expanded', String(!nextHidden));
-            if (!nextHidden) refreshMarkExportCounts();
+            if (!nextHidden) { refreshMarkExportCounts(); closeMdDownloadMenu(); }
         });
         document.addEventListener('click', (e) => {
             const dSplit = $('download-split');
             if (dSplit && !dSplit.contains(e.target)) closeDownloadMenu();
+            const mdSplit = $('md-download-split');
+            if (mdSplit && !mdSplit.contains(e.target)) closeMdDownloadMenu();
         });
         document.querySelectorAll('#download-menu [data-mark-export]').forEach((btn) => {
             btn.addEventListener('click', (e) => {
@@ -6249,8 +6156,6 @@
         onClick('btn-close-export', closeExportModal);
         onEvent('export-modal', 'click', (e) => { if (e.target === $('export-modal')) closeExportModal(); });
 
-        onClick('btn-close-raw', () => { const el = $('raw-modal'); if (el) el.hidden = true; });
-        onEvent('raw-modal', 'click', (e) => { if (e.target === $('raw-modal')) $('raw-modal').hidden = true; });
         onEvent('lightbox', 'click', (e) => {
             if (e.target === $('lightbox') || (e.target.classList && e.target.classList.contains('lightbox-stage'))) closeLightbox();
         });
@@ -6349,26 +6254,6 @@
             });
         });
 
-        if ($('name-confirm-ok')) $('name-confirm-ok').addEventListener('click', confirmNameFromDialog);
-        if ($('name-confirm-cancel')) $('name-confirm-cancel').addEventListener('click', () => settleNameConfirm(null));
-        if ($('name-confirm-modal')) $('name-confirm-modal').addEventListener('click', (e) => {
-            if (e.target === $('name-confirm-modal')) settleNameConfirm(null);
-        });
-        if ($('name-confirm-input')) $('name-confirm-input').addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); confirmNameFromDialog(); }
-        });
-        if ($('export-source-details')) $('export-source-details').addEventListener('toggle', () => renderExportPreview());
-        if ($('artifact-naming-rule')) $('artifact-naming-rule').addEventListener('change', (e) => {
-            state.settings.artifactNamingRule = e.target.value || 'original';
-            persistSettings();
-            renderReadingPane();
-        });
-        if ($('opt-confirm-download-name')) $('opt-confirm-download-name').addEventListener('change', (e) => {
-            state.settings.confirmDownloadName = e.target.checked;
-            persistSettings();
-            syncExportSettingsControls();
-        });
-
         // Export settings controls
         document.querySelectorAll('input[name="opt-commentary"]').forEach((r) => {
             r.addEventListener('change', () => {
@@ -6377,7 +6262,6 @@
                 persistSettings();
                 renderLeftList({ keepListScroll: true });
                 renderReadingPane();
-                renderExportPreview();
             });
         });
         document.querySelectorAll('input[name="opt-citation"]').forEach((r) => {
@@ -6387,17 +6271,13 @@
                 persistSettings();
                 renderLeftList({ keepListScroll: true });
                 renderReadingPane();
-                renderExportPreview();
             });
         });
-        document.querySelectorAll('input[name="opt-dil"]').forEach((r) => {
+        document.querySelectorAll('input[name="opt-md-embed-images"]').forEach((r) => {
             r.addEventListener('change', () => {
                 if (!r.checked) return;
-                state.settings.dilPriority = r.value;
+                state.settings.mdEmbedImages = r.value === 'true';
                 persistSettings();
-                renderLeftList({ keepListScroll: true });
-                renderReadingPane();
-                renderExportPreview();
             });
         });
         const toggleMap = [
@@ -6411,8 +6291,6 @@
             onEvent(id, 'change', (e) => {
                 state.settings[key] = e.target.checked;
                 persistSettings();
-                syncMdPresetButtons();
-                renderExportPreview();
             });
         }
 
@@ -6432,8 +6310,7 @@
             }
             renderLeftList({ keepListScroll: true });
             renderReadingPane();
-            renderExportPreview();
-            persistSelectionSnapshot(conv);
+                persistSelectionSnapshot(conv);
         });
         onClick('btn-reset-overrides', () => {
             const conv = currentConv();
@@ -6446,8 +6323,7 @@
             clearSelectionSnapshot(conv.id);
             renderLeftList({ keepListScroll: true });
             renderReadingPane();
-            renderExportPreview();
-        });
+            });
 
         onEvent('msg-search', 'input', (e) => {
             state.searchQuery = e.target.value || '';
@@ -6477,8 +6353,7 @@
             renderLeftHeader(conv);
             renderLeftList({ keepListScroll: true });
             updateCheckedSummary();
-            renderExportPreview();
-        });
+            });
 
         onClick('density-toggle', (e) => {
             const btn = e.target.closest('[data-density]');
@@ -6683,10 +6558,9 @@
                 if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); stepLightbox(1); return; }
             }
             if (e.key === 'Escape') {
-                if ($('name-confirm-modal') && !$('name-confirm-modal').hidden) { settleNameConfirm(null); return; }
+                if ($('md-download-menu') && !$('md-download-menu').hidden) { closeMdDownloadMenu(); return; }
                 if ($('download-menu') && !$('download-menu').hidden) { closeDownloadMenu(); return; }
                 if (!$('lightbox').hidden) { closeLightbox(); return; }
-                if (!$('raw-modal').hidden) { $('raw-modal').hidden = true; return; }
                 if (!$('export-modal').hidden) { closeExportModal(); return; }
             }
             const isArrow = e.key === 'ArrowUp' || e.key === 'ArrowDown';
@@ -6694,7 +6568,7 @@
             if (!isArrow && !isMarkKey) return;
             const target = e.target;
             if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
-            if (!$('export-modal').hidden || !$('raw-modal').hidden || !$('lightbox').hidden || !$('drop-overlay').hidden || ($('name-confirm-modal') && !$('name-confirm-modal').hidden)) return;
+            if (!$('export-modal').hidden || !$('lightbox').hidden || !$('drop-overlay').hidden) return;
             const conv = currentConv();
             if (!conv) return;
 
@@ -6756,6 +6630,15 @@
         window.addEventListener('message', (event) => {
             const msg = event.data;
             if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'CA_BRIDGE_PING') {
+                try { window.postMessage({ type: 'CA_BRIDGE_PONG', sessionId: msg.sessionId || null }, window.location.origin); } catch (_) {}
+                return;
+            }
+            if (msg.type === 'CA_ASSETS_FLUSH_MARKER') {
+                sendToSourceSession({ type: 'CA_ASSETS_FLUSH_ACK', sessionId: msg.sessionId || state.activeSessionId, markerId: msg.markerId || '' });
+                return;
+            }
+            if (msg.viaBridge) state.sessionBridgeConnected = true;
             if (msg.type === 'LOOMINARY_HANDSHAKE') {
                 if (event.origin) state.openerOrigin = event.origin;
                 if (event.source && typeof event.source.postMessage === 'function' && event.origin) {
@@ -6774,10 +6657,23 @@
                 if (streamAssetIdleTimer) { clearTimeout(streamAssetIdleTimer); streamAssetIdleTimer = null; }
                 if (content !== undefined && content !== null) {
                     const ok = loadArchiveData(content, payload.filename || '', sessionId);
+                    if (ok && msg.viaBridge) state.sessionBridgeConnected = true;
                     if (ok && streamAssetSessionActive) streamAssetDirtyConv = currentConv();
                     else if (ok) upsertConversationsBackground(currentConv() ? [currentConv()] : []);
                     if (ok && sessionId && event.source && typeof event.source.postMessage === 'function' && event.origin) {
                         try { event.source.postMessage({ type: 'LOOMINARY_DATA_APPLIED', sessionId }, event.origin); } catch (_) {}
+                    }
+                    if (ok && sessionId) {
+                        let renderedSent = false;
+                        const emitRendered = () => {
+                            if (renderedSent) return;
+                            renderedSent = true;
+                            if (state.activeSessionId === sessionId) sendToSourceSession({ type: 'CA_DATA_RENDERED', sessionId });
+                        };
+                        if (typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => requestAnimationFrame(emitRendered));
+                        }
+                        setTimeout(emitRendered, 400);
                     }
                 }
             } else if (msg.type === 'LOOMINARY_ASSET_UPDATE' || msg.type === 'LOOMINARY_ASSET_BATCH') {
@@ -6788,8 +6684,7 @@
                 if (state.activeSessionId && msg.sessionId === state.activeSessionId) {
                     lastAssetProgress = null;
                     updateAssetSyncStatus(msg);
-                    refreshOpenExportPreview();
-                    finishStreamAssetSession();
+                                finishStreamAssetSession();
                 }
             }
         });
@@ -6821,7 +6716,6 @@
         downloadMarkdown,
         downloadCurrentJson,
         downloadExportZip,
-        applyMarkdownPreset,
         buildSaveArchiveJson,
         buildSaveArchiveJsonAsync,
         stepWheelBoundary,

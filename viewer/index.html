@@ -6,24 +6,23 @@
     <title>Chat Archive Reader</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
-    <link rel="stylesheet" href="style.css?v=20270110">
+    <link rel="stylesheet" href="style.css?v=20270112">
     <script defer src="vendor/marked.min.js"></script>
     <script defer src="vendor/purify.min.js"></script>
     <script defer src="vendor/katex/katex.min.js"></script>
     <script defer src="vendor/prism/prism.min.js"></script>
     <script defer src="vendor/jszip.min.js"></script>
-    <script defer src="content-normalizer.js?v=20270110"></script>
-    <script defer src="adapters.js?v=20270110"></script>
-    <script defer src="markdown-builder.js?v=20270110"></script>
-    <script defer src="library-store.js?v=20270110"></script>
-    <script defer src="app.js?v=20270110"></script>
+    <script defer src="content-normalizer.js?v=20270112"></script>
+    <script defer src="adapters.js?v=20270112"></script>
+    <script defer src="markdown-builder.js?v=20270112"></script>
+    <script defer src="library-store.js?v=20270112"></script>
+    <script defer src="app.js?v=20270112"></script>
 </head>
 <body>
     <section id="library-view" class="library-view" hidden aria-label="总库首页">
     <header class="lib-topbar">
         <div class="lib-brand">
             <span class="lib-brand-title">Chat Archive 总库</span>
-            <span class="lib-brand-sub">多会话本地归档 · 离线 IndexedDB 存储</span>
         </div>
         <div class="lib-actions">
             <button type="button" class="btn" id="lib-btn-starred" aria-pressed="false" title="仅看会话级星标的对话"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2.6 15 8.7 21.6 9.6 16.8 14.3 17.9 20.9 12 17.8 6.1 20.9 7.2 14.3 2.4 9.6 9 8.7"/></svg><span>星标</span></button>
@@ -89,7 +88,6 @@
         <div id="lib-grid" class="lib-grid"></div>
         <div id="lib-empty" class="lib-empty" hidden>
             <p class="lib-empty-title" id="lib-empty-title">总库还是空的</p>
-            <p class="lib-empty-desc" id="lib-empty-desc">导入 .json / .zip 或拖入文件夹中的归档即可建立本地总库；油猴推送到此地址的会话也会自动入库。</p>
             <button type="button" class="btn btn-primary" id="lib-empty-import">导入 .json 归档</button>
         </div>
     </div>
@@ -117,17 +115,23 @@
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6v12M20 6v12"/><path d="M7 12h10M7 12l3-3M7 12l3 3M17 12l-3-3M17 12l-3 3"/></svg>
                     </button>
                 </div>
-                <div class="topbar-spacer"></div>
-                <span class="asset-sync-status" id="asset-sync-status" role="status" hidden></span>
+                <div class="topbar-spacer"><span class="asset-sync-status" id="asset-sync-status" role="status" hidden></span></div>
                 <div class="topbar-group topbar-export-group">
                     <button type="button" class="btn" id="btn-copy-md" title="按当前勾选与导出设置复制 Markdown">
                         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                         <span>复制 Markdown</span>
                     </button>
-                    <button type="button" class="btn" id="btn-download-md" title="下载当前勾选的 Markdown (.md)">
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg>
-                        <span>下载 Markdown</span>
-                    </button>
+                    <div class="download-split md-download-split" id="md-download-split">
+                        <button type="button" class="btn md-download-main" id="btn-download-md" title="按 Markdown 设置中的默认图片偏好下载 (.md)">
+                            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg>
+                            <span>下载 Markdown</span>
+                        </button>
+                        <button type="button" class="btn md-download-toggle" id="btn-download-md-menu" aria-haspopup="menu" aria-expanded="false" aria-label="选择 Markdown 是否嵌入图片" title="选择是否嵌入图片"><span aria-hidden="true">▾</span></button>
+                        <div class="copy-menu md-download-menu" id="md-download-menu" role="menu" hidden>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-md-image-mode="plain">下载纯文本 .md（不嵌图）</button>
+                            <button type="button" class="copy-menu-item" role="menuitem" data-md-image-mode="embed">下载带图 .md（嵌入图片）</button>
+                        </div>
+                    </div>
                     <button type="button" class="btn" id="btn-download-zip" title="下载当前勾选的 Markdown 与内嵌附件 (.zip)">
                         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></svg>
                         <span>下载 ZIP</span>
@@ -252,72 +256,38 @@
             </div>
             <div class="export-body">
                 <div class="export-settings">
-                    <p class="export-rule-note">以下选项仅决定「复制 / 下载 Markdown（含 ZIP 内 Markdown）」时写入哪些内容，不影响主页面阅读展示与 JSON 完整备份</p>
+                    <section class="setting-group sub-group export-image-mode-group">
+                        <h4>下载单文件 Markdown 时的图片</h4>
+                        <label class="radio-row"><input type="radio" name="opt-md-embed-images" value="false" checked><span><strong>不嵌入图片（纯文本立即下载）</strong></span></label>
+                        <label class="radio-row"><input type="radio" name="opt-md-embed-images" value="true"><span><strong>嵌入 Base64 图片（单文件离线看图）</strong></span></label>
+                    </section>
 
                     <section class="setting-group filter-rules-group export-content-scope-group">
                         <h3>附加导出内容</h3>
                         <div class="export-check-list">
-                            <label class="check-row"><input type="checkbox" id="opt-include-thinking"><span><strong>附带 AI 思考过程</strong><small>示例：<code>&lt;details&gt;&lt;summary&gt;思考与子任务过程&lt;/summary&gt;…&lt;/details&gt;</code></small></span></label>
+                            <label class="check-row"><input type="checkbox" id="opt-include-thinking"><span><strong>附带 AI 思考过程</strong></span></label>
                             <label class="check-row"><input type="checkbox" id="opt-include-tools"><span><strong>附带网页搜索词、代码执行与工具返回全文</strong></span></label>
                             <label class="check-row"><input type="checkbox" id="opt-include-text-attachments" checked><span><strong>附带上传的纯文本附件全文（.md / .txt / .py / .json 等）</strong></span></label>
                             <label class="check-row"><input type="checkbox" id="opt-include-artifact" checked><span><strong>附带生成的独立文档与代码卡片全文（Canvas / Artifact）</strong></span></label>
-                            <label class="check-row"><input type="checkbox" id="opt-include-timestamps"><span><strong>在消息标题旁写出发送时间、完成时间与耗时</strong><small>示例：<code># 2. Gemini（发送 12:01:02 · 完成 12:01:18 · 耗时 16s）</code></small></span></label>
+                            <label class="check-row"><input type="checkbox" id="opt-include-timestamps"><span><strong>在消息标题旁写出发送时间、完成时间与耗时</strong></span></label>
                         </div>
                     </section>
 
                     <section class="export-two-col">
                         <section class="setting-group sub-group">
                             <h4>网页参考来源链接</h4>
-                            <label class="radio-row"><input type="radio" name="opt-citation" value="links" checked><span><strong>保留为 Markdown 超链接</strong><small>示例：<code>…结论（来源：[网页标题](https://...)）</code>，Gemini 回答末尾附参考来源链接</small></span></label>
+                            <label class="radio-row"><input type="radio" name="opt-citation" value="links" checked><span><strong>保留为 Markdown 超链接</strong></span></label>
                             <label class="radio-row"><input type="radio" name="opt-citation" value="strip"><span><strong>移除出处标记，仅输出正文文字</strong></span></label>
                         </section>
                         <section class="setting-group sub-group">
                             <h4>ChatGPT 检索前过渡短句</h4>
-                            <p class="setting-sub-note">联网或调工具前单独发出的“我先查一下…”短消息</p>
                             <label class="radio-row"><input type="radio" name="opt-commentary" value="omit" checked><span><strong>不写入 Markdown（左侧手动勾选的条目除外）</strong></span></label>
                             <label class="radio-row"><input type="radio" name="opt-commentary" value="merge"><span><strong>并入下一条正式回答开头</strong></span></label>
                             <label class="radio-row"><input type="radio" name="opt-commentary" value="separate"><span><strong>单独作为一条消息输出</strong></span></label>
                         </section>
                     </section>
-
-                    <section class="export-two-col export-format-naming-row">
-                        <section class="setting-group sub-group">
-                            <h4>ChatGPT 特殊组件卡片（表格/日程组件）数据源</h4>
-                            <label class="radio-row"><input type="radio" name="opt-dil" value="dil" checked><span><strong>从组件结构还原完整 Markdown 表格与列表</strong></span></label>
-                            <label class="radio-row"><input type="radio" name="opt-dil" value="fallback"><span><strong>使用接口自带的纯文本备用字段（fallbackMarkdown）</strong></span></label>
-                        </section>
-                        <section class="setting-group sub-group naming-sub-group">
-                            <h4>点击卡片「下载单文件」时的文件名格式</h4>
-                            <label class="naming-field-row" for="artifact-naming-rule">
-                                <select id="artifact-naming-rule" class="setting-select">
-                                    <option value="original">使用卡片原始文件名（例：index.html）</option>
-                                    <option value="title">使用卡片标题（例：数据分析.html）</option>
-                                    <option value="conv_title">使用“对话名_卡片标题”（例：项目讨论_数据分析.html）</option>
-                                </select>
-                            </label>
-                            <label class="check-row"><input type="checkbox" id="opt-confirm-download-name"><span><strong>下载文件前先弹窗输入文件名</strong></span></label>
-                        </section>
-                    </section>
                 </div>
-                <details class="export-source-details" id="export-source-details">
-                    <summary id="export-source-summary">展开预览将导出的 Markdown 文本（当前左侧已勾选 0 条消息 · 共 0 字）</summary>
-                    <div class="export-source-body">
-                        <textarea id="export-preview-source" class="export-preview-source" readonly spellcheck="false" aria-label="Markdown 源码预览"></textarea>
-                    </div>
-                </details>
             </div>
-        </div>
-    </div>
-
-    <div class="modal-backdrop" id="raw-modal" hidden>
-        <div class="raw-dialog" role="dialog" aria-modal="true">
-            <div class="dialog-header">
-                <h2 id="raw-modal-title">原始消息数据</h2>
-                <button type="button" class="btn btn-icon" id="btn-close-raw" aria-label="关闭">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-                </button>
-            </div>
-            <pre id="raw-modal-body" class="raw-modal-body"></pre>
         </div>
     </div>
 
@@ -337,17 +307,6 @@
             </div>
         </div>
         <button type="button" class="lightbox-nav-btn lightbox-next" id="lightbox-next" aria-label="下一张图片" title="下一张（滚轮向下 / →）">›</button>
-    </div>
-    <div class="modal-backdrop name-confirm-backdrop" id="name-confirm-modal" hidden>
-        <div class="name-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="name-confirm-title">
-            <h3 id="name-confirm-title">确认下载文件名</h3>
-            <input type="text" id="name-confirm-input" class="name-confirm-input" autocomplete="off" spellcheck="false" aria-label="下载文件名">
-            <label class="check-row name-confirm-remember"><input type="checkbox" id="name-confirm-remember"><span>记住，下次直接按默认规则下载</span></label>
-            <div class="name-confirm-actions">
-                <button type="button" class="btn btn-small" id="name-confirm-cancel">取消</button>
-                <button type="button" class="btn btn-small btn-primary" id="name-confirm-ok">下载</button>
-            </div>
-        </div>
     </div>
     <div id="hl-selection-bar" class="hl-selection-bar" hidden aria-label="五色高亮选择"></div>
     <div id="hl-edit-popover" class="hl-edit-popover" hidden aria-label="高亮编辑"></div>

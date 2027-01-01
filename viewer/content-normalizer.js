@@ -285,7 +285,7 @@
         return out;
     }
 
-    function cleanCitationsAndEntities(source, metadata, citationMode = 'strip') {
+    function cleanCitationsAndEntities(source, metadata, citationMode = 'links') {
         const citationIndex = buildCitationIndex(metadata);
         let out = source;
 
@@ -303,23 +303,42 @@
         });
 
         const contentRefs = Array.isArray(metadata && metadata.content_references) ? metadata.content_references : [];
+        const badgeTypes = new Set(['cite', 'filecite', 'codecite', 'memorycite', 'citation', 'source', 'webpage', 'grouped_webpages']);
         for (const ref of contentRefs) {
             if (!ref || typeof ref.matched_text !== 'string' || !ref.matched_text.includes("\uE200")) continue;
             if (!out.includes(ref.matched_text)) continue;
+            const refType = String(ref.type || '').trim().toLowerCase();
+            const puaMatch = ref.matched_text.match(/^\uE200([a-z_]+)/i);
+            const puaType = puaMatch ? puaMatch[1].toLowerCase() : '';
+            const altMdMatch = typeof ref.alt === 'string' ? ref.alt.match(/\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/i) : null;
+            const directUrl = cleanUrl(ref.url) || (Array.isArray(ref.safe_urls) ? cleanUrl(ref.safe_urls.find((u) => cleanUrl(u)) || '') : '');
+            const isInlineLink = refType === 'link' || refType === 'url' || refType === 'nav_list' ||
+                puaType === 'link' || puaType === 'url' || puaType === 'nav_list' ||
+                Boolean(altMdMatch) || Boolean(directUrl && !badgeTypes.has(refType) && !badgeTypes.has(puaType));
+
             const items = (Array.isArray(ref.items) && ref.items.length ? ref.items : ref.fallback_items) || [];
             const links = [];
             const seen = new Set();
-            for (const it of items) {
-                const u = cleanUrl(it && it.url);
-                if (!u || seen.has(u)) continue;
+            const pushLink = (urlVal, titleVal) => {
+                const u = cleanUrl(urlVal);
+                if (!u || seen.has(u)) return;
                 seen.add(u);
-                links.push(`[${escapeLinkText((it && (it.title || it.attribution)) || u) || u}](${u})`);
+                links.push(`[${escapeLinkText(titleVal) || u}](${u})`);
+            };
+            if (isInlineLink) {
+                if (altMdMatch) pushLink(altMdMatch[2], altMdMatch[1]);
+                for (const it of items) pushLink(it && (it.url || it.safe_url), it && (it.title || it.attribution || it.source_label || ref.title || (altMdMatch && altMdMatch[1])));
+                if (!links.length && directUrl) pushLink(directUrl, ref.title || (altMdMatch && altMdMatch[1]) || directUrl);
+            } else {
+                for (const it of items) pushLink(it && it.url, it && (it.title || it.attribution));
             }
-            const replacement = citationMode === 'links' && links.length ? (links.length > 1 ? `（来源：${links.join(' / ')}）` : `（来源：${links[0]}）`) : '';
+            const replacement = isInlineLink
+                ? (links.length ? links.join(' ') : '')
+                : (citationMode === 'links' && links.length ? (links.length > 1 ? `（来源：${links.join(' / ')}）` : `（来源：${links[0]}）`) : '');
             out = out.split(ref.matched_text).join(replacement);
         }
 
-        out = out.replace(/\uE200\s*(cite|filecite|codecite|memorycite|citation|source)\b([\s\S]*?)\uE201/gi, (_m, _type, body) => {
+        out = out.replace(/\uE200\s*(cite|filecite|codecite|memorycite|citation|source|webpage|grouped_webpages)\b([\s\S]*?)\uE201/gi, (_m, _type, body) => {
             const tokens = body.split(/[\uE202\s,]+/).map((s) => s.replace(/^[\x27\x22]|[\x27\x22]$/g, "")).filter(Boolean);
             const links = formatCitationLinks(tokens, citationIndex, citationMode);
             return links ? ` ${links} ` : '';
@@ -343,7 +362,7 @@
                 }
                 return rawArg.replace(/[\[\]"']/g, '');
             }
-            if (CITE_TAG_NAMES.has(type) || type === 'citation' || type === 'source') {
+            if (CITE_TAG_NAMES.has(type) || type === 'citation' || type === 'source' || type === 'webpage' || type === 'grouped_webpages') {
                 const tokens = [];
                 args.forEach((a) => {
                     const unquoted = a.replace(/^["']|["']$/g, '');
@@ -354,8 +373,13 @@
                 return links ? ` ${links} ` : '';
             }
             if (type === 'url' || type === 'link') {
-                const urls = args.map((a) => a.trim().replace(/^["']|["']$/g, '')).filter((s) => /^https?:\/\//i.test(s));
-                if (citationMode === 'links' && urls.length) return ` [${escapeLinkText(urls[0])}](${cleanUrl(urls[0])}) `;
+                const cleanedArgs = args.map((a) => a.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+                const mdLink = cleanedArgs.map((a) => a.match(/\[([^\]]*)\]\((https?:\/\/[^)]+)\)/i)).find(Boolean);
+                const rawUrl = (cleanedArgs.find((a) => /^https?:\/\//i.test(a)) || (mdLink && mdLink[2]) || '');
+                const cleanU = cleanUrl(rawUrl);
+                const rawLabel = (mdLink && mdLink[1]) || cleanedArgs.find((a) => !/^https?:\/\//i.test(a) && cleanUrl(a) === '') || cleanU;
+                const label = rawLabel.replace(/^["']|["']$/g, '');
+                if (cleanU) return ` [${escapeLinkText(label) || cleanU}](${cleanU}) `;
                 return '';
             }
             return '';
@@ -779,7 +803,10 @@
         'u', 'ul', 'var', 'video', 'wbr'
     ]);
 
-    function flattenDILComponents(source) {
+    function flattenDILComponents(source, metadata) {
+        const citationIndex = buildCitationIndex(metadata);
+        const compResults = metadata && metadata.model_dil_v2 && metadata.model_dil_v2.appData &&
+            metadata.model_dil_v2.appData.opGenui && metadata.model_dil_v2.appData.opGenui.componentResults;
         const known = new Set([
             'box', 'col', 'row', 'flow', 'flow-item', 'grid', 'grid-item', 'card', 'carousel', 'carousel-item', 'carousel-media-item',
             'blockquote', 'list', 'list-item', 'popover', 'popover-trigger', 'popover-content', 'table', 'table-section', 'table-row', 'table-cell',
@@ -912,6 +939,79 @@
             if (name === 'italic') return '*' + plainInline(node.children) + '*';
             if (name === 'strikethrough') return '~~' + plainInline(node.children) + '~~';
             if (name === 'math') return attribute(node, 'value') || plainInline(node.children);
+            if (name === 'link') {
+                const attrs = parseMarkupAttributes(node.raw);
+                const readAttr = (key) => {
+                    let s = attribute(node, key) || (typeof attrs[key] === 'string' ? attrs[key] : '');
+                    s = String(s || '').trim();
+                    if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))) {
+                        try { s = String(JSON.parse(s)); } catch (_) { s = s.slice(1, -1); }
+                    }
+                    return s;
+                };
+                const childText = clean(plainInline(node.children));
+                const childMd = childText.match(/^\[([^\]]*)\]\((https?:\/\/[^)]+)\)$/);
+                let url = '';
+                let label = childMd ? childMd[1].trim() : childText;
+
+                for (const cand of [readAttr('href'), readAttr('url'), readAttr('value'), childMd ? childMd[2] : '', childText]) {
+                    const cu = cleanUrl(cand);
+                    if (cu) { url = cu; break; }
+                }
+
+                const idToken = readAttr('componentId') || readAttr('ref') || readAttr('refId') || readAttr('id');
+                const compEntry = (idToken && compResults && typeof compResults === 'object') ? compResults[idToken] : null;
+                if (compEntry && typeof compEntry === 'object') {
+                    const pools = [compEntry.state, compEntry.props,
+                        compEntry.state && Array.isArray(compEntry.state.items) ? compEntry.state.items[0] : null,
+                        compEntry.props && Array.isArray(compEntry.props.items) ? compEntry.props.items[0] : null,
+                        compEntry];
+                    for (const p of pools) {
+                        if (!p || typeof p !== 'object') continue;
+                        if (!url) url = cleanUrl(p.url || p.href || '');
+                        if (!label) label = String(p.label || p.title || p.text || '').trim();
+                    }
+                }
+
+                for (const tok of [idToken, readAttr('ref'), readAttr('refId'), readAttr('id'), readAttr('url')]) {
+                    if (!tok) continue;
+                    const hit = citationIndex.get(tok);
+                    if (hit && hit.url) {
+                        if (!url) url = hit.url;
+                        if (!label) label = String(hit.title || '').trim();
+                        break;
+                    }
+                }
+
+                for (const key of ['label', 'title', 'text', 'value']) {
+                    const v = readAttr(key);
+                    if (v && !cleanUrl(v) && (!label || (label === childText && !childMd && !cleanUrl(label)))) { label = v; break; }
+                    if (v && !label) label = v;
+                }
+                if (!url) {
+                    for (const key of ['href', 'url', 'value', 'ref', 'refId', 'id', 'label', 'title', 'text']) {
+                        const v = readAttr(key);
+                        if (!v) continue;
+                        const cu = cleanUrl(v);
+                        if (cu) { url = cu; break; }
+                        const hit = citationIndex.get(v);
+                        if (hit) { url = hit.url; if (!label) label = hit.title; break; }
+                    }
+                }
+
+                if (url) return `[${escapeLinkText(label || url)}](${url})`;
+                return label || clean(unknownFallback(node)) || '链接';
+            }
+            if (name === 'text' || name === 'title' || name === 'label' || name === 'codeblock' || name === 'writingblock') {
+                const inner = plainInline(node.children);
+                if (inner && inner.trim()) return inner;
+                const attrs = parseMarkupAttributes(node.raw);
+                for (const key of ['value', 'text', 'title', 'label', 'code', 'content']) {
+                    const v = attribute(node, key) || (typeof attrs[key] === 'string' ? attrs[key] : '');
+                    if (v && String(v).trim()) return String(v).trim();
+                }
+                return inner;
+            }
             if (name === 'segmented-control' || name === 'slider' || name === 'checkbox' || name === 'input' || name === 'select' || name === 'radio-group') return '';
             if (!known.has(name)) {
                 const inner = clean(renderFlow(node.children));
@@ -1234,32 +1334,32 @@
 
     function normalizeMarkdown(rawText, options = {}) {
         const metadata = options.metadata || null;
-        const citationMode = options.citationMode === 'links' ? 'links' : 'strip';
-        const dilPriority = options.dilPriority === 'fallback' ? 'fallback' : 'dil';
+        const citationMode = options.citationMode === 'strip' ? 'strip' : 'links';
         const fallbackMarkdown = typeof options.fallbackMarkdown === 'string' ? options.fallbackMarkdown : '';
 
-        let source = dilPriority === 'fallback' && fallbackMarkdown.trim()
-            ? fallbackMarkdown
-            : (rawText != null && String(rawText).length ? String(rawText) : fallbackMarkdown);
-        source = String(source || '').replace(/The output of this plugin was redacted\./gi, '');
+        const runPipeline = (input) => {
+            let source = String(input || '').replace(/The output of this plugin was redacted\./gi, '');
+            const protectedCode = protectMarkdownCode(source);
+            source = protectedCode.text;
+            source = cleanCitationsAndEntities(source, metadata, citationMode);
+            source = replaceStaticQuizWidgets(source);
+            source = convertIntelligentUI(source);
+            source = removeDILBodyDeclarations(source);
+            source = removeDILControlFlow(source);
+            source = flattenDILComponents(source, metadata);
+            source = convertMathDelimiters(source, '\n');
+            source = convertDoubleEqualsHighlight(source);
+            source = demoteLevelOneHeadings(source);
+            source = tightenArrowTreeDiagrams(source);
+            source = collapseExcessBlankLines(source);
+            source = protectedCode.restore(source);
+            source = source.replace(/[\uE200-\uE2FF]/g, "");
+            return source;
+        };
 
-        const protectedCode = protectMarkdownCode(source);
-        source = protectedCode.text;
-        source = cleanCitationsAndEntities(source, metadata, citationMode);
-        source = replaceStaticQuizWidgets(source);
-        source = convertIntelligentUI(source);
-        source = removeDILBodyDeclarations(source);
-        source = removeDILControlFlow(source);
-        source = flattenDILComponents(source);
-        source = convertMathDelimiters(source, '\n');
-        source = convertDoubleEqualsHighlight(source);
-        source = demoteLevelOneHeadings(source);
-        source = tightenArrowTreeDiagrams(source);
-        source = collapseExcessBlankLines(source);
-        source = protectedCode.restore(source);
-        source = source.replace(/[\uE200-\uE2FF]/g, "");
-        source = source.replace(/[\uE200-\uE2FF]/g, "");
-        return source;
+        const mainCleaned = runPipeline(rawText != null ? String(rawText) : '');
+        if (mainCleaned.trim()) return mainCleaned;
+        return runPipeline(fallbackMarkdown);
     }
 
     function isMeaningfulMarkdown(text) {
