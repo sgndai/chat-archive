@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.1.4
+// @version      1.1.5
 // @description  将 ChatGPT 与 Gemini 普通对话采集为自包含单文件 JSON（内嵌图片与附件），支持一键发送到网页工作台或下载 JSON。不含任何第三方打包库。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -716,6 +716,229 @@
         const remaining = rest.filter((j) => !j || !pickedIds.has(j.assetId));
         arr.splice(start, arr.length - start, ...picked, ...remaining);
         return picked.length;
+    }
+
+    function toLh3PreviewUrl(url, maxWidth = 1280) {
+        const w = Number.isFinite(Number(maxWidth)) && Number(maxWidth) > 0 ? Math.round(Number(maxWidth)) : 1280;
+        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return typeof url === 'string' ? url : '';
+        try {
+            const u = new URL(url);
+            if (!isLh3HostName(u.hostname)) return url;
+            const tag = '=w' + w;
+            u.pathname = LH3_FIFE_TAIL_RE.test(u.pathname) ? u.pathname.replace(LH3_FIFE_TAIL_RE, tag) : u.pathname + tag;
+            return u.toString();
+        } catch (_) {
+            return url;
+        }
+    }
+
+    function isArrayBufferData(v) {
+        return Object.prototype.toString.call(v) === '[object ArrayBuffer]' || ArrayBuffer.isView(v);
+    }
+
+    function buildBinaryEmbeddedRecord(bytesInput, meta = {}) {
+        const bytes = bytesInput instanceof Uint8Array
+            ? bytesInput
+            : (ArrayBuffer.isView(bytesInput) ? new Uint8Array(bytesInput.buffer, bytesInput.byteOffset, bytesInput.byteLength) : new Uint8Array(bytesInput || 0));
+        const filename = meta.filename || 'attachment';
+        const mimeType = resolveMimeType(meta.mimeType, bytes, filename);
+        const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        return {
+            filename,
+            mime: mimeType,
+            mime_type: mimeType,
+            size: ab.byteLength,
+            byte_size: ab.byteLength,
+            encoding: 'binary',
+            data: '',
+            rawBuffer: ab,
+            quality: meta.quality === 'full' ? 'full' : 'preview',
+            full_url: meta.fullUrl || meta.full_url || '',
+            origin: meta.origin || 'user_upload',
+            status: 'embedded',
+            error: null,
+            remote_url: meta.url || meta.remoteUrl || '',
+            message_refs: normalizeRefs(meta.messageRefs || meta.messageRef)
+        };
+    }
+
+    const HL_COLOR_NAMES = ['yellow', 'green', 'blue', 'pink', 'purple'];
+    const HL_COLOR_HUES = { yellow: 48, green: 138, blue: 204, pink: 332, purple: 272 };
+
+    function normalizeHighlightColor(raw) {
+        const s0 = String(raw || '').trim().toLowerCase();
+        if (!s0) return 'yellow';
+        for (const c of HL_COLOR_NAMES) {
+            if (s0 === c || s0.includes('hl-' + c) || s0.includes('highlight-mark-' + c) || s0 === c + '-mark') return c;
+        }
+        const aliases = [
+            [/\bred\b|\brose\b|\bcoral\b|\bsalmon\b/, 'pink'],
+            [/\borange\b|\bamber\b|\bgold/, 'yellow'],
+            [/\bteal\b|\blime\b|\bemerald\b/, 'green'],
+            [/\bcyan\b|\bsky\b|\bazure\b|\bnavy\b/, 'blue'],
+            [/\bviolet\b|\bmauve\b|\blavender\b|\bindigo\b/, 'purple'],
+            [/\bmagenta\b|\bfuchsia\b/, 'pink']
+        ];
+        for (const [re, name] of aliases) if (re.test(s0)) return name;
+
+        let r = NaN, g = NaN, b = NaN;
+        let m = s0.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+        if (m) {
+            const h = m[1];
+            if (h.length === 3) { r = parseInt(h[0] + h[0], 16); g = parseInt(h[1] + h[1], 16); b = parseInt(h[2] + h[2], 16); }
+            else { r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16); }
+        } else {
+            m = s0.match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i);
+            if (m) { r = Number(m[1]); g = Number(m[2]); b = Number(m[3]); }
+        }
+        if (![r, g, b].every(Number.isFinite)) return 'yellow';
+        r /= 255; g /= 255; b /= 255;
+        const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+        if (max > 0 && max - min < 0.06) return 'yellow';
+        let h = 0;
+        if (d > 1e-6) {
+            if (max === r) h = 60 * (((g - b) / d) % 6);
+            else if (max === g) h = 60 * ((b - r) / d + 2);
+            else h = 60 * ((r - g) / d + 4);
+        }
+        h = ((h % 360) + 360) % 360;
+        let best = 'yellow', bestDist = Infinity;
+        for (const name of HL_COLOR_NAMES) {
+            const diff = Math.abs(h - HL_COLOR_HUES[name]);
+            const dist = Math.min(diff, 360 - diff);
+            if (dist < bestDist) { bestDist = dist; best = name; }
+        }
+        return best;
+    }
+
+    function extractVoyagerDomHighlights(platform, docOverride) {
+        const doc = docOverride || (typeof document !== 'undefined' ? document : null);
+        if (!doc || typeof doc.querySelectorAll !== 'function') return [];
+        const plat = platform || ((typeof location !== 'undefined' && /gemini\.google/.test(location.hostname)) ? 'gemini' : 'chatgpt');
+        const sel = '.gv-highlight-mark, mark[data-gv-highlight-id], [class*="gv-highlight-mark-"]';
+        let nodes = [];
+        try { nodes = Array.from(doc.querySelectorAll(sel)); } catch (_) { return []; }
+        const seenEl = new Set();
+        nodes = nodes.filter((el) => {
+            if (!el || seenEl.has(el)) return false;
+            seenEl.add(el);
+            const parentMatch = el.parentElement && typeof el.parentElement.closest === 'function' ? el.parentElement.closest(sel) : null;
+            if (parentMatch) {
+                const pId = parentMatch.getAttribute('data-gv-highlight-id');
+                const myId = el.getAttribute('data-gv-highlight-id');
+                if (!myId || pId === myId || el.classList.contains('gv-highlight-mark')) return false;
+            }
+            return true;
+        });
+        if (!nodes.length) return [];
+
+        let turnList = [];
+        if (plat !== 'chatgpt') {
+            const tSel = 'user-query, model-response';
+            let ts = [];
+            try { ts = Array.from(doc.querySelectorAll(tSel)); } catch (_) { ts = []; }
+            turnList = ts.filter((t, i) => t && ts.indexOf(t) === i);
+            if (!turnList.length) {
+                try { turnList = Array.from(doc.querySelectorAll('[data-model-response-turn-id]')); } catch (_) { turnList = []; }
+            }
+        }
+
+        const groups = new Map();
+        nodes.forEach((el, idx) => {
+            let container = null, messageId = '', responseTurnId = '', turnIndex = -1, role = 'assistant';
+            if (plat === 'chatgpt') {
+                container = (typeof el.closest === 'function' && el.closest('[data-message-id]')) || el.parentElement || doc.body;
+                messageId = (container && container.getAttribute && container.getAttribute('data-message-id')) || el.getAttribute('data-message-id') || '';
+            } else {
+                const turnEl = typeof el.closest === 'function' ? el.closest('[data-model-response-turn-id], user-query, model-response, [data-response-turn-id]') : null;
+                container = turnEl || el.parentElement || doc.body;
+                if (turnEl) {
+                    responseTurnId = turnEl.getAttribute('data-model-response-turn-id') || turnEl.getAttribute('data-response-turn-id') || turnEl.getAttribute('data-turn-id') || '';
+                    const tag = String(turnEl.tagName || '').toLowerCase();
+                    if (tag === 'user-query' || turnEl.getAttribute('data-turn-role') === 'user') role = 'user';
+                    turnIndex = turnList.indexOf(turnEl);
+                    if (turnIndex < 0 && responseTurnId) {
+                        turnIndex = turnList.findIndex((t) => (t.getAttribute('data-model-response-turn-id') || '') === responseTurnId);
+                    }
+                }
+                const parentTurn = turnEl && turnEl.parentElement && typeof turnEl.parentElement.closest === 'function' ? turnEl.parentElement.closest('[data-response-turn-id]') : null;
+                if (!responseTurnId && parentTurn) responseTurnId = parentTurn.getAttribute('data-response-turn-id') || '';
+            }
+            const gvId = el.getAttribute('data-gv-highlight-id') || el.getAttribute('data-highlight-id') || '';
+            const key = (messageId || (responseTurnId ? 'r:' + responseTurnId : 'ti:' + turnIndex + ':' + role)) + '::' + (gvId || 'frag_' + idx);
+            if (!groups.has(key)) {
+                groups.set(key, { gvId, els: [], container, messageId, responseTurnId, turnIndex, role });
+            }
+            groups.get(key).els.push(el);
+        });
+
+        const out = [];
+        for (const grp of groups.values()) {
+            const els = grp.els;
+            if (!els.length) continue;
+            const firstEl = els[0];
+            const text = els.map((e) => e.textContent || '').join('');
+            if (!text) continue;
+            const rawColor = firstEl.getAttribute('data-highlight-color') || firstEl.getAttribute('data-color') ||
+                (firstEl.style && firstEl.style.backgroundColor) ||
+                (String(firstEl.getAttribute('style') || '').match(/background(?:-color)?\s*:\s*([^;]+)/i)?.[1] || '') ||
+                (Array.from(firstEl.classList || []).find((c) => /^gv-highlight-mark-(yellow|green|blue|pink|purple)$/i.test(c)) || '');
+            const color = normalizeHighlightColor(rawColor);
+            const note = firstEl.getAttribute('data-note') || firstEl.getAttribute('data-gv-note') || firstEl.getAttribute('title') || '';
+
+            const container = grp.container;
+            const fullText = (container && container.textContent) || text;
+            let start = 0, end = text.length;
+            try {
+                if (container && typeof doc.createTreeWalker === 'function') {
+                    const walker = doc.createTreeWalker(container, 4, null);
+                    let pos = 0, minStart = -1, maxEnd = -1, tn;
+                    while ((tn = walker.nextNode())) {
+                        const v = tn.nodeValue || '';
+                        let inside = false;
+                        for (const e of els) { if (e === tn || (e.contains && e.contains(tn))) { inside = true; break; } }
+                        if (inside) {
+                            if (minStart < 0) minStart = pos;
+                            maxEnd = pos + v.length;
+                        }
+                        pos += v.length;
+                    }
+                    if (minStart >= 0) { start = minStart; end = maxEnd; }
+                }
+            } catch (_) {}
+
+            const occPos = [];
+            if (text) {
+                let from = 0;
+                while (from <= fullText.length - text.length) {
+                    const hit = fullText.indexOf(text, from);
+                    if (hit < 0) break;
+                    occPos.push(hit);
+                    from = hit + Math.max(1, text.length);
+                    if (occPos.length > 1000) break;
+                }
+            }
+            let occurrence = 0;
+            for (let i = 0; i < occPos.length; i++) { if (occPos[i] < start) occurrence = i + 1; }
+            const prefix = fullText.slice(Math.max(0, start - 24), start);
+            const suffix = fullText.slice(end, end + 24);
+            const baseId = grp.gvId || ('gv_hl_' + (out.length + 1));
+            out.push({
+                id: out.some((o) => o.id === baseId) ? (baseId + '_' + out.length) : baseId,
+                messageId: grp.messageId || '',
+                responseTurnId: grp.responseTurnId || '',
+                turnIndex: Number.isFinite(grp.turnIndex) ? grp.turnIndex : -1,
+                role: grp.role || 'assistant',
+                text,
+                prefix,
+                suffix,
+                occurrence,
+                color,
+                note: String(note || '').trim(),
+                source: 'voyager'
+            });
+        }
+        return out;
     }
 
     function normalizeLh3OriginalUrl(url) {
@@ -1803,7 +2026,7 @@
             });
         }
 
-        async function downloadJobWithFallbacks(job, signal = null, ctx = null) {
+        async function downloadJobWithFallbacks(job, signal = null, ctx = null, opts = {}) {
             const urls = [];
             for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
                 if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
@@ -1813,7 +2036,18 @@
                 return downloadUrlToBuffer(job.url, null, ASSET_TIMEOUT_MS, signal);
             }
             let orderedUrls = urls;
-            if (ctx && ctx.winningStrategy && ctx.winningStrategy.variantKind) {
+            const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
+            if (isImgJob && (opts.preview || opts.fullRes)) {
+                const mapped = [];
+                for (const u of urls) {
+                    const mu = opts.fullRes ? toLh3FullResUrl(u) : toLh3PreviewUrl(u, 1280);
+                    if (mu && !mapped.includes(mu)) mapped.push(mu);
+                }
+                orderedUrls = opts.fullRes
+                    ? mapped
+                    : [...mapped, ...urls.filter((u) => !mapped.includes(u))];
+            }
+            if (!opts.preview && !opts.fullRes && ctx && ctx.winningStrategy && ctx.winningStrategy.variantKind) {
                 const winKind = ctx.winningStrategy.variantKind;
                 orderedUrls = [
                     ...urls.filter((u) => candidateVariantKind(u) === winKind),
@@ -2181,7 +2415,8 @@
                     payload: rawConv
                 },
                 realtime_patches: [],
-                assets: assetStore.assets
+                assets: assetStore.assets,
+                highlights: extractVoyagerDomHighlights('chatgpt')
             };
         }
 
@@ -2358,7 +2593,8 @@
                     payload: rawPages
                 },
                 realtime_patches: [],
-                assets: assets || {}
+                assets: assets || {},
+                highlights: extractVoyagerDomHighlights('gemini')
             };
         }
 
@@ -2517,12 +2753,20 @@
                 },
                 raw_snapshot: { endpoint: 'chatgpt-backend-api', pages_fetched: 1, payload: rawConv },
                 realtime_patches: [],
-                assets: pendingAssets
+                assets: pendingAssets,
+                highlights: extractVoyagerDomHighlights('chatgpt')
             };
             return { archive, jobs, allJobs: planned.allJobs, ctx: { conversationId, authHeaders, token } };
         }
 
-        async function runTwoStageAssetJob(job, ctx, signal) {
+        function candidateForFull(u, job) {
+            try {
+                if (isLh3HostName(new URL(u).hostname)) return u;
+            } catch (_) {}
+            return job.rawUrl || (Array.isArray(job.candidateUrls) ? job.candidateUrls[0] : '') || u || '';
+        }
+
+        async function runTwoStageAssetJob(job, ctx, signal, opts = {}) {
             const commonMeta = { filename: job.filename, mimeType: job.mime, origin: job.origin, messageRefs: job.messageRefs };
             try {
                 if (job.kind === 'file') {
@@ -2544,7 +2788,16 @@
                         ...commonMeta, mimeType: downloaded.mimeType || meta.mime_type || '', url: meta.download_url
                     });
                 }
-                const downloaded = await downloadJobWithFallbacks(job, signal, ctx);
+                const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
+                if (opts.binaryTransport && isImgJob) {
+                    const isFull = Boolean(opts.fullRes);
+                    const downloaded = await downloadJobWithFallbacks(job, signal, ctx, { preview: !isFull, fullRes: isFull });
+                    const origUrl = job.url || job.rawUrl || '';
+                    return buildBinaryEmbeddedRecord(downloaded.buffer, {
+                        ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: origUrl, fullUrl: toLh3FullResUrl(candidateForFull(origUrl, job)), quality: isFull ? 'full' : 'preview'
+                    });
+                }
+                const downloaded = await downloadJobWithFallbacks(job, signal, ctx, opts);
                 return buildEmbeddedAssetRecord(downloaded.buffer, { ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: job.url });
             } catch (err) {
                 if (isAbortError(err) || (signal && signal.aborted)) return null;
@@ -2935,6 +3188,90 @@
             return `${plat}_${title}_${new Date().toISOString().slice(0, 10)}.json`;
         }
 
+        function postMessageToViewer(viewerWin, msg, targetOrigin, transferableBuffer) {
+            if (!viewerWin || viewerWin.closed) return;
+            if (transferableBuffer && typeof transferableBuffer.byteLength === 'number') {
+                try { viewerWin.postMessage(msg, targetOrigin, [transferableBuffer]); return; } catch (_) {}
+            }
+            try { viewerWin.postMessage(msg, targetOrigin); } catch (_) {}
+        }
+
+        async function streamAssetsToOpener(opts = {}) {
+            const { viewerWin, targetOrigin, sessionId, jobs = [], archive, binaryTransport = true } = opts;
+            const assetCtx = opts.assetCtx || {};
+            const ctrl = opts.ctrl || { signal: null };
+            const total = jobs.length;
+            let done = 0, okCount = 0, failCount = 0;
+            let queue = [], flushTimer = null;
+            const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+
+            const sendMsg = (msg, rawBuf) => postMessageToViewer(viewerWin, msg, targetOrigin, rawBuf);
+            const flushQueue = () => {
+                if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+                if (!queue.length || (ctrl.signal && ctrl.signal.aborted)) return;
+                const batch = queue;
+                queue = [];
+                sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: batch, progress: { done, total } }, null);
+            };
+            const enqueueUpdate = (assetId, record, isImageJob) => {
+                const rb = record && record.encoding === 'binary' && record.rawBuffer ? record.rawBuffer : null;
+                if (isImageJob || rb) {
+                    flushQueue();
+                    sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: [{ assetId, record }], progress: { done, total } }, rb);
+                    return;
+                }
+                queue.push({ assetId, record });
+                if (queue.length >= 4) flushQueue();
+                else if (!flushTimer) flushTimer = setTimeout(flushQueue, 80);
+            };
+
+            try {
+                const orderedJobs = prioritizeTwoStageJobs(jobs);
+                const qState = { arr: orderedJobs.slice(), idx: 0 };
+                const processJob = async (job) => {
+                    const record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal, { binaryTransport });
+                    if ((ctrl.signal && ctrl.signal.aborted) || !record) return;
+                    archive.assets[job.assetId] = record;
+                    if (record.status === 'embedded') okCount += 1; else failCount += 1;
+                    done += 1;
+                    enqueueUpdate(job.assetId, record, Boolean(job.isImage || isImageAssetJob(job)));
+                    onProgress(done, total);
+                };
+                if (activeTwoStage && activeTwoStage.sessionId === sessionId) {
+                    activeTwoStage.prioritize = (assetIds) => prioritizePendingJobsInPlace(qState.arr, qState.idx, assetIds);
+                    activeTwoStage.queueState = qState;
+                }
+
+                const imageCount = qState.arr.reduce((n, j) => n + (j && (j.isImage || isImageAssetJob(j)) ? 1 : 0), 0);
+                if (!assetCtx.winningStrategy && imageCount > 1) {
+                    const probePos = qState.arr.findIndex((j) => j && (j.isImage || isImageAssetJob(j)));
+                    if (probePos >= qState.idx && probePos >= 0) {
+                        const probeJob = qState.arr.splice(probePos, 1)[0];
+                        await processJob(probeJob);
+                    }
+                }
+                const runWorkerLoop = async () => {
+                    while (!(ctrl.signal && ctrl.signal.aborted) && qState.idx < qState.arr.length) {
+                        const job = qState.arr[qState.idx++];
+                        await processJob(job);
+                    }
+                };
+                const workerCount = Math.min(CONCURRENCY, Math.max(0, qState.arr.length - qState.idx));
+                await Promise.all(Array.from({ length: workerCount }, () => runWorkerLoop()));
+
+                flushQueue();
+                if (ctrl.signal && ctrl.signal.aborted) {
+                    setPanelStatus(`已取消剩余附件下载（正文保留，已同步 ${done}/${total}）`, false, 0);
+                    return { done, okCount, failCount, aborted: true };
+                }
+                sendMsg({ type: 'LOOMINARY_ASSETS_DONE', sessionId, stats: { total, ok: okCount, failed: failCount } }, null);
+                setPanelStatus(`全部完成：正文与 ${okCount}/${total} 项附件已同步${failCount ? `（${failCount} 项失败，已保留原链接回退）` : ''}`, false, 100);
+                return { done, okCount, failCount, aborted: false };
+            } finally {
+                if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+            }
+        }
+
         function onPreviewClicked(opts = {}) {
             if (collectAbortCtrl) return;
             const assetMode = opts.assetMode || (typeof opts.forceIncludeAssets === 'boolean' ? (opts.forceIncludeAssets ? 'all' : 'none') : (State.includeOtherFiles ? 'all' : 'images'));
@@ -2997,7 +3334,6 @@
             }
 
             (async () => {
-                let flushTimer = null;
                 try {
                     const { archive, jobs, allJobs, ctx: chatCtx } = State.platform === 'gemini'
                         ? await collectGeminiTextArchive({ assetMode, signal: ctrl.signal }, (text, pct) => setPanelStatus(text, false, pct))
@@ -3020,72 +3356,14 @@
                         return;
                     }
 
-                    let done = 0, okCount = 0, failCount = 0;
-                    let queue = [];
-                    const sendMsg = (msg) => {
-                        try { if (!viewerWin.closed) viewerWin.postMessage(msg, target.targetOrigin); } catch (_) {}
-                    };
-                    const flushQueue = () => {
-                        if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-                        if (!queue.length || ctrl.signal.aborted) return;
-                        const batch = queue;
-                        queue = [];
-                        sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: batch, progress: { done, total: jobs.length } });
-                    };
-                    const enqueueUpdate = (assetId, record, isImageJob) => {
-                        if (isImageJob) {
-                            flushQueue();
-                            sendMsg({ type: 'LOOMINARY_ASSET_UPDATE', sessionId, updates: [{ assetId, record }], progress: { done, total: jobs.length } });
-                            return;
-                        }
-                        queue.push({ assetId, record });
-                        if (queue.length >= 4) {
-                            flushQueue();
-                        } else if (!flushTimer) {
-                            flushTimer = setTimeout(flushQueue, 80);
-                        }
-                    };
-
-                    const orderedJobs = prioritizeTwoStageJobs(jobs);
-                    const qState = { arr: orderedJobs.slice(), idx: 0 };
-                    const processJob = async (job) => {
-                        const record = await runTwoStageAssetJob(job, assetCtx, ctrl.signal);
-                        if (ctrl.signal.aborted || !record) return;
-                        archive.assets[job.assetId] = record;
-                        if (record.status === 'embedded') okCount += 1; else failCount += 1;
-                        done += 1;
-                        enqueueUpdate(job.assetId, record, Boolean(job.isImage || isImageAssetJob(job)));
-                        setPanelStatus(`正文已在工作台显示 · 后台下载附件 ${done}/${jobs.length}（可取消）`, false, Math.round(50 + (done / jobs.length) * 50));
-                    };
-                    activeTwoStage.prioritize = (assetIds) => prioritizePendingJobsInPlace(qState.arr, qState.idx, assetIds);
-                    activeTwoStage.queueState = qState;
-
-                    // Single-image probe locks (variantKind, gmMode) before releasing all concurrent workers.
-                    const imageCount = qState.arr.reduce((n, j) => n + (j && (j.isImage || isImageAssetJob(j)) ? 1 : 0), 0);
-                    if (!assetCtx.winningStrategy && imageCount > 1) {
-                        const probePos = qState.arr.findIndex((j) => j && (j.isImage || isImageAssetJob(j)));
-                        if (probePos >= qState.idx && probePos >= 0) {
-                            const probeJob = qState.arr.splice(probePos, 1)[0];
-                            await processJob(probeJob);
-                        }
+                    await streamAssetsToOpener({
+                        viewerWin, targetOrigin: target.targetOrigin, sessionId, jobs, archive, assetCtx,
+                        ctrl, binaryTransport: true,
+                        onProgress: (done, total) => setPanelStatus(`正文已在工作台显示 · 后台下载附件 ${done}/${total}（可取消）`, false, Math.round(50 + (done / total) * 50))
+                    });
+                    if (!ctrl.signal.aborted) {
+                        // Final status handled by streamAssetsToOpener.
                     }
-                    const runWorkerLoop = async () => {
-                        while (!ctrl.signal.aborted && qState.idx < qState.arr.length) {
-                            const job = qState.arr[qState.idx++];
-                            await processJob(job);
-                        }
-                    };
-                    const workerCount = Math.min(CONCURRENCY, Math.max(0, qState.arr.length - qState.idx));
-                    await Promise.all(Array.from({ length: workerCount }, () => runWorkerLoop()));
-
-                    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-                    if (ctrl.signal.aborted) {
-                        setPanelStatus(`已取消剩余附件下载（正文保留，已同步 ${done}/${jobs.length}）`, false, 0);
-                        return;
-                    }
-                    flushQueue();
-                    sendMsg({ type: 'LOOMINARY_ASSETS_DONE', sessionId, stats: { total: jobs.length, ok: okCount, failed: failCount } });
-                    setPanelStatus(`全部完成：正文与 ${okCount}/${jobs.length} 项附件已同步${failCount ? `（${failCount} 项失败，已保留原链接回退）` : ''}`, false, 100);
                 } catch (err) {
                     if (isAbortError(err) || ctrl.signal.aborted) {
                         setPanelStatus('已取消采集', false, 0);
@@ -3093,7 +3371,6 @@
                         setPanelStatus(formatErrorMessage(err), true);
                     }
                 } finally {
-                    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
                     if (collectAbortCtrl === ctrl) collectAbortCtrl = null;
                     if (activeTwoStage && activeTwoStage.sessionId === sessionId && ctrl.signal.aborted) activeTwoStage = null;
                     syncCollectButtons();
@@ -3106,26 +3383,26 @@
             if (!s || !event || event.data?.type !== 'LOOMINARY_RETRY_ASSET') return;
             if (event.origin !== s.targetOrigin) return;
             if (event.data.sessionId !== s.sessionId) return;
-            const assetId = String(event.data.assetId || '');
+            const innerD = event.data.data && typeof event.data.data === 'object' ? event.data.data : null;
+            const assetId = String(event.data.assetId || (innerD && innerD.assetId) || '');
+            const fullRes = event.data.fullRes === true || (innerD && innerD.fullRes === true);
             const job = s.jobsByAssetId.get(assetId);
-            if (!job || s.retrying.has(assetId)) return;
-            s.retrying.add(assetId);
+            const busyKey = fullRes ? assetId + ':full' : assetId;
+            if (!job || s.retrying.has(busyKey)) return;
+            s.retrying.add(busyKey);
             const sendRetryResult = (record) => {
-                try {
-                    const dest = (s.viewerWin && !s.viewerWin.closed) ? s.viewerWin : event.source;
-                    if (dest && typeof dest.postMessage === 'function') {
-                        dest.postMessage({
-                            type: 'LOOMINARY_ASSET_UPDATE',
-                            sessionId: s.sessionId,
-                            updates: [{ assetId, record }],
-                            retry: true
-                        }, s.targetOrigin);
-                    }
-                } catch (_) {}
+                const dest = (s.viewerWin && !s.viewerWin.closed) ? s.viewerWin : event.source;
+                const rb = record && record.encoding === 'binary' && record.rawBuffer ? record.rawBuffer : null;
+                postMessageToViewer(dest, {
+                    type: 'LOOMINARY_ASSET_UPDATE',
+                    sessionId: s.sessionId,
+                    updates: [{ assetId, record }],
+                    retry: true
+                }, s.targetOrigin, rb);
             };
             try {
                 const ctrl = new AbortController();
-                const record = await runTwoStageAssetJob(job, s.ctx, ctrl.signal);
+                const record = await runTwoStageAssetJob(job, s.ctx, ctrl.signal, { binaryTransport: fullRes, fullRes });
                 if (record) {
                     s.archive.assets[assetId] = record;
                     sendRetryResult(record);
@@ -3141,7 +3418,7 @@
                 });
                 sendRetryResult(failedRecord);
             } finally {
-                s.retrying.delete(assetId);
+                s.retrying.delete(busyKey);
             }
         }
         function handlePrioritizeAssetsMessage(event) {
@@ -3547,6 +3824,10 @@
             extractGeminiThinking,
             normalizeLh3OriginalUrl,
             toLh3FullResUrl,
+            toLh3PreviewUrl,
+            buildBinaryEmbeddedRecord,
+            extractVoyagerDomHighlights,
+            normalizeHighlightColor,
             candidateVariantKind,
             prioritizePendingJobsInPlace,
             isGeminiGeneratedImageLeaf,

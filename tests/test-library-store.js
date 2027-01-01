@@ -155,6 +155,61 @@ async function run() {
         assert.strictEqual(payload.assets.a2.data, '', 'ambiguous duplicate filename left untouched');
     });
 
+    await test('原生 Blob 二进制资产与 highlights 经 IDB upsert/getPayload 保留，highlightCount 与 nodeId 映射正确', async () => {
+        const store = LibStore.createLibraryStore({ indexedDB: createMockIndexedDB() });
+        const cgRaw = FIX('chatgpt-archive-sample.json');
+        const cgConv = Adapters.parseArchive(cgRaw).conversations[0];
+        const cgTargetNode = Array.from(cgConv.nodesById.values()).find((n) => n && !n.isHidden && n.role === 'user');
+        const binBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 1, 2, 3, 4]);
+        cgConv.assets['bin_asset_1'] = {
+            filename: 'blob-pic.png', mime_type: 'image/png', mime: 'image/png',
+            encoding: 'binary', data: '', status: 'embedded', quality: 'preview',
+            blob: new Blob([binBytes], { type: 'image/png' }),
+            rawBuffer: binBytes.buffer.slice(0),
+            _blobUrl: 'blob:old-cache-url',
+            full_url: 'https://lh3.google.com/gg/x=s0'
+        };
+        cgConv.assets['plain_b64'] = { filename: 'keep-b64.png', mime_type: 'image/png', encoding: 'base64', data: 'iVBORw0KGgo=', status: 'embedded' };
+        cgConv.highlights = [
+            { id: 'hl_ls_1', messageId: cgTargetNode.nativeId || cgTargetNode.id, text: cgTargetNode.rawText.slice(0, 6) || '高亮', color: 'pink', note: '存库批注', prefix: '', suffix: '' },
+            { id: 'hl_ls_2', nodeId: cgTargetNode.id, text: cgTargetNode.rawText.slice(0, 4) || '词', color: 'green', note: '' }
+        ];
+        const origMapping = cgRaw.raw_snapshot.payload.mapping;
+        const meta = await store.upsertConversation(cgConv, { isNewImport: true });
+        assert.strictEqual(meta.highlightCount, 2, 'meta highlightCount recorded');
+        const payload = await store.getPayload(meta.convId);
+        assert.strictEqual(payload.assets.bin_asset_1._blobUrl, undefined, 'transient _blobUrl stripped');
+        assert.strictEqual(payload.assets.bin_asset_1.rawBuffer, undefined, 'rawBuffer stripped');
+        assert.ok(payload.assets.bin_asset_1.blob && payload.assets.bin_asset_1.blob.size === binBytes.length, 'native Blob stored on asset');
+        assert.ok(!payload.assets.bin_asset_1.data, 'non-utf8 blob asset does not store duplicate large base64 data');
+        assert.strictEqual(payload.assets.plain_b64.data, 'iVBORw0KGgo=', 'base64-only asset retains data string');
+        const serDirect = LibStore.serializeConvPayload(cgConv);
+        assert.strictEqual(serDirect.raw_snapshot.payload.mapping, origMapping, 'serializeConvPayload keeps raw_snapshot payload mapping shallow ref');
+        assert.deepStrictEqual(payload.raw_snapshot.payload.mapping, origMapping, 'IDB stored raw_snapshot mapping intact');
+        assert.strictEqual(payload.highlights.length, 2);
+
+        const backConv = Adapters.parseArchive(payload).conversations[0];
+        assert.ok(backConv.assets.bin_asset_1.blob && backConv.assets.bin_asset_1.blob.size === binBytes.length, 'parseArchive(payload) directly preserves rec.blob');
+        const roundBytes = new Uint8Array(await backConv.assets.bin_asset_1.blob.arrayBuffer());
+        assert.deepStrictEqual(Array.from(roundBytes), Array.from(binBytes), 'Blob bytes intact after roundtrip');
+        assert.strictEqual(backConv.highlights.length, 2, 'conv.highlights roundtrips');
+        assert.strictEqual(backConv.highlights[0].nodeId, cgTargetNode.id, 'messageId highlight resolved to nodeId');
+        assert.strictEqual(backConv.highlights[0].note, '存库批注');
+
+        const gmRaw = FIX('gemini-archive-sample.json');
+        const gmConv = Adapters.parseArchive(gmRaw).conversations[0];
+        const gmAsst = Array.from(gmConv.nodesById.values()).find((n) => n && !n.isHidden && n.role === 'assistant' && n.rawText && n.rawText.length > 10);
+        const gmRt = (gmAsst.rawRef && gmAsst.rawRef.responseId) || gmAsst.nativeId || gmAsst.id;
+        gmConv.highlights = [{ id: 'gv_1', responseTurnId: gmRt, role: 'assistant', text: gmAsst.rawText.slice(0, 5), color: 'purple', source: 'voyager' }];
+        const gmMeta = await store.upsertConversation(gmConv, { isNewImport: true });
+        assert.strictEqual(gmMeta.highlightCount, 1);
+        const gmPayload = await store.getPayload(gmMeta.convId);
+        const gmBack = Adapters.parseArchive(gmPayload).conversations[0];
+        assert.strictEqual(gmBack.highlights.length, 1);
+        assert.strictEqual(gmBack.highlights[0].nodeId, gmAsst.id, 'responseTurnId highlight resolved to gemini node');
+        assert.strictEqual(gmBack.highlights[0].color, 'purple');
+    });
+
     console.log(`\nLibrary store tests: ${passed} passed, ${failed} failed`);
     if (failed) process.exitCode = 1;
 }

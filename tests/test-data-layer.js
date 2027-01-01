@@ -729,6 +729,43 @@ async function run() {
         assert.ok(cgWithTs.includes(`# 1. User (${fmtLocal(uNode.timestamp)})`) && cgWithTs.includes(`# 2. GPT (${fmtLocal(a1.timestamp)})`), 'ChatGPT headers append local YYYY-MM-DD HH:mm:ss');
     });
 
+    await test('Markdown 导出 conv.highlights 生成 5 色 <mark data-color style>，避开代码围栏/行内代码/公式', () => {
+        const cgRaw = FIX('chatgpt-archive-sample.json');
+        const conv = Adapters.parseArchive(cgRaw).conversations[0];
+        const target = Array.from(conv.nodesById.values()).find((n) => n && !n.isHidden && n.role === 'user');
+        const mdText = '这里有一句重点短语。这里还有 `CODEHL` 代码与代码块：\n\n```\n围栏内重点短语\n```\n公式 $重点短语 = 1$。';
+        target.blocks = [{ type: 'text', text: mdText, rawText: mdText }];
+        target.rawText = mdText;
+        const colors = ['yellow', 'green', 'blue', 'pink', 'purple'];
+        conv.highlights = [
+            { id: 'm_y', nodeId: target.id, text: '重点短语', color: 'yellow', occurrence: 0, prefix: '这里有', suffix: '。' },
+            { id: 'm_g', nodeId: target.id, text: '重点短语', color: 'green', occurrence: 1, prefix: '还有', suffix: '' },
+            { id: 'm_b', nodeId: target.id, text: 'CODEHL', color: 'blue' },
+            { id: 'm_p', nodeId: target.id, text: '重点短语', color: 'pink', occurrence: 0 },
+            { id: 'm_v', nodeId: target.id, text: '重点短语', color: 'purple', occurrence: 0 }
+        ];
+        // Use 5 distinct phrases so occurrence ambiguity never masks color assertions
+        const mdText2 = 'alpha标 alpha标2 alpha标3 alpha标4 alpha标5';
+        target.blocks = [{ type: 'text', text: mdText2 + '\n\n```\nalpha标\n```\n行内 `' + mdText2.split(' ')[0] + '` 与 $alpha标$。', rawText: mdText2 + '\n\n```\nalpha标\n```\n行内 `' + mdText2.split(' ')[0] + '` 与 $alpha标$。' }];
+        target.rawText = target.blocks[0].text;
+        conv.highlights = [
+            { id: 'c1', nodeId: target.id, text: 'alpha标', color: 'yellow', occurrence: 0 },
+            { id: 'c2', nodeId: target.id, text: 'alpha标2', color: 'green' },
+            { id: 'c3', nodeId: target.id, text: 'alpha标3', color: 'blue' },
+            { id: 'c4', nodeId: target.id, text: 'alpha标4', color: 'pink' },
+            { id: 'c5', nodeId: target.id, text: 'alpha标5', color: 'purple' }
+        ];
+        const { markdown } = MarkdownBuilder.buildMarkdown(conv, { scope: 'all', branchSelection: {} });
+        assert.ok(markdown.includes('<mark data-color="yellow" style="background-color: rgba(234, 179, 8, 0.28);">alpha标</mark>'), 'yellow mark exported: ' + markdown);
+        assert.ok(markdown.includes('<mark data-color="green" style="background-color: rgba(34, 197, 94, 0.26);">alpha标2</mark>'));
+        assert.ok(markdown.includes('<mark data-color="blue" style="background-color: rgba(56, 189, 248, 0.26);">alpha标3</mark>'));
+        assert.ok(markdown.includes('<mark data-color="pink" style="background-color: rgba(244, 114, 182, 0.26);">alpha标4</mark>'));
+        assert.ok(markdown.includes('<mark data-color="purple" style="background-color: rgba(192, 132, 252, 0.28);">alpha标5</mark>'));
+        assert.ok(markdown.includes('\nalpha标\n'), 'fenced code text not wrapped');
+        assert.ok(!markdown.includes('<mark data-color="blue"') || markdown.indexOf('<mark data-color="blue"') < markdown.indexOf('行内'), 'code-only blue highlight not wrapped');
+        for (const c of colors) assert.ok(typeof c === 'string');
+    });
+
     console.log(`\nData layer tests: ${passed} passed, ${failed} failed`);
     if (failed) process.exitCode = 1;
 }

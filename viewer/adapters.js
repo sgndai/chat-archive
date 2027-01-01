@@ -415,6 +415,7 @@
             conv.defaultActivePathIds = computeGreedyDefaultPath(conv, null);
         }
         computeProcessAttachments(conv);
+        if (!Array.isArray(conv.highlights)) conv.highlights = [];
         return conv;
     }
 
@@ -1011,10 +1012,10 @@
 
     function gemInlineText(s) { return gemOneLine(s).replace(/([[\]|])/g, '\\$1'); }
 
-    const GEM_CALLOUT_ICONS = { warning: '⚠️', caution: '⚠️', danger: '⛔', error: '⛔', tip: '💡', note: '📝', success: '✅', info: 'ℹ️' };
+    const GEM_CALLOUT_ICONS = { warning: '▲', caution: '▲', danger: '■', error: '■', tip: '◆', note: '▪', success: '●', info: '○' };
 
     function gemCallout(attrs, body) {
-        const icon = GEM_CALLOUT_ICONS[String(attrs.type || '').toLowerCase()] || 'ℹ️';
+        const icon = GEM_CALLOUT_ICONS[String(attrs.type || '').toLowerCase()] || '○';
         const title = attrs.title ? ` **${gemOneLine(attrs.title)}**` : '';
         const text = gemTrimBlankLines(body).join('\n');
         return gemQuoteLines(text ? `${icon}${title}\n\n${text}` : `${icon}${title}`);
@@ -2250,6 +2251,7 @@
         for (const model of turnOrder) for (const id of model.preferredIds) preferredSet.add(id);
         conv.defaultActivePathIds = computeGreedyDefaultPath(conv, preferredSet);
         computeProcessAttachments(conv);
+        if (!Array.isArray(conv.highlights)) conv.highlights = [];
         return conv;
     }
 
@@ -2272,6 +2274,67 @@
         return 'unknown';
     }
 
+    const HL5_COLOR_NAMES = ['yellow', 'green', 'blue', 'pink', 'purple'];
+
+    function resolveConvHighlights(conv, rawList) {
+        if (!Array.isArray(rawList) || !rawList.length) return [];
+        const nodes = conv && conv.nodesById ? Array.from(conv.nodesById.values()).filter((n) => n && !n.isHidden) : [];
+        const pool = nodes.filter((n) => !PROCESS_KINDS.has(n.kind));
+        const candidates = pool.length ? pool : nodes;
+        const out = [];
+        const usedIds = new Set();
+        for (let idx = 0; idx < rawList.length; idx++) {
+            const raw = rawList[idx];
+            if (!raw || typeof raw !== 'object') continue;
+            let hid = String(raw.id || ('hl_' + idx));
+            while (usedIds.has(hid)) hid = hid + '_2';
+            usedIds.add(hid);
+            const color = HL5_COLOR_NAMES.includes(String(raw.color || '').toLowerCase()) ? String(raw.color).toLowerCase() : 'yellow';
+            const h = {
+                id: hid,
+                nodeId: raw.nodeId && conv.nodesById.has(raw.nodeId) ? String(raw.nodeId) : '',
+                messageId: raw.messageId != null ? String(raw.messageId) : '',
+                responseTurnId: raw.responseTurnId != null ? String(raw.responseTurnId) : '',
+                turnIndex: Number.isFinite(Number(raw.turnIndex)) ? Number(raw.turnIndex) : null,
+                role: raw.role ? String(raw.role).toLowerCase() : '',
+                text: String(raw.text || ''),
+                prefix: String(raw.prefix || ''),
+                suffix: String(raw.suffix || ''),
+                occurrence: Number.isFinite(Number(raw.occurrence)) ? Number(raw.occurrence) : 0,
+                color,
+                note: typeof raw.note === 'string' ? raw.note : '',
+                source: raw.source ? String(raw.source) : 'voyager'
+            };
+            if (raw.createdAt) h.createdAt = raw.createdAt;
+            if (!h.nodeId && h.messageId) {
+                const hit = candidates.find((n) => String(n.nativeId || '') === h.messageId || n.id === h.messageId || (n.rawRef && n.rawRef.id === h.messageId));
+                if (hit) h.nodeId = hit.id;
+            }
+            if (!h.nodeId && h.responseTurnId) {
+                const rt = h.responseTurnId;
+                const matchRt = (n) => String(n.candidateId || '') === rt || String(n.nativeId || '') === rt
+                    || String(n.id || '').indexOf(rt) >= 0
+                    || (n.rawRef && (String(n.rawRef.responseId || '') === rt || String(n.rawRef.turnId || '') === rt));
+                const hit = candidates.find((n) => matchRt(n) && (!h.role || n.role === h.role)) || candidates.find(matchRt);
+                if (hit) h.nodeId = hit.id;
+            }
+            if (!h.nodeId && h.turnIndex !== null && h.turnIndex >= 0) {
+                const roleWant = h.role === 'user' ? 'user' : 'assistant';
+                const roleMatches = candidates.filter((n) => n.role === roleWant);
+                const ti = Math.floor(h.turnIndex);
+                const opts = [roleMatches[ti], roleMatches[Math.floor(ti / 2)], candidates[ti]].filter(Boolean);
+                const hit = opts.find((n) => !h.text || (n.rawText && n.rawText.includes(h.text))) || opts[0];
+                if (hit) h.nodeId = hit.id;
+            }
+            if (!h.nodeId && h.text) {
+                const hit = candidates.find((n) => typeof n.rawText === 'string' && n.rawText.includes(h.text));
+                if (hit) h.nodeId = hit.id;
+            }
+            out.push(h);
+        }
+        return out;
+    }
+
     function parseArchive(input) {
         let data = input;
         if (typeof input === 'string') {
@@ -2284,6 +2347,7 @@
             const platform = data.metadata?.platform;
             if (platform === 'gemini') {
                 const conv = data.metadata?.mode === 'task' ? parseGeminiTaskArchive(data) : parseGeminiArchive(data);
+                conv.highlights = resolveConvHighlights(conv, data.highlights);
                 return { conversations: [conv], warnings: globalWarnings };
             }
             if (platform === 'chatgpt') {
@@ -2296,6 +2360,7 @@
                     rawSource: data,
                     marks: data.marks
                 });
+                conv.highlights = resolveConvHighlights(conv, data.highlights);
                 return { conversations: [conv], warnings: globalWarnings };
             }
             throw new Error(`不支持的归档平台: ${platform || '未知'}`);

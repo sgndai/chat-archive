@@ -800,7 +800,7 @@
         };
         const statusIcons = {
             'check-circle': '✓', 'check-circle-2': '✓', 'circle-check': '✓', 'circle-help': '？',
-            'circle-x': '✗', 'x-circle': '✗', 'alert-triangle': '⚠', 'triangle-alert': '⚠', 'check': '✓'
+            'circle-x': '✗', 'x-circle': '✗', 'alert-triangle': '▲', 'triangle-alert': '▲', 'check': '✓'
         };
 
         function readTag(at) {
@@ -936,7 +936,7 @@
             if (lines.length < 2) return lines.join(' ');
             const first = lines[0], others = lines.slice(1);
             if (/^第\s*\d+\s*单$/.test(first)) return first + '：' + others.join(' ');
-            if (others.length === 1 && /^(?:✓|✗|？|⚠)$/.test(others[0])) return first + ' ' + others[0];
+            if (others.length === 1 && /^(?:✓|✗|？|▲)$/.test(others[0])) return first + ' ' + others[0];
             return first + '（' + others.join('；') + '）';
         }
         function renderRow(node) {
@@ -1217,6 +1217,21 @@
         return lines.filter((_l, idx) => !omit.has(idx)).join('\n');
     }
 
+    function convertDoubleEqualsHighlight(source) {
+        if (typeof source !== 'string' || source.indexOf('==') === -1) return source;
+        const skipRe = /(\uE000FTCODE_\d+\uE001|\$\$[\s\S]*?\$\$|\$[^\n$]+?\$)/g;
+        let out = '';
+        let last = 0;
+        let m;
+        const applyRange = (seg) => seg.replace(/(?<![=])==(?![=\s])((?:[^=\n]|=(?!=))+?)(?<![\s=])==(?![=])/g, (_all, inner) => '<mark data-color="yellow">' + inner + '</mark>');
+        while ((m = skipRe.exec(source)) !== null) {
+            out += applyRange(source.slice(last, m.index)) + m[0];
+            last = m.index + m[0].length;
+        }
+        out += applyRange(source.slice(last));
+        return out;
+    }
+
     function normalizeMarkdown(rawText, options = {}) {
         const metadata = options.metadata || null;
         const citationMode = options.citationMode === 'links' ? 'links' : 'strip';
@@ -1237,6 +1252,7 @@
         source = removeDILControlFlow(source);
         source = flattenDILComponents(source);
         source = convertMathDelimiters(source, '\n');
+        source = convertDoubleEqualsHighlight(source);
         source = demoteLevelOneHeadings(source);
         source = tightenArrowTreeDiagrams(source);
         source = collapseExcessBlankLines(source);
@@ -1278,6 +1294,7 @@
         dedentMathBody,
         repairOperatorOnlyLinesInMath,
         convertMathDelimiters,
+        convertDoubleEqualsHighlight,
         normalizeMarkdown,
         isMeaningfulMarkdown
     };

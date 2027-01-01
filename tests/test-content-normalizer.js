@@ -152,5 +152,30 @@ test('围栏代码块之外单反引号误包链接还原为标准 Markdown 链�
     assert.ok(out.includes('`[代码内不动](https://example.com/code)`'), 'fenced code content untouched');
 });
 
-console.log(`\nContentNormalizer tests: ${passed} passed, ${failed} failed`);
+test('==高亮文本== 转 <mark data-color="yellow">，不误伤代码/公式/===/a == b', () => {
+        const out = CN.normalizeMarkdown('正文 ==高亮文字== 与 ==第二处== 结尾');
+        assert.ok(out.includes('<mark data-color="yellow">高亮文字</mark>'), 'first highlight converted: ' + out);
+        assert.ok(out.includes('<mark data-color="yellow">第二处</mark>'), 'second highlight converted');
+        assert.ok(!out.includes('==高亮文字=='), 'no leftover == delimiters');
+
+        assert.strictEqual(CN.normalizeMarkdown('变量 a == b 比较'), '变量 a == b 比较');
+        assert.strictEqual(CN.normalizeMarkdown('判断 a === b 恒等'), '判断 a === b 恒等');
+        assert.strictEqual(CN.normalizeMarkdown('a==b 紧贴等号无闭合'), 'a==b 紧贴等号无闭合');
+        const codeIn = '`==代码内高亮==` 与正文 ==外部高亮==';
+        const codeOut = CN.normalizeMarkdown(codeIn);
+        assert.ok(codeOut.includes('`==代码内高亮==`'), 'inline code == untouched: ' + codeOut);
+        assert.ok(codeOut.includes('<mark data-color="yellow">外部高亮</mark>'));
+
+        const fenceIn = '```js\nconst s = "==围栏内==";\n```\n\n正文 ==围栏外==';
+        const fenceOut = CN.normalizeMarkdown(fenceIn);
+        assert.ok(fenceOut.includes('"==围栏内=="'), 'fenced code untouched: ' + fenceOut);
+        assert.ok(fenceOut.includes('<mark data-color="yellow">围栏外</mark>'));
+
+        const mathOut = CN.normalizeMarkdown('公式 $a == b$ 与正文 ==数学外==');
+        assert.ok(mathOut.includes('$a == b$'), 'math formula == untouched: ' + mathOut);
+        assert.ok(mathOut.includes('<mark data-color="yellow">数学外</mark>'));
+        assert.ok(!/<mark[^>]*><mark/.test(out), 'no nested mark');
+    });
+
+    console.log(`\nContentNormalizer tests: ${passed} passed, ${failed} failed`);
 if (failed) process.exitCode = 1;

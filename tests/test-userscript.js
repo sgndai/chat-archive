@@ -366,7 +366,7 @@ async function run() {
             const idx = hdr.indexOf(line);
             assert.ok(idx > 0 && idx < starIdx, `explicit @connect ${d} before wildcard`);
         }
-        assert.ok(hdr.includes('// @version      1.1.4'), 'version bumped to 1.1.4');
+        assert.ok(hdr.includes('// @version      1.1.5'), 'version bumped to 1.1.5');
         assert.strictEqual(us.CONCURRENCY, 6, 'CONCURRENCY raised to 6');
         assert.ok(src.includes('openerWinForRetry.addEventListener(\'message\''), 'retry listener bound on unsafeWindow/openerWin');
         assert.ok(src.includes('window.addEventListener(\'message\''), 'sandbox window listener fallback also bound');
@@ -1286,7 +1286,7 @@ async function run() {
             const top = opts.cookiePartition ? opts.cookiePartition.topLevelSite : null;
             gmCalls.push({ url: opts.url, top });
             const finish = () => {
-                if (!/=s0$/.test(opts.url.split('?')[0])) { opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }); return; }
+                if (!/=(s0|w1280)$/.test(opts.url.split('?')[0])) { opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' }); return; }
                 // Only partition-google succeeds, so probe A locks gmMode='partition-google'.
                 if (top === 'https://google.com') {
                     opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
@@ -1345,11 +1345,178 @@ async function run() {
             const calls = gmCalls.filter((c) => c.url.includes(fname));
             assert.strictEqual(calls.length, 1, fname + ' needed exactly 1 GM call after strategy lock, zero retries');
             assert.strictEqual(calls[0].top, 'https://google.com', fname + ' directly uses locked partition-google mode');
-            assert.ok(/=s0$/.test(calls[0].url), fname + ' directly uses =s0 candidate');
+            assert.ok(/=w1280$/.test(calls[0].url), fname + ' preview push directly uses =w1280 candidate');
+            const upd = postedUpdates.find((u) => u.msg.updates.some((x) => x.assetId === aidByName[fname] && x.record.status === 'embedded'));
+            assert.ok(upd, fname + ' binary embedded update pushed');
+            const rec = upd.msg.updates.find((x) => x.assetId === aidByName[fname]).record;
+            assert.strictEqual(rec.encoding, 'binary', fname + ' binary encoding');
+            assert.strictEqual(rec.quality, 'preview', fname + ' preview quality');
+            assert.ok(rec.rawBuffer && rec.rawBuffer.byteLength === pngBytes.length, fname + ' rawBuffer bytes intact');
+            assert.ok(/=s0$/.test(rec.full_url), fname + ' full_url points to =s0');
         }
 
         dom.window.close();
         viewerDom.window.close();
+    });
+
+
+    await test('toLh3PreviewUrl / toLh3FullResUrl / buildBinaryEmbeddedRecord / normalizeHighlightColor 纯函数规格', () => {
+        assert.strictEqual(us.toLh3PreviewUrl('https://lh3.google.com/gg/abc=s0'), 'https://lh3.google.com/gg/abc=w1280');
+        assert.strictEqual(us.toLh3PreviewUrl('https://lh3.google.com/gg/abc=w800', 1280), 'https://lh3.google.com/gg/abc=w1280');
+        assert.strictEqual(us.toLh3PreviewUrl('https://lh3.google.com/gg/abc?authuser=1'), 'https://lh3.google.com/gg/abc=w1280?authuser=1');
+        assert.strictEqual(us.toLh3PreviewUrl('https://example.com/a.png'), 'https://example.com/a.png');
+        assert.strictEqual(us.toLh3FullResUrl('https://lh3.google.com/gg/abc=w1280'), 'https://lh3.google.com/gg/abc=s0');
+        const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+        const rec = us.buildBinaryEmbeddedRecord(png.buffer, { mimeType: 'image/png', filename: 'p.png', quality: 'preview', fullUrl: 'https://lh3.google.com/gg/abc=s0' });
+        assert.strictEqual(rec.encoding, 'binary');
+        assert.strictEqual(rec.data, '');
+        assert.strictEqual(rec.quality, 'preview');
+        assert.strictEqual(rec.byte_size, 4);
+        assert.ok(rec.rawBuffer && rec.rawBuffer.byteLength === 4);
+        assert.strictEqual(us.normalizeHighlightColor('#c084fc'), 'purple');
+        assert.strictEqual(us.normalizeHighlightColor('rgb(34, 197, 94)'), 'green');
+        assert.strictEqual(us.normalizeHighlightColor('rgba(244, 114, 182, 0.5)'), 'pink');
+        assert.strictEqual(us.normalizeHighlightColor('blue'), 'blue');
+    });
+
+    await test('extractVoyagerDomHighlights 在 Gemini 与 ChatGPT 模拟 DOM 提取五色、批注、锚点与碎片合并', () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const gemHtml = '<!doctype html><html><body>' +
+            '<user-query><p>用户问 <mark class="gv-highlight-mark" data-gv-highlight-id="u1" data-highlight-color="yellow" data-note="批注A">蓝色问题</mark> 结束</p></user-query>' +
+            '<model-response data-model-response-turn-id="r_abc"><p>回答里 <mark class="gv-highlight-mark" data-gv-highlight-id="g1" data-highlight-color="green">绿色片段</mark><mark class="gv-highlight-mark gv-highlight-mark-green" data-gv-highlight-id="g1">拼接</mark></p>' +
+            '<p><span class="gv-highlight-mark-blue" style="background-color: #c084fc" title="紫色备注">紫色文字</span></p></model-response>' +
+            '<user-query><p>第二问</p></user-query>' +
+            '<model-response data-model-response-turn-id="r_def"><p><mark data-gv-highlight-id="g2" data-highlight-color="pink">粉色</mark> 与 <mark data-gv-highlight-id="g3">黄默认</mark></p></model-response>' +
+            '</body></html>';
+        const gDom = new JSDOM(gemHtml, { url: 'https://gemini.google.com/app/0123456789abcdef' });
+        const gList = us.extractVoyagerDomHighlights('gemini', gDom.window.document);
+        assert.strictEqual(gList.length, 5, '5 merged highlights extracted');
+        const h0 = gList[0];
+        assert.strictEqual(h0.messageId, '');
+        assert.strictEqual(h0.role, 'user');
+        assert.strictEqual(h0.turnIndex, 0);
+        assert.strictEqual(h0.color, 'yellow');
+        assert.strictEqual(h0.note, '批注A');
+        assert.strictEqual(h0.source, 'voyager');
+        assert.strictEqual(h0.prefix, '用户问 ');
+        const mergedG = gList.find((h) => h.text === '绿色片段拼接');
+        assert.ok(mergedG, 'adjacent same-id fragments merged');
+        assert.strictEqual(mergedG.responseTurnId, 'r_abc');
+        assert.strictEqual(mergedG.role, 'assistant');
+        assert.strictEqual(mergedG.color, 'green');
+        const purple = gList.find((h) => h.text === '紫色文字');
+        assert.strictEqual(purple.color, 'purple', 'hex #c084fc maps to purple');
+        assert.strictEqual(purple.note, '紫色备注');
+        assert.strictEqual(purple.responseTurnId, 'r_abc');
+        assert.strictEqual(gList.find((h) => h.text === '粉色').color, 'pink');
+        assert.strictEqual(gList.find((h) => h.text === '黄默认').color, 'yellow');
+        assert.strictEqual(gList.find((h) => h.text === '黄默认').turnIndex, 3);
+        gDom.window.close();
+
+        const cgHtml = '<!doctype html><html><body>' +
+            '<article data-message-id="msg_u1"><p>前文锚点 <mark class="gv-highlight-mark" data-gv-highlight-id="c1" style="background-color: rgba(56, 189, 248, 0.3)" data-note="蓝色备注">高亮蓝字</mark> 后文锚点</p></article>' +
+            '<article data-message-id="msg_a1"><p><mark class="gv-highlight-mark" data-gv-highlight-id="c2" data-highlight-color="purple">紫</mark></p></article>' +
+            '</body></html>';
+        const cDom = new JSDOM(cgHtml, { url: 'https://chatgpt.com/c/01234567-89ab-cdef-0123-456789abcdef' });
+        const cList = us.extractVoyagerDomHighlights('chatgpt', cDom.window.document);
+        assert.strictEqual(cList.length, 2);
+        assert.strictEqual(cList[0].messageId, 'msg_u1');
+        assert.strictEqual(cList[0].color, 'blue');
+        assert.strictEqual(cList[0].note, '蓝色备注');
+        assert.ok(cList[0].prefix.includes('前文锚点') && cList[0].suffix.includes('后文锚点'));
+        assert.strictEqual(cList[1].color, 'purple');
+        cDom.window.close();
+        const emptyDom = new JSDOM('<!doctype html><p>无高亮</p>');
+        assert.deepStrictEqual(us.extractVoyagerDomHighlights('gemini', emptyDom.window.document), []);
+        emptyDom.window.close();
+    });
+
+    await test('实时 Phase 2 二进制预览 (=w1280, rawBuffer) 与 LOOMINARY_RETRY_ASSET fullRes:true (=s0, quality:full) 升级', async () => {
+        const { JSDOM } = require(path.resolve(__dirname, '..', '..', 'loominary', 'node_modules', 'jsdom'));
+        const src = fs.readFileSync(path.join(__dirname, '..', 'userscript', 'chat-archive.user.js'), 'utf8');
+        const sampleRaw = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'gemini-archive-sample.json'), 'utf8'));
+        const stripSampleImages = (root) => {
+            const walk = (node) => {
+                if (!Array.isArray(node)) return;
+                for (let i = node.length - 1; i >= 0; i--) {
+                    const el = node[i];
+                    if (us.isGeminiGeneratedImageLeaf(el)) node.splice(i, 1);
+                    else walk(el);
+                }
+            };
+            walk(root);
+        };
+        const baseTurn = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0][0][0]));
+        stripSampleImages(baseTurn);
+        baseTurn[0][1] = 'resp_bin1';
+        baseTurn[2][0][0] = ['一张图'];
+        baseTurn[2][0][4] = [[null, null, null, [[0, 1, 'bin.png', 'https://lh3.google.com/gg/BinPicToken', 0,0,0,[null, ''], 0,0,0, 'image/png']]]];
+        const pageInner = JSON.parse(JSON.stringify(sampleRaw.raw_snapshot.payload[0]));
+        pageInner[0] = [baseTurn];
+        const envelope = ")]}'\n\n" + JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(pageInner), null, 'generic']]) + '\n';
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9, 9]);
+
+        const dom = new JSDOM('<!doctype html><html><body><main>chat</main></body></html>', {
+            url: 'https://gemini.google.com/app/0123456789abcdef', runScripts: 'outside-only', pretendToBeVisual: true
+        });
+        const viewerDom = new JSDOM('<!doctype html><title>viewer</title>', { url: 'https://sgndai.github.io/chat-archive/' });
+        try {
+            const w = dom.window;
+            const vWin = viewerDom.window;
+            vWin.focus = () => {};
+            const postedLoads = [], postedUpdates = [];
+            vWin.postMessage = (msg, origin) => {
+                if (msg && msg.type === 'LOOMINARY_HANDSHAKE') setTimeout(() => { w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'LOOMINARY_READY', nonce: msg.nonce }, source: vWin, origin })); }, 5);
+                else if (msg && msg.type === 'LOOMINARY_LOAD_DATA') postedLoads.push({ msg, origin });
+                else if (msg && msg.type === 'LOOMINARY_ASSET_UPDATE') postedUpdates.push({ msg, origin });
+            };
+            w.open = () => vWin;
+            w.WIZ_global_data = { SNlM0e: 'TOK', cfb2h: 'bl', FdrFJe: 'fsid' };
+            const gmUrls = [];
+            w.fetch = (input) => {
+                const u = typeof input === 'string' ? input : (input && input.url) || '';
+                if (u.includes('batchexecute')) return Promise.resolve(new Response(envelope, { status: 200, headers: { 'Content-Type': 'text/plain;charset=UTF-8' } }));
+                return Promise.reject(new TypeError('no cross-origin pageFetch'));
+            };
+            w.GM_xmlhttpRequest = (opts) => {
+                gmUrls.push(opts.url);
+                setTimeout(() => {
+                    if (!/=(w1280|s0)$/.test(opts.url.split('?')[0])) opts.onload({ status: 400, response: new ArrayBuffer(0), responseHeaders: 'Content-Type: text/plain' });
+                    else opts.onload({ status: 200, response: pngBytes.buffer.slice(0), responseHeaders: 'Content-Type: image/png' });
+                }, 5);
+                return { abort() {} };
+            };
+            w.eval(src);
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const until = async (fn, label) => { for (let i = 0; i < 150; i++) { if (fn()) return; await sleep(20); } throw new Error('timeout waiting: ' + label); };
+            await until(() => w.document.getElementById('chat-archive-controls'), 'panel host');
+            w.document.getElementById('chat-archive-controls').shadowRoot.querySelector('[data-role="preview"]').click();
+            await until(() => postedLoads.length === 1, 'archive pushed');
+            await until(() => postedUpdates.some((u) => u.msg.updates.some((x) => x.record.status === 'embedded')), 'preview embedded');
+            const sessionId = postedLoads[0].msg.sessionId;
+            const targetAid = Object.keys(postedLoads[0].msg.data.content.assets).find((k) => postedLoads[0].msg.data.content.assets[k].filename === 'bin.png');
+            const prevUpd = postedUpdates.flatMap((u) => u.msg.updates).find((x) => x.assetId === targetAid);
+            assert.strictEqual(prevUpd.record.encoding, 'binary');
+            assert.strictEqual(prevUpd.record.quality, 'preview');
+            assert.ok(prevUpd.record.rawBuffer && prevUpd.record.rawBuffer.byteLength === pngBytes.length);
+            assert.ok(gmUrls.some((u) => u.includes('BinPicToken=w1280')), 'preview fetched via =w1280: ' + gmUrls.join(','));
+
+            gmUrls.length = 0;
+            postedUpdates.length = 0;
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: { type: 'LOOMINARY_RETRY_ASSET', sessionId, assetId: targetAid, fullRes: true },
+                origin: 'https://sgndai.github.io', source: vWin
+            }));
+            await until(() => postedUpdates.some((u) => u.msg.updates.some((x) => x.assetId === targetAid && x.record.quality === 'full')), 'fullRes retry update received');
+            const fullRec = postedUpdates.flatMap((u) => u.msg.updates).find((x) => x.assetId === targetAid).record;
+            assert.strictEqual(fullRec.encoding, 'binary');
+            assert.strictEqual(fullRec.quality, 'full');
+            assert.ok(fullRec.rawBuffer && fullRec.rawBuffer.byteLength === pngBytes.length);
+            assert.ok(gmUrls.some((u) => /BinPicToken.*=s0$/.test(u.split('?')[0])), 'fullRes fetched =s0: ' + gmUrls.join(','));
+        } finally {
+            dom.window.close();
+            viewerDom.window.close();
+        }
     });
 
     console.log(`\nUserscript tests: ${passed} passed, ${failed} failed`);

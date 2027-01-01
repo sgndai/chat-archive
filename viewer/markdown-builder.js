@@ -188,7 +188,10 @@
                 if (b.type !== 'image' && b.type !== 'attachment') continue;
                 mediaBlocks.push({ node, b });
                 const rec = b.assetId && conv.assets ? conv.assets[b.assetId] : null;
-                const hasBinary = Boolean(rec && typeof rec.data === 'string' && rec.data && rec.status !== 'failed' && !b.failed);
+                const hasBlob = Boolean(rec && rec.blob && typeof rec.blob.size === 'number' && rec.blob.size > 0);
+                const hasRawBuffer = Boolean(rec && rec.rawBuffer && (rec.rawBuffer.byteLength > 0 || (rec.rawBuffer.buffer && rec.rawBuffer.byteLength > 0)));
+                const hasBase64 = Boolean(rec && typeof rec.data === 'string' && rec.data);
+                const hasBinary = Boolean(rec && (hasBlob || hasRawBuffer || hasBase64) && rec.status !== 'failed' && !b.failed);
                 if (!hasBinary) { metadataOnlyCount++; continue; }
                 const original = b.filename || rec.filename || 'attachment';
                 const { base, ext } = splitAttachmentFilename(original);
@@ -206,8 +209,10 @@
                     path: relPath,
                     filename: original,
                     mimeType: rec.mime_type || b.mimeType || 'application/octet-stream',
-                    encoding: rec.encoding === 'utf8' ? 'utf8' : 'base64',
-                    data: rec.data
+                    encoding: rec.encoding === 'utf8' ? 'utf8' : (hasBlob || hasRawBuffer ? 'binary' : 'base64'),
+                    data: hasBase64 ? rec.data : '',
+                    blob: rec.blob && typeof rec.blob.size === 'number' ? rec.blob : null,
+                    rawBuffer: rec.rawBuffer || null
                 });
             }
         }
@@ -422,6 +427,119 @@
         return out;
     }
 
+    const HL_MD_BG = {
+        yellow: 'rgba(234, 179, 8, 0.28)',
+        green: 'rgba(34, 197, 94, 0.26)',
+        blue: 'rgba(56, 189, 248, 0.26)',
+        pink: 'rgba(244, 114, 182, 0.26)',
+        purple: 'rgba(192, 132, 252, 0.28)'
+    };
+
+    function findHighlightSpans(text, hl, occurrence) {
+        const needle = String(hl.text || '');
+        if (!needle) return [];
+        const hits = [];
+        const plainIdx = [];
+        const plainChars = [];
+        const protectedRanges = [];
+        const addRange = (a, b) => { if (b > a) protectedRanges.push([a, b]); };
+        const fenceRe = /(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1(?=\n|$)|$)/g;
+        let fm;
+        while ((fm = fenceRe.exec(text)) !== null) addRange(fm.index, fm.index + fm[0].length);
+        let i = 0;
+        while (i < text.length) {
+            if (protectedRanges.some(([a, b]) => i >= a && i < b)) { i++; continue; }
+            const ch = text[i];
+            if (ch === '`') {
+                let n = 1;
+                while (text[i + n] === '`') n++;
+                const closeIdx = text.indexOf('`'.repeat(n), i + n);
+                if (closeIdx > i) { addRange(i, closeIdx + n); i = closeIdx + n; continue; }
+            }
+            if (ch === '$' && text[i + 1] !== '$') {
+                const closeD = text.indexOf('$', i + 1);
+                if (closeD > i + 1 && closeD - i < 400) { addRange(i, closeD + 1); i = closeD + 1; continue; }
+            }
+            if (ch === '<') {
+                const closeT = text.indexOf('>', i + 1);
+                if (closeT > i && closeT - i < 300) { addRange(i, closeT + 1); i = closeT + 1; continue; }
+            }
+            i++;
+        }
+        protectedRanges.sort((a, b) => a[0] - b[0]);
+        for (let p = 0; p < text.length; p++) {
+            if (protectedRanges.some(([a, b]) => p >= a && p < b)) continue;
+            plainIdx.push(p);
+            plainChars.push(text[p]);
+        }
+        const hayChars = [];
+        const hayMap = [];
+        let prevSpace = false;
+        for (let k = 0; k < plainChars.length; k++) {
+            const ch = plainChars[k];
+            if (/\s/.test(ch)) {
+                if (prevSpace) continue;
+                hayChars.push(' ');
+                hayMap.push(k);
+                prevSpace = true;
+            } else {
+                hayChars.push(ch);
+                hayMap.push(k);
+                prevSpace = false;
+            }
+        }
+        const hay = hayChars.join('');
+        const searchNeedle = needle.replace(/\s+/g, ' ').trim();
+        if (!searchNeedle) return [];
+        let pos = 0;
+        while (pos <= hay.length - searchNeedle.length) {
+            const at = hay.indexOf(searchNeedle, pos);
+            if (at === -1) break;
+            hits.push(at);
+            pos = at + Math.max(1, searchNeedle.length);
+        }
+        if (!hits.length) return [];
+        let chosen = hits[Math.min(Math.max(0, occurrence || 0), hits.length - 1)];
+        if (hl.prefix) {
+            const pref = String(hl.prefix).replace(/\s+/g, ' ').slice(-24);
+            const matched = hits.find((h) => h >= pref.length && hay.slice(h - pref.length, h) === pref);
+            if (matched !== undefined) chosen = matched;
+        }
+        const lastCharIdx = chosen + searchNeedle.length - 1;
+        if (lastCharIdx >= hayMap.length || !hayMap.length) return [];
+        const startTextIdx = plainIdx[hayMap[chosen]];
+        const endTextIdx = plainIdx[hayMap[lastCharIdx]] + 1;
+        return [[startTextIdx, endTextIdx]];
+    }
+
+    function applyHighlightsToMarkdown(md, highlights) {
+        if (!Array.isArray(highlights) || !highlights.length || !md) return md;
+        const valid = highlights.filter((h) => h && h.text);
+        const spans = [];
+        for (const h of valid) {
+            const color = HL_MD_BG[h.color] ? h.color : 'yellow';
+            const found = findHighlightSpans(md, h, h.occurrence || 0);
+            for (const [s, e] of found) {
+                if (e > s) spans.push({ s, e, color, id: h.id });
+            }
+        }
+        if (!spans.length) return md;
+        spans.sort((a, b) => (b.s - a.s) || (b.e - a.e));
+        const accepted = [];
+        for (const sp of spans) {
+            if (accepted.some((a) => sp.s < a.e && a.s < sp.e)) continue;
+            accepted.push(sp);
+        }
+        let out = md;
+        for (const sp of accepted) {
+            const inner = out.slice(sp.s, sp.e);
+            if (!inner.trim()) continue;
+            const bg = HL_MD_BG[sp.color];
+            out = out.slice(0, sp.s) + '<mark data-color="' + sp.color + '" style="background-color: ' + bg + ';">' + inner + '</mark>' + out.slice(sp.e);
+        }
+        return out;
+    }
+
     function renderNodeBody(conv, node, opts, pathByBlock, onPathEmitted) {
         const blocks = Array.isArray(node.blocks) ? node.blocks : [];
         const metadata = node.metadataRef || (node.rawRef && node.rawRef.metadata) || null;
@@ -546,7 +664,8 @@
         for (const node of selected) {
             const itemPaths = new Set();
             const rendered = renderNodeBody(conversation, node, opts, attPlan.pathByBlock, (p) => itemPaths.add(p));
-            const body = stripTrailingSeparators(rendered.body);
+            const hlList = Array.isArray(conversation.highlights) ? conversation.highlights.filter((h) => h && h.nodeId === node.id) : [];
+            const body = stripTrailingSeparators(applyHighlightsToMarkdown(rendered.body, hlList));
             if (!ContentNormalizer.isMeaningfulMarkdown(body)) continue;
             items.push({
                 node,
@@ -645,6 +764,7 @@
         isNodeChecked,
         computeArtifactDownloadName,
         getCandidateMessageNodes,
+        applyHighlightsToMarkdown,
         buildMarkdown(conversation, options) { return buildMarkdown(conversation, options); },
         buildExportPlan(conversation, options) { return buildMarkdown(conversation, options); },
         selectExportNodes(conversation, options) { return getCandidateMessageNodes(conversation, options).filter((n) => isNodeChecked(n, options)); },

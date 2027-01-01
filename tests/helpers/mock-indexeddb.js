@@ -5,8 +5,18 @@
 function createMockIndexedDB() {
     const databases = new Map();
 
-    function clone(v) {
-        return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+    function clone(v, seen) {
+        if (v === null || v === undefined || typeof v !== 'object') return v;
+        const tag = Object.prototype.toString.call(v);
+        if (tag === '[object Blob]' || (typeof Blob !== 'undefined' && v instanceof Blob)) return v.slice(0, v.size, v.type);
+        if (tag === '[object ArrayBuffer]') return v.slice(0);
+        if (ArrayBuffer.isView(v)) return new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+        seen = seen instanceof WeakMap ? seen : new WeakMap();
+        if (seen.has(v)) return seen.get(v);
+        const out = Array.isArray(v) ? [] : {};
+        seen.set(v, out);
+        for (const k of Object.keys(v)) out[k] = clone(v[k], seen);
+        return out;
     }
 
     function makeDbRecord(name, version) {

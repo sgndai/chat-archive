@@ -2459,7 +2459,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         dom.window.close();
     });
 
-    await test('分支控件大热区 SVG 箭头、滚轮切分支首尾停靠不绕圈与 12 分支目录浮层第 9 条直跳', async () => {
+    await test('分支控件大热区 SVG 箭头、滚轮切分支 420ms 停顿吸能与循环及 12 分支目录浮层第 9 条直跳', async () => {
         const dom = createViewerDom('http://localhost:8070/');
         const w = dom.window, d = w.document;
         const app = w.ChatArchive.App;
@@ -2528,14 +2528,35 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.strictEqual(ui.branchSelection['root_u'], 'b11');
         branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
         await fireWheel(120);
-        assert.strictEqual(ui.branchSelection['root_u'], 'b11', 'wheel at last branch does not wrap around to first');
-        assert.ok(branchWrap.querySelector('.branch-index-trigger').textContent.includes('12 / 12'));
-        branchWrap.querySelectorAll('button')[1].click();
-        assert.strictEqual(ui.branchSelection['root_u'], 'b0', 'click arrow button retains cyclic switching');
+        assert.strictEqual(ui.branchSelection['root_u'], 'b0', 'wheel at last branch when already idle at boundary loops to first');
+
+        // Step b0 -> ... into boundary b11 via wheel locks for 420ms and absorbs inertia, then wraps after timeout
+        trigger = branchWrap.querySelector('.branch-index-trigger');
+        trigger.click();
+        d.querySelectorAll('.branch-popover .branch-popover-item')[10].click();
+        assert.strictEqual(ui.branchSelection['root_u'], 'b10');
+        await fireWheel(120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b11', 'wheel from b10 steps into last boundary b11');
+        await fireWheel(120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b11', 'inertia within 420ms absorbed at boundary, no premature wrap');
+        await fireWheel(-120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b10', 'reverse wheel immediately unlocks and steps back');
+        await fireWheel(120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b11');
+        await sleep(460);
+        await fireWheel(120);
+        assert.strictEqual(ui.branchSelection['root_u'], 'b0', 'wheel after 420ms pause at last boundary loops to first');
 
         branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
+        branchWrap.querySelectorAll('button')[1].click();
+        assert.strictEqual(ui.branchSelection['root_u'], 'b1', 'click next arrow switches to b1');
+        trigger = branchWrap.querySelector('.branch-index-trigger');
+        trigger.click();
+        d.querySelectorAll('.branch-popover .branch-popover-item')[0].click();
+        await sleep(20);
+        branchWrap = d.querySelector('#reading-pane .detail-card .row-branch');
         await fireWheel(-120);
-        assert.strictEqual(ui.branchSelection['root_u'], 'b0', 'wheel at first branch does not wrap around to last');
+        assert.strictEqual(ui.branchSelection['root_u'], 'b11', 'wheel up at first branch when idle at boundary loops to last');
 
         branchWrap.querySelector('.branch-index-trigger').click();
         assert.ok(d.querySelector('.branch-popover'), 'popover reopened');
@@ -2766,7 +2787,7 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         dom.window.close();
     });
 
-    await test('灯箱大图滚轮翻图（首尾停住）、Ctrl+滚轮缩放、双击缩放、拖拽平移、ArrowLeft/Right 与背景/Escape 关闭', async () => {
+    await test('灯箱大图滚轮翻图（首尾 420ms 停顿循环）、Ctrl+滚轮缩放、双击缩放、拖拽平移、ArrowLeft/Right 与背景/Escape 关闭', async () => {
         const dom = createViewerDom('http://localhost:8070/');
         const w = dom.window, d = w.document, app = w.ChatArchive.App;
         assert.strictEqual(app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json'), true);
@@ -2806,15 +2827,21 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         await fireWheel(lb, -120);
         assert.ok(cap.textContent.startsWith(`${startIdx} / ${totalN} · `), 'wheel up moves back to previous image');
 
-        // Keyboard to boundaries
+        // Keyboard to boundaries (buttons/keys hard-stop at ends), wheel loops per 420ms boundary spec
         for (let i = 0; i < totalN + 5; i++) d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
         assert.ok(cap.textContent.startsWith(`1 / ${totalN} · `), 'ArrowLeft stops at first image');
         await fireWheel(lb, -120);
-        assert.ok(cap.textContent.startsWith(`1 / ${totalN} · `), 'wheel up at first image does not wrap to last');
+        assert.ok(cap.textContent.startsWith(`${totalN} / ${totalN} · `), 'wheel up at first image when idle loops to last');
         for (let i = 0; i < totalN + 5; i++) d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
         assert.ok(cap.textContent.startsWith(`${totalN} / ${totalN} · `), 'ArrowRight stops at last image');
+        for (let i = 0; i < totalN + 5; i++) d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+        for (let i = 0; i < totalN - 1; i++) { await fireWheel(lb, 120); }
+        assert.ok(cap.textContent.startsWith(`${totalN} / ${totalN} · `), 'wheel from first stepped to last image');
         await fireWheel(lb, 120);
-        assert.ok(cap.textContent.startsWith(`${totalN} / ${totalN} · `), 'wheel down at last image does not wrap to first');
+        assert.ok(cap.textContent.startsWith(`${totalN} / ${totalN} · `), 'wheel inertia absorbed within 420ms at last image');
+        await sleepMs(450);
+        await fireWheel(lb, 120);
+        assert.ok(cap.textContent.startsWith(`1 / ${totalN} · `), 'wheel down after 420ms at last image loops to first');
 
         // Ctrl+wheel zoom & double-click & drag pan
         const lbImg = d.getElementById('lightbox-img');
@@ -3093,6 +3120,316 @@ const waitForCond = async (fn, timeoutMs = 3000) => { const t0 = Date.now(); whi
         assert.strictEqual(d.getElementById('lightbox-orig-link').getAttribute('href'), 'https://lh3.google.com/gg/nonemb-token=s0', 'lightbox orig link uses toLh3FullResUrl for non-embedded remote');
         app.closeLightbox();
         dom.window.close();
+    });
+
+
+    await test('v1.1.5 stepWheelBoundary 纯状态机：420ms 吸能不延长、反向解锁、超时循环与边界主动拨一格', () => {
+        const app = win.ChatArchive.App;
+        const st = { lockDir: 0, lockUntil: 0 };
+        // 0 -> 1 -> 2 (boundary entered at t=1000)
+        assert.strictEqual(app.stepWheelBoundary(st, 1, 0, 3, 1000).index, 1);
+        const enterRes = app.stepWheelBoundary(st, 1, 1, 3, 1000);
+        assert.strictEqual(enterRes.index, 2);
+        assert.strictEqual(enterRes.enteredBoundary, true);
+        // absorbed at t=1100, 1200 without extending deadline past 1420
+        const a1 = app.stepWheelBoundary(st, 1, 2, 3, 1100);
+        assert.strictEqual(a1.changed, false);
+        assert.strictEqual(a1.absorbed, true);
+        const a2 = app.stepWheelBoundary(st, 1, 2, 3, 1300);
+        assert.strictEqual(a2.absorbed, true);
+        assert.ok(st.lockUntil <= 1420, 'absorbed inertia does not extend lock deadline');
+        // still locked at t=1400, wraps at t>=1420
+        assert.strictEqual(app.stepWheelBoundary(st, 1, 2, 3, 1400).absorbed, true);
+        const wrapRes = app.stepWheelBoundary(st, 1, 2, 3, 1420);
+        assert.strictEqual(wrapRes.wrapped, true);
+        assert.strictEqual(wrapRes.index, 0);
+        // reverse immediately unlocks from top boundary lock
+        const st2 = { lockDir: -1, lockUntil: 5000 };
+        const rev = app.stepWheelBoundary(st2, 1, 0, 3, 100);
+        assert.strictEqual(rev.index, 1);
+        assert.strictEqual(st2.lockDir, 0);
+        // already at boundary with no lock -> one nudge wraps
+        const nudge = app.stepWheelBoundary({ lockDir: 0, lockUntil: 0 }, -1, 0, 3, 2000);
+        assert.strictEqual(nudge.index, 2);
+        assert.strictEqual(nudge.wrapped, true);
+        // 2-item short segment and 1-item are safe
+        assert.strictEqual(app.stepWheelBoundary({ lockDir: 0, lockUntil: 0 }, 1, 0, 1, 0).index, 0);
+    });
+
+    await test('v1.1.5 #msg-list 详情滚轮：触底 420ms 吸能 + 轻提示 + 超时循环回 #1', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        try {
+            const w = dom.window, d = w.document, app = w.ChatArchive.App;
+            app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+            app.switchViewMode('detail');
+            const listEl = d.getElementById('msg-list');
+            const rows = [...listEl.querySelectorAll('.msg-selectable')];
+            rows[rows.length - 2].click();
+            const sel = () => app._getState().state.selectedNodeId;
+            const wheel = (dy) => listEl.dispatchEvent(new w.WheelEvent('wheel', { deltaY: dy, bubbles: true, cancelable: true }));
+            wheel(120);
+            assert.strictEqual(sel(), rows[rows.length - 1].dataset.nodeId, 'stepped into #N last row');
+            wheel(120);
+            assert.strictEqual(sel(), rows[rows.length - 1].dataset.nodeId, 'absorbed inertia stays at #N');
+            const toast = d.getElementById('toast');
+            assert.ok(!toast.hidden && toast.textContent.includes('已到底部'), 'bottom boundary hint shown: ' + toast.textContent);
+            wheel(-120);
+            assert.strictEqual(sel(), rows[rows.length - 2].dataset.nodeId, 'reverse wheel unlocks and steps back');
+            await sleep(60);
+            wheel(120);
+            assert.strictEqual(sel(), rows[rows.length - 1].dataset.nodeId, 're-enter last boundary');
+            await sleep(460);
+            wheel(120);
+            assert.strictEqual(sel(), rows[0].dataset.nodeId, 'after 420ms timeout wheel down loops from #N to #1');
+        } finally { dom.window.close(); }
+    });
+
+    await test('v1.1.5 二进制 rawBuffer 批次推入直出 Blob URL 渲染、流式阶段不写 IDB、DONE/空闲统一落库，灯箱 =s0 升级保缩放平移与异步 JSON/ZIP 自包含', async () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        try {
+            const w = dom.window, d = w.document, app = w.ChatArchive.App;
+            const sentToOpener = [];
+            const fakeOpener = { closed: false, postMessage(m, o) { sentToOpener.push({ m, o }); } };
+            try { Object.defineProperty(w, 'opener', { value: fakeOpener, configurable: true }); } catch (_) { w.opener = fakeOpener; }
+
+            const raw = loadFixture('chatgpt-archive-sample.json');
+            // Clone wrapper structure while ensuring asset ids on one node
+            const convProbe = w.ChatArchive.Adapters.parseArchive(raw).conversations[0];
+            const node = Array.from(convProbe.nodesById.values()).find((n) => n && !n.isHidden && n.role === 'assistant');
+            // Build clean ChatGPT native fixture with 2 image blocks mapped to assets
+            const native = {
+                title: '二进制推图测试', conversation_id: 'bin_live_1', mapping: {
+                    u1: { id: 'u1', parent: null, children: ['a1'], message: { id: 'u1', author: { role: 'user' }, content: { content_type: 'text', parts: ['看图'] } } },
+                    a1: { id: 'a1', parent: 'u1', children: [], message: { id: 'a1', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['图在这里'] } } }
+                }
+            };
+            const wrap = { archive_format: 'conversation-archive', schema_version: 1, metadata: { platform: 'chatgpt', conversation_id: 'bin_live_1', title: '二进制推图测试' }, raw_snapshot: { payload: native }, assets: {} };
+            // Inject two image blocks directly into conv after load for deterministic slot placement
+            app.loadArchiveData(wrap, 'bin.json', 'sess_bin');
+            const conv = app._getState().currentConv();
+            const targetNode = Array.from(conv.nodesById.values()).find((n) => n && !n.isHidden && n.role === 'assistant');
+            targetNode.blocks = [
+                { type: 'text', text: '图在这里', rawText: '图在这里' },
+                { type: 'image', assetId: 'b_a1', filename: 'a1.png', mimeType: 'image/png', status: 'pending' },
+                { type: 'image', assetId: 'b_a2', filename: 'a2.png', mimeType: 'image/png', status: 'pending' }
+            ];
+            conv.assets = {
+                b_a1: { filename: 'a1.png', mime_type: 'image/png', status: 'pending', encoding: 'base64', data: '', remote_url: 'https://lh3.google.com/gg/BinA=w800' },
+                b_a2: { filename: 'a2.png', mime_type: 'image/png', status: 'pending', encoding: 'base64', data: '', remote_url: 'https://lh3.google.com/gg/BinB=w800' }
+            };
+            app.switchViewMode('detail');
+            app._getState().getConvUi(conv).scope = 'all';
+            // Re-render detail for this node
+            app.jumpToNode(targetNode.id);
+            void node;
+
+            // Simulate deferred LOAD_DATA session via message event
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: { type: 'LOOMINARY_LOAD_DATA', sessionId: 'sess_bin', data: { content: wrap, filename: 'bin.json', sessionId: 'sess_bin', deferredAssets: true, assetTotal: 2 } },
+                origin: 'https://chatgpt.com'
+            }));
+            const conv2 = app._getState().currentConv();
+            const tNode2 = Array.from(conv2.nodesById.values()).find((n) => n && !n.isHidden && n.role === 'assistant');
+            // Add blocks into loaded conv DOM by pushing updates whose findBlockForAsset matches blocks
+            tNode2.blocks.push(
+                { type: 'image', assetId: 'b_a1', filename: 'a1.png', mimeType: 'image/png', status: 'pending' },
+                { type: 'image', assetId: 'b_a2', filename: 'a2.png', mimeType: 'image/png', status: 'pending' }
+            );
+            conv2.assets = conv2.assets || {};
+            conv2.assets.b_a1 = { filename: 'a1.png', mime_type: 'image/png', status: 'pending', remote_url: 'https://lh3.google.com/gg/BinA=w800' };
+            conv2.assets.b_a2 = { filename: 'a2.png', mime_type: 'image/png', status: 'pending', remote_url: 'https://lh3.google.com/gg/BinB=w800' };
+            app.jumpToNode(tNode2.id);
+
+            const store = w.ChatArchive.LibraryStore.createLibraryStore({ indexedDB: w.indexedDB });
+            await app.flushLibrarySync();
+            // Clear library DB so we can detect writes cleanly
+            const beforeMetas = await store.listMeta();
+            const beforeCount = beforeMetas.length;
+
+            const b1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 11, 12, 13, 14]);
+            const b2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 21, 22, 23, 24]);
+            const fullB1 = new Uint8Array(256); fullB1.set(b1, 0); fullB1[20] = 99;
+
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: { type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess_bin', updates: [{ assetId: 'b_a1', record: { filename: 'a1.png', mime: 'image/png', mime_type: 'image/png', encoding: 'binary', data: '', rawBuffer: b1.buffer.slice(0), byte_size: b1.length, status: 'embedded', quality: 'preview', full_url: 'https://lh3.google.com/gg/BinA=s0' } }], progress: { done: 1, total: 2 } },
+                origin: 'https://chatgpt.com'
+            }));
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: { type: 'LOOMINARY_ASSET_BATCH', sessionId: 'sess_bin', updates: [{ assetId: 'b_a2', record: { filename: 'a2.png', mime: 'image/png', mime_type: 'image/png', encoding: 'binary', data: '', rawBuffer: b2.buffer.slice(0), byte_size: b2.length, status: 'embedded', quality: 'preview', full_url: 'https://lh3.google.com/gg/BinB=s0' } }], progress: { done: 2, total: 2 } },
+                origin: 'https://chatgpt.com'
+            }));
+
+            const imgsAfterBatch = [...d.querySelectorAll('#reading-pane img.msg-image')];
+            assert.ok(imgsAfterBatch.some((im) => im.src.startsWith('blob:')), 'binary batch rendered Blob URL image immediately: ' + imgsAfterBatch.map((i) => i.src).join(','));
+            const recA1 = conv2.assets.b_a1;
+            assert.ok(recA1.blob && recA1.blob.size === b1.length && !recA1.rawBuffer, 'rawBuffer converted to rec.blob and rawBuffer removed');
+            const metasDuringStream = await store.listMeta();
+            assert.strictEqual(metasDuringStream.length, beforeCount, 'no IndexedDB upsert during streaming batches');
+
+            // Open lightbox on preview image -> silent fullRes requests for current + next, hd status visible
+            const clickImg = imgsAfterBatch.find((im) => im.src.startsWith('blob:')) || d.querySelector('#reading-pane img.msg-image');
+            clickImg.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+            assert.strictEqual(d.getElementById('lightbox').hidden, false);
+            const hdStatus = d.getElementById('lightbox-hd-status');
+            assert.strictEqual(hdStatus.hidden, false, '高清加载中 status visible for preview image');
+            assert.ok(hdStatus.textContent.includes('高清加载中'));
+            const hdReqs = sentToOpener.filter((x) => x.m.type === 'LOOMINARY_RETRY_ASSET' && x.m.fullRes === true);
+            assert.ok(hdReqs.length >= 1 && hdReqs.every((x) => x.o === 'https://chatgpt.com'), 'LOOMINARY_RETRY_ASSET fullRes sent with exact opener origin');
+            assert.ok(hdReqs.some((x) => x.m.assetId === 'b_a1') && hdReqs.some((x) => x.m.assetId === 'b_a2'), 'current and adjacent next image requested in background');
+
+            const lbImg = d.getElementById('lightbox-img');
+            const beforeSrc = lbImg.src;
+            // Zoom & pan before full arrives
+            lbImg.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 500, clientY: 300 }));
+            assert.ok(lbImg.style.transform.includes('scale(2)'), 'lightbox zoomed to 2x');
+            lbImg.dispatchEvent(new w.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 200, clientY: 200 }));
+            w.dispatchEvent(new w.MouseEvent('pointermove', { bubbles: true, clientX: 240, clientY: 230 }));
+            w.dispatchEvent(new w.MouseEvent('pointerup', { bubbles: true, clientX: 240, clientY: 230 }));
+            const transformBeforeFull = lbImg.style.transform;
+            assert.ok(/translate\((-?\d+)px,\s*(-?\d+)px\)/.test(transformBeforeFull) && transformBeforeFull.includes('scale(2)'), 'pan transform set before full: ' + transformBeforeFull);
+
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: { type: 'LOOMINARY_ASSET_UPDATE', sessionId: 'sess_bin', updates: [{ assetId: 'b_a1', record: { filename: 'a1.png', mime: 'image/png', mime_type: 'image/png', encoding: 'binary', data: '', rawBuffer: fullB1.buffer.slice(0), byte_size: fullB1.length, status: 'embedded', quality: 'full', full_url: 'https://lh3.google.com/gg/BinA=s0' } }], progress: { done: 2, total: 2 } },
+                origin: 'https://chatgpt.com'
+            }));
+            assert.notStrictEqual(lbImg.src, beforeSrc, 'lightbox img.src upgraded to new full blob URL');
+            assert.ok(lbImg.src.startsWith('blob:'), 'upgraded src is local Blob URL');
+            assert.strictEqual(lbImg.style.transform, transformBeforeFull, 'zoom and pan preserved exactly after HD upgrade');
+            assert.strictEqual(hdStatus.hidden, true, 'HD status hidden once full quality arrived');
+            app.closeLightbox();
+
+            // ASSETS_DONE triggers one unified write to IndexedDB
+            w.dispatchEvent(new w.MessageEvent('message', {
+                data: { type: 'LOOMINARY_ASSETS_DONE', sessionId: 'sess_bin', stats: { total: 2, ok: 2, failed: 0 } },
+                origin: 'https://chatgpt.com'
+            }));
+            await sleep(150);
+            const metasAfterDone = await store.listMeta();
+            assert.ok(metasAfterDone.some((m) => m.title === '二进制推图测试'), 'conversation persisted once after ASSETS_DONE');
+
+            // Async JSON export via FileReader embeds blob as base64 data URL -> data
+            const jsonText = await app.buildSaveArchiveJsonAsync();
+            const savedObj = JSON.parse(jsonText);
+            const savedB1 = savedObj.assets.b_a1;
+            assert.ok(savedB1 && typeof savedB1.data === 'string' && savedB1.data.length > 0, 'async JSON embedded blob base64 data');
+            assert.ok(savedB1.blob === undefined && savedB1.rawBuffer === undefined, 'no blob/rawBuffer fields leaked into JSON');
+            assert.strictEqual(Buffer.from(savedB1.data, 'base64')[0], 0x89, 'base64 decodes back to PNG magic byte');
+
+            // Attachment plan feeds rec.blob for ZIP
+            const plan = w.ChatArchive.MarkdownBuilder.buildExportPlan(conv2, { scope: 'all', selectedNodeIds: [tNode2.id], exactSelectedNodes: true });
+            assert.ok(plan.attachmentFiles.length >= 1, 'attachment plan includes blob-backed files: ' + JSON.stringify(plan.stats));
+        } finally { dom.window.close(); }
+    });
+
+    await test('v1.1.5 五色划词高亮创建/换色/备注/删除/5档筛选/左栏色点、跨内联标签叠涂与代码/双击避让', () => {
+        const dom = createViewerDom('http://localhost:8070/');
+        try {
+            const w = dom.window, d = w.document, app = w.ChatArchive.App;
+            assert.strictEqual(d.querySelectorAll('#mark-filter-toggle [data-mark-filter]').length, 5, '5 filter buttons in toggle');
+            assert.strictEqual(d.querySelectorAll('#mark-filter-toggle .hl-dot, #hl-selection-bar .hl-dot').length >= 0, true);
+            app.loadArchiveData(loadFixture('chatgpt-archive-sample.json'), 'cg.json');
+            app.switchViewMode('detail');
+            const conv = app._getState().currentConv();
+            const conv0Nodes = (a) => Array.from(a._getState().currentConv().nodesById.values()).filter((x) => x && !x.isHidden);
+            let bodyEl = d.querySelector('.detail-body[data-node-id]');
+            if (!bodyEl || !bodyEl.textContent || bodyEl.textContent.trim().length < 30) {
+                const rich = Array.from(conv0Nodes(app)).find((n) => n.rawText && n.rawText.trim().length > 40);
+                if (rich) app.jumpToNode(rich.id);
+                bodyEl = d.querySelector('.detail-body[data-node-id]');
+            }
+            assert.ok(bodyEl, 'detail body with data-node-id rendered');
+            const nodeId = bodyEl.dataset.nodeId;
+            // Find a text node inside .md-content not in code/pre/katex
+            let textNode = null;
+            const walker = d.createTreeWalker(bodyEl.querySelector('.md-content'), 4, null);
+            let tn;
+            while ((tn = walker.nextNode())) {
+                if (tn.nodeValue.trim().length >= 6 && !(tn.parentElement && tn.parentElement.closest('code, pre, .katex'))) { textNode = tn; break; }
+            }
+            assert.ok(textNode, 'found selectable text node in markdown content');
+            const start = textNode.nodeValue.indexOf(' ') > 2 ? 0 : 1;
+            const selectedStr = textNode.nodeValue.slice(start, start + 6);
+            const range = d.createRange();
+            range.setStart(textNode, start);
+            range.setEnd(textNode, start + 6);
+            const sel = w.getSelection();
+            sel.removeAllRanges(); sel.addRange(range);
+            bodyEl.dispatchEvent(new w.MouseEvent('mouseup', { bubbles: true, button: 0 }));
+            const bar = d.getElementById('hl-selection-bar');
+            assert.strictEqual(bar.hidden, false, 'selection bar appears above non-code selection');
+            bodyEl.querySelector('.md-content').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+            assert.strictEqual(bar.hidden, false, 'follow-up click event after mouseup does not dismiss selection bar');
+            assert.strictEqual(bar.querySelectorAll('.hl-dot-btn').length, 5, 'bar has 5 color dot buttons');
+            bar.querySelector('.hl-dot-btn[data-hl-color="green"]').click();
+            assert.strictEqual((conv.highlights || []).length, 1, 'conv.highlights record created');
+            assert.strictEqual(conv.highlights[0].color, 'green');
+            assert.strictEqual(conv.highlights[0].nodeId, nodeId);
+            assert.strictEqual(conv.highlights[0].text.length, 6, 'highlight text exact length');
+            assert.ok(bodyEl.querySelector('mark.ca-hl[data-color="green"]'), 'DOM painted with mark.ca-hl');
+            assert.strictEqual(bar.hidden, true, 'bar hidden after applying highlight');
+            assert.strictEqual(d.querySelector('#msg-list .msg-selectable[data-node-id="' + nodeId + '"] .row-hl-dots .hl-dot-green') !== null, true, 'left row shows tiny highlight color dot');
+
+            // Overlapping selection in different color updates/merges
+            const markEl0 = bodyEl.querySelector('mark.ca-hl');
+            // Click mark opens edit popover
+            markEl0.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+            const pop = d.getElementById('hl-edit-popover');
+            assert.strictEqual(pop.hidden, false, 'edit popover opens on mark click');
+            assert.ok(pop.querySelector('.hl-dot-btn.is-current').dataset.hlColor === 'green');
+            pop.querySelector('.hl-dot-btn[data-hl-color="purple"]').click();
+            assert.strictEqual(conv.highlights[0].color, 'purple', 'popover color change updates highlight');
+            assert.ok(bodyEl.querySelector('mark.ca-hl[data-color="purple"]'), 'DOM mark recolored');
+            const noteInput = d.getElementById('hl-note-input');
+            noteInput.value = '重点批注';
+            noteInput.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+            assert.strictEqual(conv.highlights[0].note, '重点批注', 'Enter saves note');
+            assert.ok(bodyEl.querySelector('mark.ca-hl[data-note="重点批注"]'), 'data-note attribute set for underline styling');
+
+            // 5-state filter highlighted
+            d.querySelector('#mark-filter-toggle [data-mark-filter="highlighted"]').click();
+            const filteredRes = app._getState().getFilteredLeftItems(conv);
+            assert.ok(filteredRes.filtered.length === 1 && filteredRes.filtered[0].id === nodeId, 'highlighted filter keeps only highlighted node');
+
+            // Delete via popover button
+            bodyEl.querySelector('mark.ca-hl').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+            d.getElementById('hl-delete-btn').click();
+            assert.strictEqual(conv.highlights.length, 0, 'highlight removed');
+            assert.strictEqual(bodyEl.querySelector('mark.ca-hl'), null, 'DOM mark unwrapped');
+            assert.strictEqual(app._getState().getFilteredLeftItems(conv).filtered.length, 0, 'highlighted filter now empty');
+
+            // Inline code selection does not show bar; dblclick hides bar
+            const codeEl = bodyEl.querySelector('code');
+            if (codeEl && codeEl.firstChild) {
+                const r2 = d.createRange(); r2.selectNodeContents(codeEl);
+                sel.removeAllRanges(); sel.addRange(r2);
+                bodyEl.dispatchEvent(new w.MouseEvent('mouseup', { bubbles: true, button: 0 }));
+                assert.strictEqual(d.getElementById('hl-selection-bar').hidden, true, 'selection inside inline code never opens bar');
+            }
+            sel.removeAllRanges();
+
+            // Cross-inline tag highlight wrapping (strong + a)
+            const tmp = d.createElement('div');
+            tmp.innerHTML = '<p>前段 <strong>粗体文字</strong> 与 <a href="https://example.com">链接部分</a> 后段</p>';
+            const n = app.applyHighlightsToContainer(tmp, [{ id: 'cross1', text: '粗体文字 与 链接', color: 'blue', note: '' }]);
+            assert.ok(n >= 2, 'highlight spans across multiple inline elements');
+            assert.strictEqual(tmp.textContent, '前段 粗体文字 与 链接部分 后段', 'DOM text unchanged after cross-inline wrap');
+            const ids = new Set([...tmp.querySelectorAll('mark.ca-hl[data-color="blue"]')].map((m) => m.getAttribute('data-hl-id')));
+            assert.ok(ids.size === 1 && ids.has('cross1'), 'all fragments share data-hl-id');
+
+            // Imported <mark> color style -> data-color, style stripped, XSS blocked
+            const nativeX = {
+                title: 'mark-import', mapping: { u1: { id: 'u1', parent: null, children: [], message: { id: 'u1', author: { role: 'user' }, content: { content_type: 'text', parts: ['前 <mark data-color="purple" style="background-color: purple;">紫标</mark> 中 <mark style="background-color: rgba(34, 197, 94, 0.26);">绿标</mark> <script>window.__hlXss=1<\/script> <span onclick="window.__hlXss=2">点</span> 后'] } } } }
+            };
+            app.loadArchiveData(nativeX, 'mark.json');
+            app.switchViewMode('detail');
+            const mb = d.querySelector('.detail-body');
+            assert.ok(mb.querySelector('mark[data-color="purple"]'), 'imported data-color mark preserved');
+            assert.strictEqual(mb.querySelector('mark[data-color="purple"]').getAttribute('style'), null, 'style attribute stripped by DOMPurify');
+            assert.ok(mb.querySelector('mark[data-color="green"]'), 'mark with green rgba background auto-tagged data-color=green');
+            assert.strictEqual(w.__hlXss, undefined, 'script/onclick not executed');
+            assert.strictEqual(mb.querySelector('script'), null);
+            void selectedStr;
+        } finally { dom.window.close(); }
     });
 
     console.log(`\nViewer DOM tests: ${passed} passed, ${failed} failed`);

@@ -6,17 +6,17 @@
     <title>Chat Archive Reader</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="vendor/katex/katex.min.css">
-    <link rel="stylesheet" href="style.css?v=20270106">
+    <link rel="stylesheet" href="style.css?v=20270107">
     <script defer src="vendor/marked.min.js"></script>
     <script defer src="vendor/purify.min.js"></script>
     <script defer src="vendor/katex/katex.min.js"></script>
     <script defer src="vendor/prism/prism.min.js"></script>
     <script defer src="vendor/jszip.min.js"></script>
-    <script defer src="content-normalizer.js?v=20270106"></script>
-    <script defer src="adapters.js?v=20270106"></script>
-    <script defer src="markdown-builder.js?v=20270106"></script>
-    <script defer src="library-store.js?v=20270106"></script>
-    <script defer src="app.js?v=20270106"></script>
+    <script defer src="content-normalizer.js?v=20270107"></script>
+    <script defer src="adapters.js?v=20270107"></script>
+    <script defer src="markdown-builder.js?v=20270107"></script>
+    <script defer src="library-store.js?v=20270107"></script>
+    <script defer src="app.js?v=20270107"></script>
 </head>
 <body>
     <section id="library-view" class="library-view" hidden aria-label="总库首页">
@@ -214,6 +214,7 @@
                             <div class="seg-group flex-full" id="mark-filter-toggle">
                                 <button type="button" class="seg-btn active" data-mark-filter="all">全部</button>
                                 <button type="button" class="seg-btn" data-mark-filter="starred">星标</button>
+                                <button type="button" class="seg-btn" data-mark-filter="highlighted">高亮</button>
                                 <button type="button" class="seg-btn" data-mark-filter="completed">完成</button>
                                 <button type="button" class="seg-btn" data-mark-filter="undeleted">未删</button>
                             </div>
@@ -329,6 +330,7 @@
             <img id="lightbox-img" alt="预览原图" draggable="false">
             <div class="lightbox-bar">
                 <span class="lightbox-caption" id="lightbox-caption"></span>
+                <span class="lightbox-hd-status" id="lightbox-hd-status" hidden>高清加载中</span>
                 <a id="lightbox-orig-link" href="#" target="_blank" rel="noopener noreferrer">新标签打开原图</a>
                 <a id="lightbox-page-link" href="#" target="_blank" rel="noopener noreferrer" hidden>来源网页</a>
                 <button type="button" class="btn btn-small" id="lightbox-close">关闭</button>
@@ -347,6 +349,8 @@
             </div>
         </div>
     </div>
+    <div id="hl-selection-bar" class="hl-selection-bar" hidden aria-label="五色高亮选择"></div>
+    <div id="hl-edit-popover" class="hl-edit-popover" hidden aria-label="高亮编辑"></div>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

@@ -58,27 +58,55 @@
         };
     }
 
-    // Build a self-contained conversation-archive v1 wrapper that Adapters.parseArchive round-trips losslessly.
+    function serializeAssetsForStore(assetsMap) {
+        const out = {};
+        for (const [aid, rec] of Object.entries(assetsMap || {})) {
+            if (!rec || typeof rec !== 'object') { out[aid] = rec; continue; }
+            const copy = Object.assign({}, rec);
+            delete copy._blobUrl;
+            delete copy.rawBuffer;
+            let blob = rec.blob && typeof rec.blob.size === 'number' ? rec.blob : null;
+            if (!blob && rec.rawBuffer && typeof Blob !== 'undefined') {
+                try { blob = new Blob([rec.rawBuffer], { type: rec.mime_type || rec.mime || 'application/octet-stream' }); } catch (_) {}
+            }
+            if (blob) {
+                copy.blob = blob;
+                if (copy.encoding !== 'utf8') {
+                    delete copy.data;
+                    if (copy.encoding === 'base64') copy.encoding = 'binary';
+                }
+            } else {
+                delete copy.blob;
+            }
+            out[aid] = copy;
+        }
+        return out;
+    }
+
     function serializeConvPayload(conv) {
         const marks = cleanMarks(conv);
-        const assets = cloneJson(conv.assets || {}) || {};
+        const assets = serializeAssetsForStore(conv.assets || {});
+        const rawHighlights = Array.isArray(conv.highlights) ? conv.highlights
+            : (conv.rawSource && Array.isArray(conv.rawSource.highlights) ? conv.rawSource.highlights : []);
+        const highlights = cloneJson(rawHighlights) || [];
         const title = String(conv.title || '未命名会话');
         const cid = conv.conversationId || conv.id || '';
+        const rawSrc = conv.rawSource && typeof conv.rawSource === 'object' ? conv.rawSource : {};
+        const isWrapper = rawSrc.archive_format === 'conversation-archive';
 
         if (conv.platform === 'gemini') {
-            const base = conv.rawSource && conv.rawSource.archive_format === 'conversation-archive'
-                ? cloneJson(conv.rawSource)
-                : { archive_format: 'conversation-archive', schema_version: 1, metadata: { platform: 'gemini', conversation_id: cid }, raw_snapshot: cloneJson(conv.rawSource || {}) };
+            const base = isWrapper ? Object.assign({}, rawSrc) : { archive_format: 'conversation-archive', schema_version: 1, raw_snapshot: rawSrc };
             base.metadata = Object.assign({}, base.metadata || {}, { platform: 'gemini', conversation_id: cid, title });
             base.marks = marks;
+            base.highlights = highlights;
             base.assets = assets;
             return base;
         }
 
-        const isWrapper = conv.rawSource && conv.rawSource.archive_format === 'conversation-archive';
-        const nativeObj = cloneJson(isWrapper ? (conv.rawSource.raw_snapshot && conv.rawSource.raw_snapshot.payload) : conv.rawSource) || {};
-        nativeObj.title = title;
-        const snap = isWrapper ? cloneJson(conv.rawSource.raw_snapshot || {}) : {};
+        const prevPayload = isWrapper && rawSrc.raw_snapshot && rawSrc.raw_snapshot.payload && typeof rawSrc.raw_snapshot.payload === 'object'
+            ? rawSrc.raw_snapshot.payload : rawSrc;
+        const nativeObj = Object.assign({}, prevPayload, { title });
+        const snap = isWrapper && rawSrc.raw_snapshot && typeof rawSrc.raw_snapshot === 'object' ? Object.assign({}, rawSrc.raw_snapshot) : {};
         snap.payload = nativeObj;
         return {
             archive_format: 'conversation-archive',
@@ -92,7 +120,8 @@
             },
             raw_snapshot: snap,
             assets,
-            marks
+            marks,
+            highlights
         };
     }
 
@@ -139,6 +168,7 @@
             assetCount: Object.keys(conv.assets || {}).length,
             starredMsgCount,
             completedMsgCount,
+            highlightCount: Array.isArray(conv.highlights) ? conv.highlights.length : (Array.isArray(conv.rawSource && conv.rawSource.highlights) ? conv.rawSource.highlights.length : 0),
             convMarks: {
                 starred: Boolean(marks.conversation.starred),
                 completed: Boolean(marks.conversation.completed),
