@@ -2,7 +2,7 @@
 // @name         Chat Archive Exporter (ChatGPT / Gemini)
 // @name:zh-CN   AI 对话单文件归档导出（ChatGPT / Gemini）
 // @namespace    https://github.com/local/chat-archive
-// @version      1.2.1
+// @version      1.2.2
 // @description  将 ChatGPT 与 Gemini 对话后台静默同步到工作台，支持聊天页直下纯文本/带图 Markdown、全量 ZIP 与 JSON 归档。
 // @author       local
 // @match        https://chatgpt.com/*
@@ -50,7 +50,7 @@
     const PAGE_SIZE = 100;
     const DEFAULT_VIEWER_URL = 'https://sgndai.github.io/chat-archive/';
     const CONCURRENCY = 6;
-    const GEMINI_STREAM_CONCURRENCY = 3;
+    const GEMINI_STREAM_CONCURRENCY = 2;
     const MAX_GEMINI_PAGES = 200;
     const ASSET_TIMEOUT_MS = 25000;
     const GEMINI_PAGE_TIMEOUT_MS = 20000;
@@ -1120,42 +1120,84 @@
         let rawPathname = '';
         for (const raw of [job.rawUrl, job.url, env.domUrl]) {
             if (typeof raw !== 'string' || !raw) continue;
-            try { const u = new URL(raw, originBase); rawPathname = u.pathname; if (rawPathname) break; } catch (_) {}
+            try {
+                const u = new URL(raw, originBase);
+                if (isLh3HostName(u.hostname)) { rawPathname = u.pathname; break; }
+            } catch (_) {}
         }
         const noAcctP = rawPathname.replace(LH3_FIFE_TAIL_RE, '').replace(/^\/u\/\d+(?=\/)/i, '');
-        const isGgPrivate = GEMINI_GG_PATH_RE.test(noAcctP);
 
-        if (env.domUrl) {
+        const nonLh3Urls = [];
+        const pushNonLh3 = (full) => {
+            if (nonLh3Urls.includes(full)) return;
+            nonLh3Urls.push(full);
+            push(full);
+        };
+        for (const raw of [job.downloadUrl, job.url, job.rawUrl]) {
+            if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) continue;
             try {
-                const du = new URL(env.domUrl, originBase);
-                const domNoAcct = du.pathname.replace(LH3_FIFE_TAIL_RE, '').replace(/^\/u\/\d+(?=\/)/i, '');
-                if (domNoAcct) {
-                    for (const tail of [targetTail, '']) {
-                        push(`https://lh3.google.com${domNoAcct}${tail}`);
-                        if (acctNum) push(`https://lh3.google.com/u/${acctNum}${domNoAcct}${tail}`);
-                    }
+                const u = new URL(raw, originBase);
+                if (isLh3HostName(u.hostname)) continue;
+                pushNonLh3(u.toString());
+                const h = u.hostname.toLowerCase();
+                if ((h === 'contribution.usercontent.google.com' || h === 'usercontent.google.com') && !u.searchParams.has('authuser') && acctNum) {
+                    u.searchParams.set('authuser', acctNum);
+                    pushNonLh3(u.toString());
                 }
             } catch (_) {}
         }
 
-        if (noAcctP) {
+        const hasLh3Url = Boolean(noAcctP) || [job.rawUrl, job.url, env.domUrl].some((raw) => {
+            try { return isLh3HostName(new URL(raw, originBase).hostname); } catch (_) { return false; }
+        });
+        if (!hasLh3Url) return nonLh3Urls.slice();
+
+        let domIsGgPrivate = false;
+        try { domIsGgPrivate = Boolean(env.domUrl) && GEMINI_GG_PATH_RE.test(new URL(env.domUrl, originBase).pathname); } catch (_) {}
+        const isGgPrivate = GEMINI_GG_PATH_RE.test(noAcctP) || domIsGgPrivate;
+        const domGoogleUrl = (() => {
+            try {
+                if (!env.domUrl || !isLh3HostName(new URL(env.domUrl, originBase).hostname)) return '';
+                return toLh3GoogleComUrl(env.domUrl);
+            } catch (_) { return ''; }
+        })();
+        const pushAcctVariant = (baseUrl) => {
+            if (!baseUrl || !acctNum) return;
+            try {
+                const u = new URL(baseUrl);
+                if (u.pathname.includes(`/u/${acctNum}`)) return;
+                u.pathname = `/u/${acctNum}${u.pathname.replace(/^\/u\/\d+(?=\/)/i, '')}`;
+                push(u.toString());
+            } catch (_) {}
+        };
+
+        if (domGoogleUrl && !env.fullRes) {
+            push(domGoogleUrl);
+            pushAcctVariant(domGoogleUrl);
+            if (noAcctP) {
+                push(`https://lh3.google.com${noAcctP}`);
+                if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}`);
+                push(`https://lh3.google.com${noAcctP}${targetTail}`);
+                if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}${targetTail}`);
+            }
+        } else if (domGoogleUrl && env.fullRes) {
+            const domS0 = toLh3FullResUrl(domGoogleUrl);
+            push(domS0);
+            pushAcctVariant(domS0);
+            if (noAcctP) {
+                push(`https://lh3.google.com${noAcctP}=s0`);
+                if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}=s0`);
+            }
+            push(domGoogleUrl);
+            pushAcctVariant(domGoogleUrl);
+        } else if (noAcctP) {
             if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}${targetTail}`);
             push(`https://lh3.google.com${noAcctP}${targetTail}`);
-            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}`);
             push(`https://lh3.google.com${noAcctP}`);
+            if (acctNum) push(`https://lh3.google.com/u/${acctNum}${noAcctP}`);
         }
 
-        for (const raw of [job.downloadUrl].filter(Boolean)) {
-            push(raw);
-            try {
-                const parsed = new URL(raw, originBase);
-                const h = parsed.hostname.toLowerCase();
-                if ((h === 'contribution.usercontent.google.com' || h === 'usercontent.google.com') && !parsed.searchParams.has('authuser') && acctNum) {
-                    parsed.searchParams.set('authuser', acctNum);
-                    push(parsed.toString());
-                }
-            } catch (_) {}
-        }
+        for (const u of nonLh3Urls) push(u);
 
         if (!isGgPrivate && noAcctP) {
             push(`https://lh3.googleusercontent.com${noAcctP}${targetTail}`);
@@ -1166,8 +1208,14 @@
     }
 
     function collectGeminiDomImageHints(doc) {
+        if (!doc || typeof doc.querySelectorAll !== 'function') return { flatHints: [], userTurnImgs: [], modelTurnImgs: [] };
+        try {
+            for (const img of doc.querySelectorAll('user-query img, model-response img')) {
+                if (img && img.loading === 'lazy') { try { img.loading = 'eager'; } catch (_) {} }
+            }
+        } catch (_) {}
         const makeHint = (img) => {
-            const url = (img && (img.currentSrc || img.src || img.getAttribute('src'))) || '';
+            const url = (img && (img.currentSrc || img.getAttribute('src') || img.src || img.getAttribute('data-src'))) || '';
             if (!/^https:\/\/lh3\.google/i.test(url)) return null;
             try {
                 const p = new URL(url).pathname.replace(/^\/u\/\d+(?=\/)/i, '');
@@ -1184,13 +1232,12 @@
         const hintsFromRoot = (rootEl) => {
             const arr = [];
             if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return arr;
-            for (const img of rootEl.querySelectorAll('img[src^="https://lh3.google"]')) {
+            for (const img of rootEl.querySelectorAll('img')) {
                 const h = makeHint(img);
                 if (h) arr.push(h);
             }
             return arr;
         };
-        if (!doc || typeof doc.querySelectorAll !== 'function') return { flatHints: [], userTurnImgs: [], modelTurnImgs: [] };
         const root = doc.querySelector('main') || doc.querySelector('chat-window') || doc;
         const userTurnImgs = Array.from(doc.querySelectorAll('user-query')).map((el) => hintsFromRoot(el));
         const modelTurnImgs = Array.from(doc.querySelectorAll('model-response')).map((el) => hintsFromRoot(el));
@@ -1231,7 +1278,7 @@
             const domTurnIdx = Number(job.turnIndex) - (Number(job.totalTurns) - turnImgs.length);
             const inner = (domTurnIdx >= 0 && domTurnIdx < turnImgs.length) ? turnImgs[domTurnIdx] : null;
             const h = Array.isArray(inner) ? inner[job.intraRoleImageIndex] : null;
-            if (h && h.ready && h.url) {
+            if (h && h.url) {
                 try {
                     const u = new URL(h.url);
                     const p = u.pathname.replace(/^\/u\/\d+(?=\/)/i, '');
@@ -1404,11 +1451,23 @@
         const selectors = [
             '[data-chat-composer-dock] form',
             'bard-sidenav-content form',
-            'input-container, .input-area-container'
+            '.input-area-container',
+            '.text-input-field',
+            '.input-area',
+            'rich-textarea',
+            '[contenteditable="true"][role="textbox"]',
+            'input-container'
         ];
         for (const sel of selectors) {
-            const el = firstShown(doc, sel, 200, 32);
-            if (!el) continue;
+            const hit = firstShown(doc, sel, 160, 28);
+            if (!hit) continue;
+            let el = hit;
+            if (sel === 'rich-textarea' || sel === '[contenteditable="true"][role="textbox"]') {
+                const wrap = typeof hit.closest === 'function'
+                    ? hit.closest('.input-area-container, .text-input-field, form, input-container')
+                    : null;
+                if (wrap && isShown(wrap, 160, 28)) el = wrap;
+            }
             const btn = pickAnchorButton(el, ['[data-test-id="send-button"]', 'button[type="submit"]', '[data-test-id="bard-mode-menu-button"]']);
             const fr = rectOf(el);
             const bRect = btn ? btn.getBoundingClientRect() : null;
@@ -1902,10 +1961,10 @@
             try { localStorage.setItem(key, value); } catch (_) {}
         }
 
-        const GM_MODE_KEY = 'chatArchive.preferredGmMode.v1';
+        const GM_MODE_KEY = 'chatArchive.preferredGmMode.gemini.v2';
         const GM_TEXT_BIN_KEY = 'chatArchive.preferGmTextBinary.v1';
         const gmChannelMem = { mode: '', text: false };
-        const VALID_GM_MODES = ['partition-google', 'partition-origin', 'default'];
+        const VALID_GM_MODES = ['partition-google', 'default'];
         function readInitialGmMode() {
             try {
                 if (typeof GM_getValue === 'function') {
@@ -2028,9 +2087,28 @@
             }
         };
 
-        function gmRequestOnce(url, details, timeoutMs = ASSET_TIMEOUT_MS, signal = null) {
+        function gmRequestOnce(url, details, timeoutMs = ASSET_TIMEOUT_MS, signal = null, attempts = null) {
             return new Promise((resolve, reject) => {
-                if (signal && signal.aborted) { reject(makeAbortError()); return; }
+                const t0 = performance.now();
+                const host = (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })();
+                const gmMode = details.gmMode || (details.cookiePartition ? 'partition-google' : 'default');
+                let recorded = false;
+                const pushAttempt = (status, byteLen, errMsg) => {
+                    if (recorded || !Array.isArray(attempts)) return;
+                    recorded = true;
+                    attempts.push({
+                        host, gmMode,
+                        status: Number(status) || 0,
+                        bytes: Number(byteLen) || 0,
+                        ms: Math.max(0, Math.round(performance.now() - t0)),
+                        err: errMsg || ''
+                    });
+                };
+                if (signal && signal.aborted) {
+                    pushAttempt(0, 0, '已取消');
+                    reject(makeAbortError());
+                    return;
+                }
                 let settled = false;
                 let timer = null;
                 let reqHandle = null;
@@ -2038,15 +2116,23 @@
                     if (timer) clearTimeout(timer);
                     if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort);
                 };
-                const finish = (fn, val) => { if (settled) return; settled = true; cleanup(); fn(val); };
+                const finish = (fn, val, meta) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (meta) pushAttempt(meta.status, meta.bytes, meta.err);
+                    else pushAttempt(0, 0, formatErrorMessage(val));
+                    fn(val);
+                };
                 const onAbort = () => {
                     try { if (reqHandle && typeof reqHandle.abort === 'function') reqHandle.abort(); } catch (_) {}
-                    finish(reject, makeAbortError());
+                    finish(reject, makeAbortError(), { status: 0, bytes: 0, err: '已取消' });
                 };
                 if (signal) signal.addEventListener('abort', onAbort, { once: true });
                 timer = setTimeout(() => {
                     try { if (reqHandle && typeof reqHandle.abort === 'function') reqHandle.abort(); } catch (_) {}
-                    finish(reject, new Error(`下载超时（${Math.round(timeoutMs / 1000)} 秒）`));
+                    const terr = new Error(`下载超时（${(timeoutMs / 1000).toFixed(1)}s）`);
+                    finish(reject, terr, { status: 0, bytes: 0, err: terr.message });
                 }, timeoutMs + 500);
 
                 const opts = {
@@ -2061,12 +2147,14 @@
                             copy.set(u8);
                             const headerMatch = String(r && r.responseHeaders || '').match(/content-type\s*:\s*([^\r\n]+)/i);
                             const mimeType = headerMatch ? headerMatch[1].trim() : ((r && r.response && r.response.type) || '');
-                            finish(resolve, { status: r ? r.status : 0, bytes: copy, buffer: copy.buffer, mimeType, raw: r ? r.response : null });
+                            const status = r ? r.status : 0;
+                            const okStatus = status >= 200 && status < 300;
+                            finish(resolve, { status, bytes: copy, buffer: copy.buffer, mimeType, raw: r ? r.response : null }, { status, bytes: copy.byteLength, err: okStatus ? '' : `HTTP ${status}` });
                         }, (err) => finish(reject, err));
                     },
-                    onerror: (e) => finish(reject, new Error(e?.statusText || 'Network error')),
-                    ontimeout: () => finish(reject, new Error(`下载超时（${Math.round(timeoutMs / 1000)} 秒）`)),
-                    onabort: () => finish(reject, makeAbortError())
+                    onerror: (e) => { const err = new Error(e?.statusText || 'Network error'); finish(reject, err, { status: (e && e.status) || 0, bytes: 0, err: err.message }); },
+                    ontimeout: () => { const err = new Error(`下载超时（${(timeoutMs / 1000).toFixed(1)}s）`); finish(reject, err, { status: 0, bytes: 0, err: err.message }); },
+                    onabort: () => finish(reject, makeAbortError(), { status: 0, bytes: 0, err: '已取消' })
                 };
                 if (details.responseType) opts.responseType = details.responseType;
                 if (details.cookiePartition) opts.cookiePartition = details.cookiePartition;
@@ -2079,16 +2167,16 @@
             });
         }
 
-        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null) {
+        function gmRequestWithTextFallback(url, baseDetails, timeoutMs, signal, ctx = null, attempts = null) {
             const TEXT_OVERRIDE = 'text/plain; charset=x-user-defined';
-            return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal).then(async (first) => {
+            return gmRequestOnce(url, { ...baseDetails, responseType: null, overrideMimeType: TEXT_OVERRIDE }, timeoutMs, signal, attempts).then(async (first) => {
                 if (first.status === 200 && first.bytes.byteLength === 0) {
                     try {
                         const fallback = await gmRequestOnce(url, {
                             ...baseDetails,
                             responseType: 'blob',
                             overrideMimeType: TEXT_OVERRIDE
-                        }, timeoutMs, signal);
+                        }, timeoutMs, signal, attempts);
                         if (fallback.bytes.byteLength > 0) return fallback;
                     } catch (err) {
                         if (signal && signal.aborted) throw err;
@@ -2098,26 +2186,37 @@
             });
         }
 
-        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null, ctx = null) {
+        function fetchViaGM(url, headers = {}, timeoutMs = ASSET_TIMEOUT_MS, signal = null, ctx = null, attempts = null) {
             if (signal && signal.aborted) return Promise.reject(makeAbortError());
+            const googleCookie = isGoogleCookieHost(url);
+            const acceptHeader = 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
+            const baseHeaders = { Accept: acceptHeader };
+            if (!googleCookie) {
+                for (const k of Object.keys(headers || {})) {
+                    if (k.toLowerCase() !== 'referer') baseHeaders[k] = headers[k];
+                }
+                baseHeaders.Referer = headers.Referer || `${location.origin}/`;
+            }
             if (typeof GM_xmlhttpRequest === 'undefined') {
-                return pageFetch(url, { headers: { Referer: `${location.origin}/`, ...headers }, credentials: 'include', signal })
-                    .then((r) => (r.ok ? r.arrayBuffer().then((buf) => ({ buffer: buf, mimeType: r.headers.get('content-type') || '', gmMode: 'default' })) : Promise.reject(new Error(`HTTP ${r.status}`))));
+                const t0 = performance.now();
+                return pageFetch(url, { headers: baseHeaders, credentials: 'include', signal })
+                    .then(async (r) => {
+                        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                        const buf = await r.arrayBuffer();
+                        if (Array.isArray(attempts)) attempts.push({ host: (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })(), gmMode: 'default', status: r.status, bytes: buf.byteLength, ms: Math.round(performance.now() - t0), err: '' });
+                        return { buffer: buf, mimeType: r.headers.get('content-type') || '', gmMode: 'default' };
+                    });
             }
 
-            const referer = headers.Referer || `${location.origin}/`;
-            const acceptHeader = 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
-            const baseHeaders = { Accept: acceptHeader, ...headers, Referer: referer };
             if (ctx && !ctx.preferredGmMode && State.preferredGmMode) ctx.preferredGmMode = State.preferredGmMode;
 
             const byMode = {
                 'default': { key: 'default', cookiePartition: null, headers: baseHeaders },
-                'partition-google': { key: 'partition-google', cookiePartition: { topLevelSite: 'https://google.com' }, headers: baseHeaders },
-                'partition-origin': { key: 'partition-origin', cookiePartition: { topLevelSite: location.origin }, headers: baseHeaders }
+                'partition-google': { key: 'partition-google', cookiePartition: { topLevelSite: 'https://google.com' }, headers: baseHeaders }
             };
-            const baseOrder = ['partition-origin', 'partition-google', 'default'];
+            const baseOrder = ['partition-google', 'default'];
             const prefRaw = ctx ? (ctx.preferredGmMode || (ctx.winningStrategy && ctx.winningStrategy.gmMode) || State.preferredGmMode) : State.preferredGmMode;
-            const pref = typeof prefRaw === 'string' && byMode[prefRaw] ? prefRaw : '';
+            const pref = VALID_GM_MODES.includes(prefRaw) ? prefRaw : '';
             const perAttemptTimeout = timeoutMs === ASSET_TIMEOUT_MS ? 12000 : timeoutMs;
 
             const rememberMode = (modeKey) => {
@@ -2128,9 +2227,9 @@
             };
 
             const runOneMode = async (attempt, sig) => {
-                const details = { headers: attempt.headers, anonymous: false };
+                const details = { headers: attempt.headers, anonymous: false, gmMode: attempt.key };
                 if (attempt.cookiePartition) details.cookiePartition = attempt.cookiePartition;
-                const res = await gmRequestWithTextFallback(url, details, perAttemptTimeout, sig, ctx);
+                const res = await gmRequestWithTextFallback(url, details, perAttemptTimeout, sig, ctx, attempts);
                 if (res.status >= 200 && res.status < 300) {
                     if (res.bytes.byteLength === 0) throw new Error('返回空字节');
                     if (looksLikeLoginOrErrorPayload(res.bytes, res.mimeType, null)) throw new Error('返回 HTML 登录页而非资源数据');
@@ -2142,39 +2241,41 @@
             const recordWinStrategy = (res) => {
                 rememberMode(res.gmMode);
                 if (ctx) {
+                    if (googleCookie) ctx.sessionModeVerified = true;
                     ctx.winningStrategy = { hostStrategy: candidateHostStrategy(url), gmMode: res.gmMode, variantKind: candidateVariantKind(url) };
                 }
             };
 
-            let urlHost = '';
-            try { urlHost = new URL(url).hostname.toLowerCase(); } catch (_) {}
-            const useHedged = isGoogleCookieHost(url) && urlHost !== 'lh3.googleusercontent.com';
+            if (!googleCookie) {
+                return runOneMode(byMode.default, signal).then((res) => { recordWinStrategy(res); return res; });
+            }
 
-            if (!useHedged) {
-                const orderedKeys = pref ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder.slice();
+            if (ctx && ctx.sessionModeVerified && pref) {
                 return (async () => {
-                    const attempts = isGoogleCookieHost(url) ? orderedKeys.map((k) => byMode[k]) : [byMode.default];
-                    let lastError = new Error('下载失败');
-                    for (const attempt of attempts) {
+                    try {
+                        const res = await runOneMode(byMode[pref], signal);
+                        recordWinStrategy(res);
+                        return res;
+                    } catch (err) {
                         if (signal && signal.aborted) throw makeAbortError();
-                        try {
-                            const res = await runOneMode(attempt, signal);
-                            recordWinStrategy(res);
-                            return res;
-                        } catch (err) {
-                            if (signal && signal.aborted) throw makeAbortError();
-                            lastError = err;
-                        }
+                        ctx.sessionModeVerified = false;
+                        ctx.preferredGmMode = '';
+                        writePreferredGmMode('');
+                        const otherKey = baseOrder.find((k) => k !== pref) || 'default';
+                        const res2 = await runOneMode(byMode[otherKey], signal);
+                        recordWinStrategy(res2);
+                        return res2;
                     }
-                    throw lastError;
                 })();
             }
 
             return new Promise((resolve, reject) => {
                 const probeCtrl = new AbortController();
-                const modes = pref ? [pref, ...baseOrder.filter((k) => k !== pref)] : baseOrder.slice();
+                const firstKey = pref || 'partition-google';
+                const secondKey = firstKey === 'partition-google' ? 'default' : 'partition-google';
+                let secondLaunched = false;
                 const timers = [];
-                let settled = false, startedCount = 0, inFlight = 0;
+                let settled = false, inFlight = 0;
                 let lastError = new Error('下载失败');
 
                 const cleanup = () => {
@@ -2190,8 +2291,15 @@
                     try { probeCtrl.abort(); } catch (_) {}
                     resolve(res);
                 };
-                const checkAllDone = () => {
-                    if (!settled && startedCount >= modes.length && inFlight === 0) {
+                const startSecond = () => {
+                    if (settled || secondLaunched || probeCtrl.signal.aborted) return;
+                    secondLaunched = true;
+                    startMode(secondKey);
+                };
+                const checkProgress = () => {
+                    if (settled) return;
+                    if (!secondLaunched) return;
+                    if (inFlight === 0) {
                         settled = true;
                         cleanup();
                         reject(lastError);
@@ -2206,35 +2314,27 @@
                 };
                 const startMode = (modeKey) => {
                     if (settled || probeCtrl.signal.aborted) return;
-                    startedCount += 1;
                     inFlight += 1;
-                    const attempt = byMode[modeKey];
-                    runOneMode(attempt, probeCtrl.signal).then((res) => {
+                    runOneMode(byMode[modeKey], probeCtrl.signal).then((res) => {
                         finishWin(res);
                     }, (err) => {
-                        lastError = err || lastError;
+                        if (!probeCtrl.signal.aborted) lastError = err || lastError;
                     }).finally(() => {
                         inFlight -= 1;
-                        checkAllDone();
+                        if (settled) return;
+                        if (!secondLaunched) startSecond();
+                        else checkProgress();
                     });
                 };
 
                 if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
                 if (signal && signal.aborted) { onOuterAbort(); return; }
 
-                if (pref) {
-                    startMode(modes[0]);
-                    const remaining = modes.slice(1);
-                    timers.push(setTimeout(() => {
-                        if (settled) return;
-                        for (const mk of remaining) startMode(mk);
-                    }, 2000));
-                } else {
-                    modes.forEach((mk, idx) => {
-                        if (idx === 0) startMode(mk);
-                        else timers.push(setTimeout(() => { if (!settled) startMode(mk); }, idx * 900));
-                    });
-                }
+                startMode(firstKey);
+                timers.push(setTimeout(() => {
+                    if (settled) return;
+                    startSecond();
+                }, 800));
             });
         }
 
@@ -2284,9 +2384,10 @@
             }
         }
 
-        async function downloadUrlToBuffer(url, authHeaders = null, timeoutMs = ASSET_TIMEOUT_MS, signal = null) {
+        async function downloadUrlToBuffer(url, authHeaders = null, timeoutMs = ASSET_TIMEOUT_MS, signal = null, attempts = null, ctx = null) {
             if (signal && signal.aborted) throw makeAbortError();
             if (authHeaders && isSameOriginChatGPTDownload(url)) {
+                const t0 = performance.now();
                 const ctrl = new AbortController();
                 const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs);
                 const onAbort = () => { try { ctrl.abort(); } catch (_) {} };
@@ -2295,8 +2396,10 @@
                     const resp = await pageFetch(url, { headers: authHeaders, credentials: 'include', signal: ctrl.signal });
                     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                     const buf = await resp.arrayBuffer();
-                    return { buffer: buf, mimeType: resp.headers.get('content-type') || '' };
+                    if (Array.isArray(attempts)) attempts.push({ host: (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })(), gmMode: 'page-fetch', status: resp.status, bytes: buf.byteLength, ms: Math.round(performance.now() - t0), err: '' });
+                    return { buffer: buf, mimeType: resp.headers.get('content-type') || '', gmMode: 'page-fetch', winning_host: (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })() };
                 } catch (err) {
+                    if (Array.isArray(attempts)) attempts.push({ host: (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })(), gmMode: 'page-fetch', status: 0, bytes: 0, ms: Math.round(performance.now() - t0), err: formatErrorMessage(err) });
                     if (signal && signal.aborted) throw makeAbortError();
                     throw err;
                 } finally {
@@ -2304,12 +2407,14 @@
                     if (signal) signal.removeEventListener('abort', onAbort);
                 }
             }
-            const gmRes = await fetchViaGM(url, {}, timeoutMs, signal);
-            if (gmRes && gmRes.buffer) return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || '' };
-            return { buffer: await gmRes.arrayBuffer(), mimeType: gmRes.type || '' };
+            const gmRes = await fetchViaGM(url, {}, timeoutMs, signal, ctx, attempts);
+            if (gmRes && gmRes.buffer) return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || '', gmMode: gmRes.gmMode || 'default', winning_host: (() => { try { return new URL(url).hostname.toLowerCase(); } catch (_) { return ''; } })() };
+            return { buffer: await gmRes.arrayBuffer(), mimeType: gmRes.type || '', gmMode: 'default' };
         }
 
-        function fetchPageWithLocalTimeout(url, timeoutMs, outerSignal) {
+        function fetchPageWithLocalTimeout(url, timeoutMs, outerSignal, attempts = null) {
+            const t0 = performance.now();
+            const host = (() => { try { return new URL(url, location.origin).hostname.toLowerCase(); } catch (_) { return ''; } })();
             const ctrl = new AbortController();
             const onOuterAbort = () => { try { ctrl.abort(); } catch (_) {} };
             if (outerSignal) {
@@ -2325,11 +2430,17 @@
             });
             const work = (async () => {
                 const resp = await pageFetch(url, { credentials: 'include', signal: ctrl.signal });
-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                if (!resp.ok) throw Object.assign(new Error(`HTTP ${resp.status}`), { status: resp.status });
                 const buffer = await resp.arrayBuffer();
-                return { buffer, mimeType: (resp.headers && resp.headers.get('content-type')) || '' };
+                return { buffer, mimeType: (resp.headers && resp.headers.get('content-type')) || '', status: resp.status };
             })();
-            return Promise.race([work, timeoutPromise]).finally(() => {
+            return Promise.race([work, timeoutPromise]).then((res) => {
+                if (Array.isArray(attempts)) attempts.push({ host, gmMode: 'page-fetch', status: res.status || 200, bytes: res.buffer ? res.buffer.byteLength : 0, ms: Math.round(performance.now() - t0), err: '' });
+                return res;
+            }, (err) => {
+                if (Array.isArray(attempts)) attempts.push({ host, gmMode: 'page-fetch', status: (err && err.status) || 0, bytes: 0, ms: Math.round(performance.now() - t0), err: formatErrorMessage(err) });
+                throw err;
+            }).finally(() => {
                 clearTimeout(timer);
                 if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
             });
@@ -2337,20 +2448,31 @@
 
         async function downloadJobWithFallbacks(job, signal = null, ctx = null, opts = {}) {
             if (ctx && !ctx.preferredGmMode && State.preferredGmMode) ctx.preferredGmMode = State.preferredGmMode;
+            const attempts = Array.isArray(opts.attempts) ? opts.attempts : [];
             const urls = [];
             for (const u of [...(Array.isArray(job.candidateUrls) ? job.candidateUrls : []), job.url]) {
                 if (typeof u === 'string' && /^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
             }
             const isGeminiJob = Boolean(job.geminiEnv || Array.isArray(job.candidateUrls));
+            const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
             const useGeminiDualChannel = isGeminiJob || urls.some(isGeminiAssetHostUrl);
             if (!useGeminiDualChannel) {
-                return downloadUrlToBuffer(job.url, null, 12000, signal);
+                return downloadUrlToBuffer(job.url, null, 12000, signal, attempts, ctx);
             }
             let orderedUrls = urls;
-            const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
             if (isGeminiJob) {
+                if (isImgJob && !(job.geminiEnv && job.geminiEnv.domUrl) && typeof document !== 'undefined') {
+                    try {
+                        const liveHint = matchGeminiDomImageHint(job, collectGeminiDomImageHints(document));
+                        if (liveHint && liveHint.url) {
+                            job.geminiEnv = { ...(job.geminiEnv || {}), domUrl: liveHint.url };
+                            if (!job.domImgHint && liveHint.ready) job.domImgHint = { url: liveHint.url, img: liveHint.img };
+                        }
+                    } catch (_) {}
+                }
                 const rebuilt = buildGeminiCandidateUrls(job, { ...(job.geminiEnv || {}), fullRes: Boolean(opts.fullRes) });
                 if (rebuilt.length) orderedUrls = rebuilt;
+                if (isImgJob && !opts.fullRes) orderedUrls = orderedUrls.slice(0, 2);
             } else {
                 if (isImgJob && (opts.preview || opts.fullRes)) {
                     const mapped = [];
@@ -2376,45 +2498,50 @@
             }
             let lastErr = new Error('无可用下载地址');
             let lastHost = '';
+            const gmTimeoutMs = (isImgJob && !opts.fullRes) ? 6000 : 12000;
             for (const candidateUrl of orderedUrls) {
                 if (signal && signal.aborted) throw makeAbortError();
                 let candidateHost = '';
                 try { candidateHost = new URL(candidateUrl).hostname.toLowerCase(); } catch (_) {}
                 lastHost = candidateHost || lastHost;
-                const gmTimeoutMs = 12000;
                 // Channel 1 only for same-origin URLs; cross-origin image hosts go straight to GM.
                 if (isSameOriginResourceUrl(candidateUrl)) {
                     try {
-                        const res = await fetchPageWithLocalTimeout(candidateUrl, 5000, signal);
+                        const res = await fetchPageWithLocalTimeout(candidateUrl, 5000, signal, attempts);
                         validateDownloadedAssetBytes(res.buffer, res.mimeType, job);
-                        return { ...res, mimeType: res.mimeType || sniffMimeType(res.buffer) || job.mime || '' };
+                        return { ...res, mimeType: res.mimeType || sniffMimeType(res.buffer) || job.mime || '', gmMode: 'page-fetch', winning_host: candidateHost, attempts };
                     } catch (err) {
                         if (signal && signal.aborted) throw makeAbortError();
                         lastErr = err;
                     }
                 }
                 try {
-                    const gmRes = await fetchViaGM(candidateUrl, { Referer: `${location.origin}/` }, gmTimeoutMs, signal, ctx);
+                    const reqHeaders = isGoogleCookieHost(candidateUrl) ? {} : { Referer: `${location.origin}/` };
+                    const gmRes = await fetchViaGM(candidateUrl, reqHeaders, gmTimeoutMs, signal, ctx, attempts);
                     validateDownloadedAssetBytes(gmRes.buffer, gmRes.mimeType, job);
                     const vKind = candidateVariantKind(candidateUrl);
                     if (ctx) {
                         if (gmRes.gmMode) ctx.preferredGmMode = gmRes.gmMode;
                         if (gmRes.gmMode) ctx.winningStrategy = { variantKind: vKind, hostStrategy: candidateHostStrategy(candidateUrl), gmMode: gmRes.gmMode };
                     }
-                    return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || sniffMimeType(gmRes.buffer) || job.mime || '', gmMode: gmRes.gmMode || 'default', variantKind: vKind };
+                    return { buffer: gmRes.buffer, mimeType: gmRes.mimeType || sniffMimeType(gmRes.buffer) || job.mime || '', gmMode: gmRes.gmMode || 'default', variantKind: vKind, winning_host: candidateHost, attempts };
                 } catch (err) {
                     if (signal && signal.aborted) throw makeAbortError();
                     lastErr = err;
                 }
             }
             const rawMsg = formatErrorMessage(lastErr);
-            let finalMsg = rawMsg;
-            if (lastHost) {
-                const tm = rawMsg.match(/下载超时（(\d+)\s*秒）/);
-                if (tm) finalMsg = `下载超时（${tm[1]} 秒 · ${lastHost}）`;
-                else if (!rawMsg.includes(lastHost)) finalMsg = `${rawMsg} · ${lastHost}`;
-            }
-            throw new Error(finalMsg);
+            const isTimeout = /超时/.test(rawMsg);
+            const detail = attempts.length ? `[${attempts.map((a) => `${a.gmMode} ${a.ms}ms`).join(', ')}]` : '';
+            const hostPart = lastHost || '未知主机';
+            const finalMsg = isTimeout
+                ? `下载超时（${(gmTimeoutMs / 1000).toFixed(1)}s · ${hostPart}${detail ? ` ${detail}` : ''}）`
+                : `${rawMsg}${lastHost && !rawMsg.includes(lastHost) ? ` · ${lastHost}` : ''}${detail ? ` ${detail}` : ''}`;
+            const outErr = new Error(finalMsg);
+            outErr.attempts = attempts;
+            outErr.timedOut = isTimeout;
+            outErr.winning_host = lastHost;
+            throw outErr;
         }
 
         function filenameFromUrl(url, fallbackMime) {
@@ -2520,7 +2647,7 @@
             };
         }
 
-        async function fetchChatGPTFileViaTemplates(task, conversationId, authHeaders, preferredRef, signal = null) {
+        async function fetchChatGPTFileViaTemplates(task, conversationId, authHeaders, preferredRef, signal = null, attempts = null) {
             const indices = [];
             if (preferredRef.value >= 0 && preferredRef.value < FILE_ENDPOINT_TEMPLATES.length) {
                 indices.push(preferredRef.value);
@@ -2554,7 +2681,7 @@
                         continue;
                     }
                     preferredRef.value = idx;
-                    const downloaded = await downloadUrlToBuffer(meta.download_url, authHeaders, ASSET_TIMEOUT_MS, signal);
+                    const downloaded = await downloadUrlToBuffer(meta.download_url, authHeaders, ASSET_TIMEOUT_MS, signal, attempts);
                     return {
                         buffer: downloaded.buffer,
                         mimeType: downloaded.mimeType || meta.mime_type || task.mimeType,
@@ -2917,37 +3044,50 @@
 
         async function runTwoStageAssetJob(job, ctx, signal, opts = {}) {
             const commonMeta = { filename: job.filename, mimeType: job.mime, origin: job.origin, messageRefs: job.messageRefs };
-            const skippedWithSize = (byteLength, extraMeta = {}) => {
+            const tJob0 = performance.now();
+            const attempts = [];
+            const applyTiming = (rec, winHost = '', winMode = '') => {
+                if (!rec) return rec;
+                rec.fetch_ms = Math.max(0, Math.round(performance.now() - tJob0));
+                const lastAtt = attempts.length ? attempts[attempts.length - 1] : null;
+                rec.winning_host = winHost || (lastAtt && lastAtt.status >= 200 && lastAtt.status < 300 ? lastAtt.host : '') || '';
+                rec.gm_mode = winMode || (lastAtt ? lastAtt.gmMode : '');
+                rec.attempts = attempts;
+                return rec;
+            };
+            const skippedWithSize = (byteLength, extraMeta = {}, winHost = '', winMode = '') => {
                 const rec = buildSkippedAssetRecord(job);
                 rec.size = byteLength || 0;
                 if (extraMeta.url && !rec.remote_url) rec.remote_url = extraMeta.url;
-                return rec;
+                return applyTiming(rec, winHost, winMode);
             };
             try {
                 if (job.kind === 'file') {
                     const preferredRef = ctx.preferredRef || (ctx.preferredRef = { value: -1 });
-                    const result = await fetchChatGPTFileViaTemplates(job.task, ctx.conversationId, ctx.authHeaders, preferredRef, signal);
+                    const result = await fetchChatGPTFileViaTemplates(job.task, ctx.conversationId, ctx.authHeaders, preferredRef, signal, attempts);
                     if (isOversizeTextPayload(result.buffer && result.buffer.byteLength, job, result.mimeType)) {
                         return skippedWithSize(result.buffer.byteLength);
                     }
-                    return buildEmbeddedAssetRecord(result.buffer, {
+                    return applyTiming(buildEmbeddedAssetRecord(result.buffer, {
                         ...commonMeta, filename: result.filename || job.filename, mimeType: result.mimeType || job.mime, url: job.url || ''
-                    });
+                    }), result.winning_host || '', result.gmMode || 'page-fetch');
                 }
                 if (job.kind === 'sandbox') {
                     const url = `/backend-api/conversation/${encodeURIComponent(ctx.conversationId)}/interpreter/download?message_id=${encodeURIComponent(job.task.messageId)}&sandbox_path=${encodeURIComponent(job.task.sandboxPath)}`;
+                    const tMeta = performance.now();
                     const metaResp = await pageFetch(url, { headers: ctx.authHeaders, credentials: 'include', signal });
                     if (!metaResp.ok) throw new Error(`HTTP ${metaResp.status}`);
                     const meta = await metaResp.json();
+                    attempts.push({ host: location.hostname.toLowerCase(), gmMode: 'page-fetch', status: metaResp.status, bytes: 0, ms: Math.round(performance.now() - tMeta), err: '' });
                     if (!meta?.download_url) throw new Error('Missing download_url');
                     job.url = meta.download_url;
-                    const downloaded = await downloadUrlToBuffer(meta.download_url, ctx.authHeaders, 12000, signal);
+                    const downloaded = await downloadUrlToBuffer(meta.download_url, ctx.authHeaders, 12000, signal, attempts, ctx);
                     if (isOversizeTextPayload(downloaded.buffer && downloaded.buffer.byteLength, job, downloaded.mimeType || meta.mime_type)) {
                         return skippedWithSize(downloaded.buffer.byteLength, { url: meta.download_url });
                     }
-                    return buildEmbeddedAssetRecord(downloaded.buffer, {
+                    return applyTiming(buildEmbeddedAssetRecord(downloaded.buffer, {
                         ...commonMeta, mimeType: downloaded.mimeType || meta.mime_type || '', url: meta.download_url
-                    });
+                    }), downloaded.winning_host || '', downloaded.gmMode || '');
                 }
                 const isImgJob = Boolean(job.isImage || isImageAssetJob(job));
                 const isFull = Boolean(opts.fullRes);
@@ -2963,21 +3103,32 @@
                     const domRes = await readLoadedDomImageBytes(job);
                     if (domRes && domRes.buffer && domRes.buffer.byteLength > 0) {
                         const domUrl = preferredGeminiRemoteUrl(job) || job.url || '';
-                        return finishImageRec(buildEmbeddedAssetRecord(domRes.buffer, {
+                        return applyTiming(finishImageRec(buildEmbeddedAssetRecord(domRes.buffer, {
                             ...commonMeta, mimeType: domRes.mimeType || commonMeta.mimeType, url: domUrl
-                        }), domUrl);
+                        }), domUrl), 'dom-cache', 'dom-cache');
                     }
                 }
-                const downloaded = await downloadJobWithFallbacks(job, signal, ctx, { ...opts, fullRes: isFull, preview: !isFull });
+                const downloaded = await downloadJobWithFallbacks(job, signal, ctx, { ...opts, fullRes: isFull, preview: !isFull, attempts });
                 if (isOversizeTextPayload(downloaded.buffer && downloaded.buffer.byteLength, job, downloaded.mimeType)) {
                     return skippedWithSize(downloaded.buffer.byteLength);
                 }
-                return finishImageRec(buildEmbeddedAssetRecord(downloaded.buffer, {
+                return applyTiming(finishImageRec(buildEmbeddedAssetRecord(downloaded.buffer, {
                     ...commonMeta, mimeType: downloaded.mimeType || job.mime, url: preferredGeminiRemoteUrl(job) || job.url
-                }), origUrl);
+                }), origUrl), downloaded.winning_host || '', downloaded.gmMode || '');
             } catch (err) {
                 if (isAbortError(err) || (signal && signal.aborted)) return null;
-                return buildFailedAssetRecord({ ...commonMeta, url: job.url || '', error: formatErrorMessage(err) });
+                const errAttempts = Array.isArray(err && err.attempts) ? err.attempts : attempts;
+                let errText = formatErrorMessage(err);
+                if (errAttempts.length && !errText.includes('[')) {
+                    errText += ` [${errAttempts.map((a) => `${a.gmMode} ${a.ms}ms`).join(', ')}]`;
+                }
+                const failRec = buildFailedAssetRecord({ ...commonMeta, url: job.url || '', error: errText });
+                const lastAtt = errAttempts.length ? errAttempts[errAttempts.length - 1] : null;
+                failRec.fetch_ms = Math.max(0, Math.round(performance.now() - tJob0));
+                failRec.winning_host = (err && err.winning_host) || (lastAtt ? lastAtt.host : '') || '';
+                failRec.gm_mode = lastAtt ? lastAtt.gmMode : '';
+                failRec.attempts = errAttempts;
+                return failRec;
             }
         }
 
@@ -3137,22 +3288,28 @@
                 leftLimit: anchor ? anchor.leftLimit : 0,
                 vw, vh
             });
-            if (!layout) {
-                activeHost.style.display = 'none';
-                return;
-            }
+            const applied = layout || {
+                effectiveMode: State.dockMode,
+                left: Math.max(8, vw - EAR_WIDTH - 20),
+                top: Math.max(8, vh - EAR_HEIGHT - 36),
+                width: EAR_WIDTH,
+                height: EAR_HEIGHT,
+                radiusSide: 'circle',
+                panelDir: 'left',
+                panelVdir: 'above'
+            };
             activeHost.style.display = 'block';
-            activeHost.dataset.dockMode = layout.effectiveMode;
-            activeHost.dataset.dockRadius = layout.radiusSide;
-            activeHost.style.left = layout.left + 'px';
-            activeHost.style.top = layout.top + 'px';
+            activeHost.dataset.dockMode = applied.effectiveMode;
+            activeHost.dataset.dockRadius = applied.radiusSide;
+            activeHost.style.left = applied.left + 'px';
+            activeHost.style.top = applied.top + 'px';
             activeHost.style.right = 'auto';
-            activeHost.style.width = layout.width + 'px';
-            activeHost.style.height = layout.height + 'px';
+            activeHost.style.width = applied.width + 'px';
+            activeHost.style.height = applied.height + 'px';
             const panelEl = activeShadowRoot && activeShadowRoot.querySelector('#chat-archive-panel');
             if (panelEl) {
-                panelEl.dataset.dir = layout.panelDir;
-                panelEl.dataset.vdir = layout.panelVdir;
+                panelEl.dataset.dir = applied.panelDir;
+                panelEl.dataset.vdir = applied.panelVdir;
             }
             const nextTargets = anchor ? [document.documentElement, anchor.el, anchor.containerEl].filter(Boolean) : [document.documentElement];
             if (dockResizeObserver && (nextTargets.length !== dockObservedTargets.length || nextTargets.some((t, i) => t !== dockObservedTargets[i]))) {
@@ -3197,13 +3354,13 @@
             wrap.hidden = !show;
         }
 
-        function setPanelStatus(text, isError = false, percent = null) {
+        function setPanelStatus(text, isError = false, percent = null, holdMs = 3500) {
             const root = activeShadowRoot;
             if (!root) return;
             const st = root.querySelector('[data-role="status"]');
             const bar = root.querySelector('[data-role="progress-bar"]');
             lastStatusIsError = Boolean(isError);
-            statusVisibleUntil = Date.now() + 3500;
+            statusVisibleUntil = Date.now() + holdMs;
             if (st) {
                 st.textContent = text;
                 st.classList.toggle('ca-error', Boolean(isError));
@@ -3211,11 +3368,12 @@
             }
             if (bar && Number.isFinite(percent)) bar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
             if (statusHideTimer) clearTimeout(statusHideTimer);
+            const stamp = statusVisibleUntil;
             statusHideTimer = setTimeout(() => {
                 statusHideTimer = null;
-                if (!lastStatusIsError) statusVisibleUntil = 0;
+                if (!lastStatusIsError && statusVisibleUntil === stamp) statusVisibleUntil = 0;
                 updateStatusWrapVisibility();
-            }, 3600);
+            }, holdMs + 100);
             updateStatusWrapVisibility();
         }
 
@@ -3282,11 +3440,14 @@
             const assetCtx = opts.assetCtx || {};
             if (!assetCtx.preferredGmMode && State.preferredGmMode) assetCtx.preferredGmMode = State.preferredGmMode;
             if (!assetCtx.preferGmTextBinary && State.preferGmTextBinary) assetCtx.preferGmTextBinary = true;
+            if (typeof assetCtx.sessionModeVerified !== 'boolean') assetCtx.sessionModeVerified = false;
             const ctrl = opts.ctrl || { signal: null };
             const silentStatus = opts.silentStatus === true;
-            const streamStartMs = Date.now();
+            const streamStartPerf = performance.now();
+            const textMs = Number(opts.textMs) || 0;
             const total = jobs.length;
             let done = 0, okCount = 0, failCount = 0;
+            const perAsset = [];
             let queue = [], flushTimer = null;
             const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
 
@@ -3316,8 +3477,7 @@
                 const qState = { arr: orderedJobs.slice(), idx: 0 };
                 let imageGateResolve = null;
                 const imageGate = new Promise((r) => { imageGateResolve = r; });
-                let firstImageClaimed = Boolean(assetCtx.preferredGmMode);
-                if (firstImageClaimed) imageGateResolve();
+                let firstImageClaimed = false;
 
                 const downloadOneJob = async (job, isImg) => {
                     const getFullSet = () => (activeTwoStage && activeTwoStage.sessionId === sessionId ? activeTwoStage.fullQualityAssetIds : null);
@@ -3333,13 +3493,24 @@
                     if (record.status === 'embedded') okCount += 1;
                     else if (record.status !== 'skipped') failCount += 1;
                     done += 1;
+                    perAsset.push({
+                        assetId: job.assetId,
+                        filename: record.filename || job.filename || '',
+                        isImage: isImg,
+                        status: record.status || '',
+                        size: record.size || 0,
+                        fetch_ms: Number(record.fetch_ms) || 0,
+                        winning_host: record.winning_host || '',
+                        gm_mode: record.gm_mode || '',
+                        attempts: Array.isArray(record.attempts) ? record.attempts : []
+                    });
                     enqueueUpdate(job.assetId, record, isImg);
                     onProgress(done, total);
                 };
 
                 const processJob = async (job) => {
                     const isImg = Boolean(job && (job.isImage || isImageAssetJob(job)));
-                    if (isImg && !assetCtx.preferredGmMode) {
+                    if (isImg && !assetCtx.sessionModeVerified) {
                         if (!firstImageClaimed) {
                             firstImageClaimed = true;
                             try { await downloadOneJob(job, isImg); } finally { imageGateResolve(); }
@@ -3372,27 +3543,37 @@
                 await Promise.all(Array.from({ length: workerCount }, () => runWorkerLoop()));
 
                 flushQueue();
+                const assetsMs = Math.max(0, Math.round(performance.now() - streamStartPerf));
+                const totalMs = Math.max(0, Math.round(textMs + assetsMs));
+                const statsPayload = {
+                    total,
+                    ok: okCount,
+                    failed: failCount,
+                    textMs,
+                    assetsMs,
+                    totalMs,
+                    winningGmMode: assetCtx.preferredGmMode || State.preferredGmMode || '',
+                    perAsset
+                };
                 if (ctrl.signal && ctrl.signal.aborted) {
                     if (!silentStatus) setPanelStatus(`已取消剩余附件下载（正文保留，已同步 ${done}/${total}）`, false, 0);
-                    return { done, okCount, failCount, aborted: true };
+                    return { done, okCount, failCount, total, textMs, assetsMs, totalMs, aborted: true };
                 }
                 sendMsg({
                     type: 'LOOMINARY_ASSETS_DONE',
                     sessionId,
                     stats: {
-                        total,
-                        ok: okCount,
-                        failed: failCount,
+                        ...statsPayload,
                         diag: {
                             winningHost: (assetCtx.winningStrategy && assetCtx.winningStrategy.hostStrategy) || '',
-                            winningGmMode: assetCtx.preferredGmMode || State.preferredGmMode || '',
+                            winningGmMode: statsPayload.winningGmMode,
                             textBinaryFallback: Boolean(State.preferGmTextBinary),
-                            elapsedMs: Date.now() - streamStartMs
+                            elapsedMs: assetsMs
                         }
                     }
                 }, null);
-                if (!silentStatus) setPanelStatus(`全部完成：正文与 ${okCount}/${total} 项附件已同步${failCount ? `（${failCount} 项失败，已保留原链接回退）` : ''}`, false, 100);
-                return { done, okCount, failCount, aborted: false };
+                if (!silentStatus) setPanelStatus(`全部完成：正文与 ${okCount}/${total} 项附件已同步${failCount ? `（${failCount} 项失败，已保留原链接回退）` : ''} · 实测 ${(totalMs / 1000).toFixed(1)} 秒`, false, 100, 15000);
+                return { done, okCount, failCount, total, textMs, assetsMs, totalMs, aborted: false };
             } finally {
                 if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
             }
@@ -3437,9 +3618,29 @@
 
             const ctrl = new AbortController();
             collectAbortCtrl = ctrl;
+            const tSession0 = performance.now();
+            let textMs = 0;
+            let liveMode = 'text';
+            let textStageText = '后台拉取会话文字…';
+            let textStagePct = 2;
+            let liveDone = 0, liveTotal = 0;
+            let streamRes = null;
+            const liveTimer = setInterval(() => {
+                if (ctrl.signal.aborted) return;
+                const sec = ((performance.now() - tSession0) / 1000).toFixed(1);
+                if (liveMode === 'assets') {
+                    setPanelStatus(`后台准备中：图片与附件 ${liveDone}/${liveTotal} · 已用 ${sec} 秒`, false, liveTotal ? Math.round((liveDone / liveTotal) * 100) : 95);
+                } else if (liveMode === 'wait') {
+                    setPanelStatus(`附件已拉取 ${liveDone}/${liveTotal}，等待工作台接收落定… · 已用 ${sec} 秒`, false, 98);
+                } else {
+                    setPanelStatus(`${textStageText} · 已用 ${sec} 秒`, false, textStagePct);
+                }
+            }, 250);
+            const stopLiveTimer = () => clearInterval(liveTimer);
+            ctrl.signal.addEventListener('abort', stopLiveTimer, { once: true });
             setPanelOpen(true);
             syncCollectButtons();
-            setPanelStatus('后台拉取会话文字…', false, 2);
+            setPanelStatus('后台拉取会话文字… · 已用 0.0 秒', false, 2);
 
             let dataApplied = false;
             let renderedDone = false;
@@ -3457,18 +3658,24 @@
             const maybeNotifyReady = () => {
                 if (notified || !renderedDone || !assetsSettled || ctrl.signal.aborted) return;
                 notified = true;
+                stopLiveTimer();
                 if (readyTimeout) { clearTimeout(readyTimeout); readyTimeout = null; }
                 clearLoadRetry();
                 removeLeftSignals();
                 const stayedOnChat = !ps.userLeftTab && document.visibilityState === 'visible' && document.hasFocus();
                 readySessionAction = sessionId;
+                const synced = streamRes ? streamRes.okCount : 0;
+                const totalCnt = streamRes ? streamRes.total : 0;
+                const asMs = streamRes ? streamRes.assetsMs : 0;
+                const totMs = textMs + asMs;
+                const readyMsg = `工作台已就绪：已同步 ${synced}/${totalCnt} 项 · 实测 ${(totMs / 1000).toFixed(1)} 秒（正文 ${(textMs / 1000).toFixed(1)}s + 附件 ${(asMs / 1000).toFixed(1)}s）`;
                 if (stayedOnChat) {
                     ps.activateWorkbench();
-                    setPanelStatus('工作台已就绪（文字与图片已加载）', false, 100);
+                    setPanelStatus(readyMsg, false, 100, 15000);
                 } else {
                     playReadyChimeSound();
                     showReadyTitlePrefix();
-                    setPanelStatus('工作台已就绪（点击「立即查看」前往）', false, 100);
+                    setPanelStatus(readyMsg, false, 100, 15000);
                 }
                 finishBusyState();
             };
@@ -3494,10 +3701,11 @@
                     handleSourceGmControlMessage(activeTwoStage, msg, sendSessionGm);
                 }
             });
-            activeGmSessionStop = () => { stopGm(); clearLoadRetry(); removeLeftSignals(); if (readyTimeout) clearTimeout(readyTimeout); };
+            activeGmSessionStop = () => { stopLiveTimer(); stopGm(); clearLoadRetry(); removeLeftSignals(); if (readyTimeout) clearTimeout(readyTimeout); };
             readyTimeout = setTimeout(() => {
                 if (notified || ctrl.signal.aborted) return;
                 notified = true;
+                stopLiveTimer();
                 clearLoadRetry();
                 removeLeftSignals();
                 readySessionAction = sessionId;
@@ -3510,10 +3718,12 @@
                     const handler = PLATFORM_HANDLERS[State.platform] || PLATFORM_HANDLERS.chatgpt;
                     const { archive, jobs, allJobs, ctx: chatCtx } = await handler.collectText(
                         { assetMode: 'images', signal: ctrl.signal },
-                        (text, pct) => { if (!ctrl.signal.aborted) setPanelStatus(text, false, pct); }
+                        (text, pct) => { if (!ctrl.signal.aborted) { textStageText = text; textStagePct = Number.isFinite(pct) ? pct : textStagePct; } }
                     );
                     if (ctrl.signal.aborted) throw makeAbortError();
+                    textMs = Math.max(0, Math.round(performance.now() - tSession0));
                     const assetCtx = chatCtx || {};
+                    assetCtx.sessionModeVerified = false;
                     activeTwoStage = {
                         sessionId, viewerWin: null, useGmBridge: true, targetOrigin: target.targetOrigin,
                         jobsByAssetId: new Map((allJobs && allJobs.length ? allJobs : jobs).map(j => [j.assetId, j])),
@@ -3534,33 +3744,39 @@
                         gmBridgePost('s2w', sessionId, loadMsg);
                     }, 1600);
 
+                    liveDone = 0;
+                    liveTotal = jobs.length;
                     if (!jobs.length) {
+                        streamRes = { okCount: 0, total: 0, assetsMs: 0 };
                         gmBridgePost('s2w', sessionId, { type: 'CA_ASSETS_FLUSH_MARKER', sessionId, markerId: flushMarkerId });
-                        setPanelStatus('正文已发送，等待工作台首屏渲染…', false, 95);
+                        liveMode = 'wait';
+                        setPanelStatus('正文已发送，等待工作台首屏渲染… · 已用 ' + ((performance.now() - tSession0) / 1000).toFixed(1) + ' 秒', false, 95);
                         return;
                     }
+                    liveMode = 'assets';
                     const res = await streamAssetsToOpener({
                         viewerWin: null, targetOrigin: target.targetOrigin, sessionId, jobs, archive, assetCtx,
-                        ctrl, silentStatus: true,
+                        ctrl, silentStatus: true, textMs, sessionStartMs: tSession0,
                         sendMessage: (msg) => { gmBridgePost('s2w', sessionId, msg); },
                         onProgress: (done, total) => {
-                            if (!ctrl.signal.aborted) {
-                                const pct = total ? Math.round((done / total) * 100) : 100;
-                                setPanelStatus(`后台准备中：图片与附件 ${done}/${total}…`, false, pct);
-                            }
+                            if (!ctrl.signal.aborted) { liveDone = done; liveTotal = total; }
                         }
                     });
+                    streamRes = res;
+                    liveDone = res.done || 0;
                     if (ctrl.signal.aborted || (res && res.aborted)) {
+                        stopLiveTimer();
                         clearTimeout(readyTimeout);
                         if (activeGmSessionStop) { activeGmSessionStop(); activeGmSessionStop = null; }
                         if (activeTwoStage && activeTwoStage.sessionId === sessionId) activeTwoStage = null;
                         setPanelStatus('已取消后台准备', false, 0);
                         return;
                     }
+                    liveMode = 'wait';
                     gmBridgePost('s2w', sessionId, { type: 'CA_ASSETS_FLUSH_MARKER', sessionId, markerId: flushMarkerId });
-                    if (!renderedDone) setPanelStatus(`附件已拉取 ${res.okCount}/${res.total}，等待工作台接收落定…`, false, 98);
                     maybeNotifyReady();
                 } catch (err) {
+                    stopLiveTimer();
                     clearTimeout(readyTimeout);
                     if (activeGmSessionStop) { activeGmSessionStop(); activeGmSessionStop = null; }
                     if (activeTwoStage && activeTwoStage.sessionId === sessionId) activeTwoStage = null;
@@ -3625,7 +3841,8 @@
             const signal = new AbortController().signal;
             let done = 0, ok = 0, failed = 0;
             try {
-                await mapWithConcurrency(items, 4, async (item) => {
+                const batchConcurrency = (s.archive && s.archive.metadata && s.archive.metadata.platform === 'gemini') ? 2 : 4;
+                await mapWithConcurrency(items, batchConcurrency, async (item) => {
                     const job = s.jobsByAssetId.get(item.assetId);
                     let record = null;
                     if (job && !signal?.aborted) {
@@ -3716,19 +3933,29 @@
             const onBlur = () => { directLeftTab = true; };
             document.addEventListener('visibilitychange', onVis);
             window.addEventListener('blur', onBlur);
+            const tSession0 = performance.now();
+            let liveText = '后台拉取会话文字…';
+            let livePct = 1;
+            const liveTimer = setInterval(() => {
+                if (ctrl.signal.aborted) return;
+                setPanelStatus(`${liveText} · 已用 ${((performance.now() - tSession0) / 1000).toFixed(1)} 秒`, false, livePct);
+            }, 250);
+            const stopLiveTimer = () => clearInterval(liveTimer);
+            ctrl.signal.addEventListener('abort', stopLiveTimer, { once: true });
             setPanelOpen(true);
             syncCollectButtons();
-            setPanelStatus('后台拉取会话文字…', false, 1);
+            setPanelStatus('后台拉取会话文字… · 已用 0.0 秒', false, 1);
 
             (async () => {
                 try {
                     const handler = PLATFORM_HANDLERS[State.platform] || PLATFORM_HANDLERS.chatgpt;
                     const { archive, jobs, allJobs, ctx: chatCtx } = await handler.collectText(
                         { assetMode: cfg.assetMode, signal: ctrl.signal },
-                        (text, pct) => { if (!ctrl.signal.aborted) setPanelStatus(text, false, Math.min(45, pct || 0)); }
+                        (text, pct) => { if (!ctrl.signal.aborted) { liveText = text; livePct = Math.min(45, pct || 0); } }
                     );
                     if (ctrl.signal.aborted) throw makeAbortError();
                     const assetCtx = chatCtx || {};
+                    assetCtx.sessionModeVerified = false;
 
                     let targetJobs = jobs || [];
                     if (kind === 'md-text') targetJobs = (allJobs || []).filter((j) => isAutoFetchTextJob(j));
@@ -3743,7 +3970,8 @@
                         if (rec) archive.assets[job.assetId] = rec;
                         done += 1;
                         if (!ctrl.signal.aborted) {
-                            setPanelStatus(`${cfg.label}：${done}/${total}…`, false, total ? Math.round(45 + (done / total) * 50) : 95);
+                            liveText = `${cfg.label}：${done}/${total}`;
+                            livePct = total ? Math.round(45 + (done / total) * 50) : 95;
                         }
                     }, ctrl.signal);
                     if (ctrl.signal.aborted) throw makeAbortError();
@@ -3753,11 +3981,10 @@
                     if (kind === 'json') {
                         const filename = makeDefaultFilename(archive);
                         Utils.downloadJSON(JSON.stringify(archive), filename);
-                        const recs = Object.values(archive.assets || {});
-                        const embeddedCount = recs.filter((r) => r && r.status === 'embedded').length;
-                        const skippedCount = recs.filter((r) => r && r.status === 'skipped').length;
-                        setPanelStatus(`已下载 ${filename}（内嵌 ${embeddedCount} 项${skippedCount ? ` · 跳过 ${skippedCount} 项` : ''}）`, false, 100);
+                        stopLiveTimer();
+                        setPanelStatus(`已下载 ${filename}（实测 ${((performance.now() - tSession0) / 1000).toFixed(1)} 秒）`, false, 100, 15000);
                     } else if (kind === 'zip') {
+                        liveText = '正在打包全量 ZIP';
                         const { AdaptersMod, MarkdownBuilder, JSZipCtor } = getDirectExportModules();
                         if (!JSZipCtor) throw new Error('JSZip 未加载，无法打包 ZIP');
                         const parsed = AdaptersMod.parseArchive(archive);
@@ -3774,7 +4001,8 @@
                         }
                         const bytes = await zip.generateAsync({ type: 'uint8array' });
                         Utils.downloadBlob(new Blob([bytes], { type: 'application/zip' }), `${baseName}.zip`);
-                        setPanelStatus(`已下载全量 ZIP（内嵌 ${(plan.attachmentFiles || []).length} 项文件${plan.attachmentMissingCount ? ` · ${plan.attachmentMissingCount} 项外链回退` : ''}）`, false, 100);
+                        stopLiveTimer();
+                        setPanelStatus(`已下载 ${baseName}.zip（实测 ${((performance.now() - tSession0) / 1000).toFixed(1)} 秒）`, false, 100, 15000);
                     } else {
                         const { AdaptersMod, MarkdownBuilder } = getDirectExportModules();
                         const parsed = AdaptersMod.parseArchive(archive);
@@ -3783,13 +4011,16 @@
                         const imageMode = kind === 'md-text' ? 'link' : 'inline-data';
                         const plan = MarkdownBuilder.buildMarkdown(conv, { imageMode, includeTextAttachments: true, citationMode: 'links' });
                         Utils.downloadBlob(new Blob([plan.markdown], { type: 'text/markdown;charset=utf-8' }), `${baseName}.md`);
-                        setPanelStatus(`已下载 ${imageMode === 'link' ? '纯文本' : '带图'} Markdown（${plan.stats.floors} 楼${kind === 'md-text' ? '，0 图片请求' : ''}）`, false, 100);
+                        stopLiveTimer();
+                        setPanelStatus(`已下载 ${baseName}.md（实测 ${((performance.now() - tSession0) / 1000).toFixed(1)} 秒）`, false, 100, 15000);
                     }
                     if (directLeftTab || document.visibilityState !== 'visible' || !document.hasFocus()) playReadyChimeSound();
                 } catch (err) {
+                    stopLiveTimer();
                     if (isAbortError(err) || ctrl.signal.aborted) setPanelStatus('已取消下载', false, 0);
                     else setPanelStatus(formatErrorMessage(err), true, 0);
                 } finally {
+                    stopLiveTimer();
                     document.removeEventListener('visibilitychange', onVis);
                     window.removeEventListener('blur', onBlur);
                     if (collectAbortCtrl === ctrl) collectAbortCtrl = null;
@@ -4036,6 +4267,13 @@
 
             refreshDockPosition();
             scheduleDockPosition();
+            for (const ms of [60, 180, 450, 1000, 2200, 4000]) {
+                setTimeout(() => scheduleDockPosition(), ms);
+            }
+            if (!State.dockLoadBound) {
+                State.dockLoadBound = true;
+                window.addEventListener('load', scheduleDockPosition, { once: true });
+            }
             State.panelInjected = true;
             return true;
         }

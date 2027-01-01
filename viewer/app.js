@@ -4947,24 +4947,85 @@
 
     let assetDoneHideTimer = null;
     let lastAssetProgress = null;
+    let streamSyncTimer = null;
+    let streamSyncStartMs = 0;
+    let streamSyncSessionId = '';
+    let streamSyncTotal = 0;
+    let lastAssetSyncDoneMsg = null;
+
+    function stopStreamSyncTimer() {
+        if (streamSyncTimer) { clearInterval(streamSyncTimer); streamSyncTimer = null; }
+        streamSyncSessionId = '';
+    }
+
+    function startStreamSyncTimer(sessionId, assetTotal) {
+        if (streamSyncTimer && streamSyncSessionId === (sessionId || '')) {
+            if (Number(assetTotal) > 0) streamSyncTotal = Number(assetTotal);
+            return;
+        }
+        stopStreamSyncTimer();
+        lastAssetSyncDoneMsg = null;
+        if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
+        streamSyncSessionId = sessionId || '';
+        streamSyncTotal = Number(assetTotal) || 0;
+        streamSyncStartMs = performance.now();
+        if (typeof window !== 'undefined') window.__caLastSyncReport = null;
+        streamSyncTimer = setInterval(() => updateAssetSyncStatus(), 250);
+        updateAssetSyncStatus();
+    }
 
     function updateAssetSyncStatus(doneMsg) {
         const el = $('asset-sync-status');
         if (!el) return;
+        el.style.cursor = 'pointer';
         if (state.activeBatchStatus) {
+            lastAssetSyncDoneMsg = null;
             if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
             el.textContent = state.activeBatchStatus.text;
             el.hidden = false;
             return;
         }
         if (doneMsg) {
-            const failed = doneMsg.stats && doneMsg.stats.failed ? doneMsg.stats.failed : 0;
-            const ok = doneMsg.stats && doneMsg.stats.ok !== undefined ? doneMsg.stats.ok : 0;
-            el.textContent = failed ? `附件同步完成：已内嵌 ${ok} · 未内嵌 ${failed}` : '附件已同步完成';
-            el.hidden = false;
+            const st = doneMsg.stats || {};
+            const failed = Number(st.failed) || 0;
+            const ok = Number(st.ok) || 0;
+            const total = Number(st.total) || (ok + failed);
+            const totalMs = Number.isFinite(Number(st.totalMs)) ? Number(st.totalMs) : (Number(st.assetsMs) || 0);
+            const secText = (totalMs / 1000).toFixed(2);
+            lastAssetSyncDoneMsg = doneMsg;
             lastAssetProgress = null;
-            if (assetDoneHideTimer) clearTimeout(assetDoneHideTimer);
-            assetDoneHideTimer = setTimeout(() => { assetDoneHideTimer = null; el.hidden = true; }, 6000);
+            el.hidden = false;
+            el.title = '点击复制实测耗时明细';
+            if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
+            if (failed) {
+                el.textContent = `附件同步：成功 ${ok} / 失败 ${failed} · 实测 ${secText} 秒（点击复制明细）`;
+            } else {
+                el.textContent = `附件已同步 ${ok}/${total} · 实测 ${secText} 秒（点击复制明细）`;
+                assetDoneHideTimer = setTimeout(() => {
+                    assetDoneHideTimer = null;
+                    el.hidden = true;
+                    lastAssetSyncDoneMsg = null;
+                }, 15000);
+            }
+            return;
+        }
+        if (streamSyncTimer) {
+            if (assetDoneHideTimer) { clearTimeout(assetDoneHideTimer); assetDoneHideTimer = null; }
+            const conv = currentConv();
+            const pending = countPendingAssets(conv);
+            const total = (lastAssetProgress && lastAssetProgress.total) || streamSyncTotal || 0;
+            const done = (lastAssetProgress && typeof lastAssetProgress.done === 'number')
+                ? lastAssetProgress.done
+                : (total ? Math.max(0, total - pending) : 0);
+            const sec = ((performance.now() - streamSyncStartMs) / 1000).toFixed(1);
+            el.textContent = total
+                ? `附件后台下载 ${done}/${total} · 已用 ${sec} 秒`
+                : `附件后台下载中 · 已用 ${sec} 秒`;
+            el.hidden = false;
+            return;
+        }
+        if (lastAssetSyncDoneMsg) {
+            updateAssetSyncStatus(lastAssetSyncDoneMsg);
             return;
         }
         const conv = currentConv();
@@ -5002,10 +5063,12 @@
         if (!list.length) return false;
         if (msg.progress) lastAssetProgress = msg.progress;
         const upgradedIds = [];
+        const retryResults = [];
         for (const item of list) {
             const assetId = item && item.assetId;
             const record = item && item.record;
             if (!assetId || !record || typeof record !== 'object') continue;
+            if (msg.retry) retryResults.push({ assetId, record });
             ensureRecordBlob(record);
             state.retryingAssetIds.delete(assetId);
             clearRetryWatchdog(assetId);
@@ -5039,6 +5102,13 @@
                 const u = r ? getEmbeddedImageSrc(r, r.mime_type) : '';
                 if (u) refreshLightboxAfterFullRes(aid, u);
             }
+        }
+        for (const { assetId, record } of retryResults) {
+            const okRetry = record.status === 'embedded';
+            const msText = Number.isFinite(Number(record.fetch_ms)) ? `实测 ${Math.round(Number(record.fetch_ms))} ms` : '未返回耗时';
+            showToast(okRetry
+                ? `重试成功：${record.filename || assetId} 已内嵌（${msText}）`
+                : `重试失败：${record.filename || assetId}（${msText}）`);
         }
         if (streamAssetSessionActive) scheduleStreamAssetFlush(currentConv());
         else if (typeof scheduleLibrarySync === 'function' && currentConv()) scheduleLibrarySync(currentConv(), 1200);
@@ -6085,6 +6155,13 @@
         onClick('btn-download-md-images', () => { downloadMarkdown(true); });
         onClick('btn-download-zip', () => { downloadExportZip(); });
         onClick('btn-download-json', () => { downloadCurrentJson(); });
+        const assetSyncStatusEl = onClick('asset-sync-status', () => {
+            if (!window.__caLastSyncReport) return;
+            copyText(JSON.stringify(window.__caLastSyncReport, null, 2)).then((ok) => {
+                showToast(ok ? '已复制实测耗时明细到剪贴板' : '复制失败，请检查剪贴板权限');
+            });
+        });
+        if (assetSyncStatusEl) assetSyncStatusEl.style.cursor = 'pointer';
         onClick('btn-download-menu', (e) => {
             e.stopPropagation();
             const menu = $('download-menu');
@@ -6621,7 +6698,10 @@
                 streamAssetDirtyConv = null;
                 if (streamAssetIdleTimer) { clearTimeout(streamAssetIdleTimer); streamAssetIdleTimer = null; }
                 if (content !== undefined && content !== null) {
+                    if (deferred) startStreamSyncTimer(sessionId, payload.assetTotal);
+                    else { stopStreamSyncTimer(); lastAssetSyncDoneMsg = null; }
                     const ok = loadArchiveData(content, payload.filename || '', sessionId);
+                    if (!ok) stopStreamSyncTimer();
                     if (ok && msg.viaBridge) state.sessionBridgeConnected = true;
                     if (ok && streamAssetSessionActive) streamAssetDirtyConv = currentConv();
                     else if (ok) upsertConversationsBackground(currentConv() ? [currentConv()] : []);
@@ -6647,9 +6727,12 @@
             } else if (msg.type === 'LOOMINARY_ASSETS_DONE') {
                 console.info('[ChatArchive] ASSETS_DONE', msg.stats);
                 if (state.activeSessionId && msg.sessionId === state.activeSessionId) {
+                    stopStreamSyncTimer();
+                    window.__caLastSyncReport = msg.stats || null;
+                    try { if (typeof console.table === 'function') console.table((msg.stats && msg.stats.perAsset) || []); } catch (_) {}
                     lastAssetProgress = null;
                     updateAssetSyncStatus(msg);
-                                finishStreamAssetSession();
+                    finishStreamAssetSession();
                 }
             }
         });
