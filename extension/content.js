@@ -1241,8 +1241,9 @@
     }
 
     function isGenericGeminiTitle(text) {
-        const t = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        return !t || t === 'gemini' || t === 'google gemini' || t === 'gemini chat';
+        const t = String(text || '').replace(/\s+/g, ' ').trim().replace(/\s*[-–|]\s*(?:Google\s+)?Gemini\s*$/i, '').trim().toLowerCase();
+        if (!t) return true;
+        return /^(?:gemini|google\s+gemini|gemini\s+(?:chat|conversation)|(?:chat|conversation)\s+with\s+gemini|new\s+(?:chat|conversation)|untitled(?:\s+(?:chat|conversation))?|(?:(?:与|和)\s*gemini\s*(?:对话|聊天)|gemini\s*(?:对话|聊天)|(?:新|新建)\s*(?:对话|聊天)|新的(?:对话|聊天)|未命名(?:对话|聊天)|对话|聊天))$/.test(t);
     }
 
     // Pure title picker: current-conversation link -> non-sidebar title -> cleaned doc title -> first prompt 30 chars.
