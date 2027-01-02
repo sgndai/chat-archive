@@ -12,7 +12,6 @@
 
     const LS_KEYS = {
         dockMode: 'chatArchive.dockMode.v1',
-        viewerUrl: 'chatArchive.viewerUrl',
         workspaceId: 'chatArchive.workspaceId'
     };
 
@@ -1672,7 +1671,6 @@
             isPanelPinned: false,
             panelInjected: false,
             dockMode: DOCK_MODES.includes(savedDockMode) ? savedDockMode : 'composer-right',
-            viewerUrl: gmGetPref(LS_KEYS.viewerUrl, DEFAULT_VIEWER_URL),
             workspaceId: localStorage.getItem(LS_KEYS.workspaceId) || '',
             preferredGmMode: 'ext-sw-fetch',
             preferGmTextBinary: false,
@@ -2689,7 +2687,7 @@
             .ca-details { margin-top: 0; border-top: 0; padding-top: 0; }
             .ca-details summary { display: none; }
             .ca-details[open] { margin-top: 6px; border-top: 1px solid var(--ca-border); padding-top: 6px; }
-            .ca-dock-seg { display: flex; gap: 3px; padding: 2px; border: 1px solid var(--ca-border); border-radius: 6px; background: var(--ca-sub-bg); margin-bottom: 6px; }
+            .ca-dock-seg { display: flex; gap: 3px; padding: 2px; border: 1px solid var(--ca-border); border-radius: 6px; background: var(--ca-sub-bg); margin-top: 0; margin-bottom: 6px; }
             .ca-dock-seg button { flex: 1; height: 22px; border: none; border-radius: 4px; background: transparent; color: var(--ca-muted); font-size: 11px; font-weight: 500; cursor: pointer; padding: 0; white-space: nowrap; }
             .ca-dock-seg button.active { background: var(--ca-panel); color: var(--ca-text); font-weight: 500; box-shadow: 0 1px 2px rgba(0,0,0,0.12); }
             .ca-field-block { border-top: 1px solid var(--ca-border); padding-top: 4px; margin-top: 4px; }
@@ -3520,9 +3518,7 @@
                 </div>
                 <details class="ca-details" data-role="advanced-details">
                     <summary>设置</summary>
-                    <label class="ca-label" style="margin-top:0">工作台地址（本地扩展内置）</label>
-                    <input type="text" class="ca-input" data-role="viewer-url" readonly placeholder="chrome-extension://…/viewer/index.html" spellcheck="false" aria-label="工作台 URL">
-                    <div class="ca-dock-seg" role="group" aria-label="停靠位置" style="margin-top:6px">
+                    <div class="ca-dock-seg" role="group" aria-label="停靠位置" style="margin-top:0">
                         <button type="button" data-dock-value="composer-right">输入框右</button>
                         <button type="button" data-dock-value="composer-left">输入框左</button>
                     </div>
@@ -3594,17 +3590,6 @@
                 State.workspaceId = wsIdInput.value.trim();
                 localStorage.setItem(LS_KEYS.workspaceId, State.workspaceId);
             });
-
-            const urlInput = q('[data-role="viewer-url"]');
-            urlInput.value = State.viewerUrl;
-            const persistViewerUrl = () => {
-                const v = urlInput.value.trim() || DEFAULT_VIEWER_URL;
-                State.viewerUrl = v;
-                urlInput.value = v;
-                gmSetPref(LS_KEYS.viewerUrl, v);
-            };
-            urlInput.addEventListener('change', persistViewerUrl);
-            urlInput.addEventListener('blur', persistViewerUrl);
 
             syncCollectButtons();
             const activateReadyWorkbench = (e) => {

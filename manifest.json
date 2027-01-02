@@ -1,8 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Chat Archive",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "将 ChatGPT 与 Gemini 对话后台静默同步到本地工作台，支持聊天页直下纯文本/带图 Markdown、全量 ZIP 与 JSON 归档。",
+  "icons": {
+    "16": "extension/icons/icon16.png",
+    "48": "extension/icons/icon48.png",
+    "128": "extension/icons/icon128.png"
+  },
   "permissions": [
     "storage",
     "unlimitedStorage",
@@ -30,13 +35,18 @@
     "https://*.oaiusercontent.com/*",
     "https://*.oaistatic.com/*",
     "https://*.usercontent.goog/*",
-    "http://127.0.0.1:8000/*"
+    "http://127.0.0.1:8000/*",
+    "http://127.0.0.1:8001/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Chat Archive 总库"
+    "default_title": "Chat Archive 总库",
+    "default_icon": {
+      "16": "extension/icons/icon16.png",
+      "48": "extension/icons/icon48.png"
+    }
   },
   "content_scripts": [
     {
