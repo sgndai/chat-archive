@@ -607,7 +607,7 @@
         }
         const q = state.searchQuery.trim().toLowerCase();
         if (!q) return { base, filtered: marked };
-        const filtered = marked.filter((n) => summaryOf(conv, n).toLowerCase().includes(q) || roleLabel(n).toLowerCase().includes(q));
+        const filtered = marked.filter((n) => summaryOf(conv, n).toLowerCase().includes(q) || roleLabel(n, conv).toLowerCase().includes(q) || String(n.modelSlug || conv.modelSlug || '').toLowerCase().includes(q));
         return { base, filtered };
     }
 
@@ -634,6 +634,23 @@
         if (row) scrollLeftRowToCenter(row);
     }
 
+    function prefersReducedMotion() {
+        try { return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) { return false; }
+    }
+
+    const bodyEntranceAnimMap = new WeakMap();
+    function animateDetailBodyEntrance(pane) {
+        if (!pane || prefersReducedMotion()) return;
+        const body = pane.querySelector('.detail-card .detail-body');
+        if (!body || typeof body.animate !== 'function') return;
+        const prev = bodyEntranceAnimMap.get(pane);
+        if (prev) { try { prev.cancel(); } catch (_) {} }
+        bodyEntranceAnimMap.set(pane, body.animate([
+            { opacity: 0, transform: 'translateY(4px)' },
+            { opacity: 1, transform: 'translateY(0)' }
+        ], { duration: 130, easing: 'cubic-bezier(.22, 1, .36, 1)' }));
+    }
+
     function selectNode(nodeId, opts = {}) {
         const changed = state.selectedNodeId !== nodeId;
         state.selectedNodeId = nodeId;
@@ -644,6 +661,7 @@
             if (changed) {
                 const pane = $('reading-pane');
                 if (pane) pane.scrollTop = 0;
+                animateDetailBodyEntrance(pane);
             }
         } else {
             updateStreamSelection(opts.scrollRight !== false);
@@ -1092,6 +1110,7 @@
         listEl.textContent = '';
         const conv = currentConv();
         if (!conv) {
+            if ($('filter-active-row')) $('filter-active-row').hidden = true;
             const hint = document.createElement('div');
             hint.className = 'empty-list-hint';
             hint.textContent = '尚未加载归档。\n点击右上角「打开 .json」或拖入文件。';
@@ -1125,6 +1144,16 @@
         else listEl.scrollTop = prevScroll;
         highlightLeftSelection();
         updateCheckedSummary();
+        const filterRow = $('filter-active-row');
+        if (filterRow) {
+            const mf = getConvUi(conv).markFilter || 'all';
+            const active = Boolean(state.searchQuery.trim()) || mf !== 'all';
+            filterRow.hidden = !active;
+            if (active) {
+                const txt = $('filter-active-text');
+                if (txt) txt.textContent = `筛选出 ${filtered.length} / ${getBaseLeftItems(conv).length} 条`;
+            }
+        }
     }
 
     function buildCompactRow(conv, node, seq) {
@@ -2095,34 +2124,113 @@
             .map((x) => x.id);
     }
 
+    const expandedProcessNodeKeys = new Set();
+    const PROCESS_CHEVRON_SVG = '<svg class="process-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.5L7.7 6l-3.5 3.5"/></svg>';
+
     function buildNodeProcessToggle(conv, node) {
         const ids = getNodeDrawerIds(conv, node);
         if (!ids.length) return null;
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'process-toggle-btn';
+        btn.title = '展开 / 收起思考与工具（含归并的过渡短句与工具步骤）';
         btn.setAttribute('aria-expanded', 'false');
+        btn.innerHTML = PROCESS_CHEVRON_SVG;
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'process-toggle-label';
+        labelSpan.textContent = `思考与工具 · ${ids.length} 步`;
+        btn.appendChild(labelSpan);
+
         const drawer = document.createElement('div');
         drawer.className = 'process-drawer';
         drawer.hidden = true;
+        const scrollWrap = document.createElement('div');
+        scrollWrap.className = 'process-drawer-scroll';
+        drawer.appendChild(scrollWrap);
+
+        const drawerKey = `${conv.id || conv.conversationId || conv.title || ''}|${node.id}`;
         let loaded = false;
-        const syncLabel = () => {
-            const open = btn.getAttribute('aria-expanded') === 'true';
-            btn.textContent = `${open ? '▾' : '▸'} 思考与工具 · ${ids.length} 步`;
-            btn.classList.toggle('active', open);
+        let runningAnim = null;
+        let animToken = 0;
+
+        const ensureLoaded = () => {
+            if (!loaded) {
+                loaded = true;
+                scrollWrap.appendChild(buildProcessStepsList(conv, ids));
+            }
         };
+        const syncBtn = (open) => {
+            btn.setAttribute('aria-expanded', String(open));
+            btn.classList.toggle('active', open);
+            labelSpan.textContent = `思考与工具 · ${ids.length} 步`;
+        };
+        const clearInlineSize = () => {
+            drawer.style.height = '';
+            drawer.style.opacity = '';
+        };
+        const setOpenInstant = () => {
+            animToken++;
+            if (runningAnim) { try { runningAnim.cancel(); } catch (_) {} runningAnim = null; }
+            ensureLoaded();
+            clearInlineSize();
+            drawer.hidden = false;
+            syncBtn(true);
+            expandedProcessNodeKeys.add(drawerKey);
+        };
+        const openDrawer = (animate) => {
+            if (!drawer.hidden && btn.getAttribute('aria-expanded') === 'true' && !runningAnim) return;
+            const tok = ++animToken;
+            const startH = drawer.hidden ? 0 : drawer.getBoundingClientRect().height;
+            if (runningAnim) { try { runningAnim.cancel(); } catch (_) {} runningAnim = null; }
+            ensureLoaded();
+            clearInlineSize();
+            drawer.hidden = false;
+            syncBtn(true);
+            expandedProcessNodeKeys.add(drawerKey);
+            const targetH = drawer.getBoundingClientRect().height;
+            if (!animate || prefersReducedMotion() || typeof drawer.animate !== 'function' || targetH <= 0) return;
+            const startOpacity = startH > 0 ? Math.min(1, startH / targetH) : 0;
+            const anim = drawer.animate([
+                { height: `${startH}px`, opacity: startOpacity },
+                { height: `${targetH}px`, opacity: 1 }
+            ], { duration: 180, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+            runningAnim = anim;
+            anim.onfinish = () => { if (tok === animToken) { runningAnim = null; clearInlineSize(); } };
+            anim.oncancel = () => { if (tok === animToken) clearInlineSize(); };
+        };
+        const closeDrawer = (animate) => {
+            if (drawer.hidden) return;
+            const tok = ++animToken;
+            syncBtn(false);
+            expandedProcessNodeKeys.delete(drawerKey);
+            const curH = drawer.getBoundingClientRect().height;
+            if (runningAnim) { try { runningAnim.cancel(); } catch (_) {} runningAnim = null; }
+            clearInlineSize();
+            if (!animate || prefersReducedMotion() || typeof drawer.animate !== 'function' || curH <= 0) {
+                drawer.hidden = true;
+                return;
+            }
+            drawer.style.height = `${curH}px`;
+            const anim = drawer.animate([
+                { height: `${curH}px`, opacity: 1 },
+                { height: '0px', opacity: 0 }
+            ], { duration: 160, easing: 'cubic-bezier(.4, 0, .2, 1)' });
+            runningAnim = anim;
+            anim.onfinish = () => {
+                if (tok !== animToken) return;
+                runningAnim = null;
+                clearInlineSize();
+                drawer.hidden = true;
+            };
+        };
+
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
-            const nextOpen = drawer.hidden;
-            drawer.hidden = !nextOpen;
-            if (nextOpen && !loaded) {
-                loaded = true;
-                drawer.appendChild(buildProcessStepsList(conv, ids));
-            }
-            btn.setAttribute('aria-expanded', String(nextOpen));
-            syncLabel();
+            if (btn.getAttribute('aria-expanded') === 'true') closeDrawer(true);
+            else openDrawer(true);
         });
-        syncLabel();
+
+        if (expandedProcessNodeKeys.has(drawerKey)) setOpenInstant();
         return { btn, drawer };
     }
 
@@ -6511,6 +6619,20 @@
             renderLeftList({ keepListScroll: true });
         });
 
+        onClick('btn-clear-filters', () => {
+            const conv = currentConv();
+            state.searchQuery = '';
+            const input = $('msg-search');
+            if (input) input.value = '';
+            if (conv) {
+                const ui = getConvUi(conv);
+                ui.markFilter = 'all';
+                lsSet(LS_KEYS.markFilter, 'all');
+                renderLeftHeader(conv);
+                renderLeftList({ keepListScroll: true });
+            }
+        });
+
         onClick('btn-jump-first', () => {
             const conv = currentConv();
             if (!conv) return;
@@ -6910,6 +7032,11 @@
         init() {
             if (state.inited) return App;
             state.inited = true;
+            const appScript = typeof document !== 'undefined' ? document.querySelector('script[src*="app.js"]') : null;
+            const vMatch = appScript && appScript.src ? appScript.src.match(/[?&]v=([^&#]+)/) : null;
+            const buildLabel = vMatch ? decodeURIComponent(vMatch[1]) : 'local';
+            if ($('topbar-build-tag')) $('topbar-build-tag').textContent = `构建 ${buildLabel}`;
+            if ($('build-version-tag')) $('build-version-tag').textContent = `构建版本 ${buildLabel}`;
             wireEvents();
             renderAll();
             showWorkbenchView();

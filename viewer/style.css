@@ -223,7 +223,9 @@ button { cursor: pointer; }
     width: 22px; height: 22px; padding: 0; flex-shrink: 0;
     border-radius: 5px; border: 1px solid transparent;
     background: transparent; color: var(--text-muted);
+    transition: transform .12s ease, background-color .15s ease, border-color .15s ease, color .15s ease;
 }
+.mark-btn:active { transform: scale(.92); }
 .mark-btn:hover { background: var(--bg-card-hover); color: var(--text-main); }
 .mark-btn svg { display: block; }
 .mark-btn-lg { width: 28px; height: 28px; border-color: var(--border); background: var(--bg-card); border-radius: 6px; }
@@ -306,6 +308,7 @@ button { cursor: pointer; }
     cursor: pointer; user-select: none;
     border-left: 2px solid transparent;
     white-space: nowrap; overflow: hidden;
+    transition: background-color .15s ease, border-left-color .15s ease;
 }
 .msg-row-compact:hover { background: var(--bg-card-hover); }
 .msg-row-compact.selected { background: var(--bg-selected); border-left-color: var(--accent); }
@@ -413,6 +416,7 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; width: 14
     padding: 9px 11px 8px; margin-bottom: 6px;
     border-radius: 8px; border: 1px solid var(--border);
     background: var(--bg-card); cursor: pointer;
+    transition: background-color .15s ease, border-color .15s ease;
 }
 .msg-card-comfortable:hover { background: var(--bg-card-hover); }
 .msg-card-comfortable.selected { border-color: var(--accent); background: var(--bg-selected); }
@@ -481,11 +485,15 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; width: 14
     flex-shrink: 0; white-space: nowrap; height: 24px; padding: 0 10px;
     border-radius: 999px; border: 1px solid var(--border); background: var(--bg-card);
     color: var(--text-muted); font-size: 11.5px; line-height: 1;
-    display: inline-flex; align-items: center; justify-content: center;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    transition: background-color .16s ease, border-color .16s ease, color .16s ease;
 }
 .process-toggle-btn:hover { color: var(--text-main); border-color: var(--border-strong); background: var(--bg-card-hover); }
 .process-toggle-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
-.process-drawer { border-bottom: 1px solid var(--border); background: var(--bg-card); padding: 12px 22px; }
+.process-chevron { display: block; width: 11px; height: 11px; flex-shrink: 0; transition: transform .18s cubic-bezier(.22, 1, .36, 1); }
+.process-toggle-btn.active .process-chevron { transform: rotate(90deg); }
+.process-drawer { border-bottom: 1px solid var(--border); background: var(--bg-card); padding: 0; overflow: hidden; }
+.process-drawer-scroll { padding: 12px 22px; max-height: min(42vh, 420px); overflow-y: auto; box-sizing: border-box; }
 .process-drawer .process-list { gap: 10px; }
 .scheduled-task-badge { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-header-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex-shrink: 0; }
@@ -792,6 +800,30 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; width: 14
 }
 @media (prefers-reduced-motion: reduce) {
     .anchor-pulse { animation: none; }
+    .process-chevron, .process-toggle-btn, .mark-btn, .msg-row-compact, .msg-card-comfortable { transition: none !important; }
+}
+
+.topbar-build-tag {
+    margin-left: auto; margin-right: 10px; flex-shrink: 0;
+    font-size: 10.5px; line-height: 1.6; color: var(--text-muted);
+    font-variant-numeric: tabular-nums; opacity: .78; cursor: default;
+    user-select: all; white-space: nowrap;
+}
+.filter-active-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 0; padding-top: 6px; border-top: 1px dashed var(--border);
+    font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums;
+}
+.export-dialog-footer {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 9px 20px; border-top: 1px solid var(--border); flex-shrink: 0;
+    background: var(--bg-card); font-size: 11.5px; color: var(--text-muted);
+}
+.build-version-tag {
+    font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 11.5px;
+    color: var(--accent-text); background: var(--accent-soft);
+    padding: 2px 8px; border-radius: 999px; font-variant-numeric: tabular-nums;
+    user-select: all; white-space: nowrap;
 }
 
 /* ----- Round-6: export dedup, naming settings, lightbox & name confirm ----- */
