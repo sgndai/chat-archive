@@ -39,6 +39,30 @@
         return merged;
     }
 
+    function isCommentaryNode(node) {
+        return Boolean(node && (node.kind === 'commentary' || node.isCommentary));
+    }
+
+    const foldedCommentarySetCache = new WeakMap();
+    function getFoldedCommentaryIdSet(conv) {
+        if (!conv || typeof conv !== 'object' || !conv.nodesById) return new Set();
+        if (foldedCommentarySetCache.has(conv)) return foldedCommentarySetCache.get(conv);
+        const set = new Set();
+        for (const n of conv.nodesById.values()) {
+            if (Array.isArray(n.precedingCommentaryIds)) {
+                for (const id of n.precedingCommentaryIds) set.add(id);
+            }
+        }
+        foldedCommentarySetCache.set(conv, set);
+        return set;
+    }
+
+    function isFoldedCommentary(conv, node, mode) {
+        if (!isCommentaryNode(node)) return false;
+        if (mode !== 'omit' && mode !== 'merge') return false;
+        return getFoldedCommentaryIdSet(conv).has(node.id);
+    }
+
     // Single source of truth for left-row checkbox state (shared by UI & builder).
     function isNodeChecked(node, options) {
         const opts = normalizeOptions(options);
@@ -46,7 +70,7 @@
         if (overrides && Object.prototype.hasOwnProperty.call(overrides, node.id) && typeof overrides[node.id] === 'boolean') {
             return overrides[node.id];
         }
-        if (node.kind === 'commentary' && opts.commentaryMode === 'omit') return false;
+        if (isCommentaryNode(node) && opts.commentaryMode === 'omit') return false;
         return opts.defaultChecked !== false;
     }
 
@@ -96,7 +120,8 @@
         let orderedIds;
         if (opts.scope === 'all') orderedIds = dfsVisibleOrder(conv);
         else orderedIds = getActivePathIds(conv, opts.branchSelection || {});
-        let nodes = orderedIds.map((id) => conv.nodesById.get(id)).filter(isExportableMessageNode);
+        let nodes = orderedIds.map((id) => conv.nodesById.get(id)).filter(isExportableMessageNode)
+            .filter((n) => !isFoldedCommentary(conv, n, opts.commentaryMode));
 
         if (opts.selectedNodeIds) {
             const set = opts.selectedNodeIds instanceof Set ? opts.selectedNodeIds : new Set(opts.selectedNodeIds);
@@ -713,6 +738,33 @@
         return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     }
 
+    function formatDurationZh(ms) {
+        const sec = Math.max(1, Math.round(ms / 1000));
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        const p = (n) => String(n).padStart(2, '0');
+        if (h > 0) return `${h}小时${p(m)}分${p(s)}秒`;
+        if (m > 0) return s ? `${m}分${p(s)}秒` : `${m}分`;
+        return `${s}秒`;
+    }
+
+    function formatExportTiming(item) {
+        const isUser = item.role === 'User';
+        const sMs = item.sentAt ? Date.parse(item.sentAt) : NaN;
+        const cMs = item.completedAt ? Date.parse(item.completedAt) : NaN;
+        if (!isUser && Number.isFinite(sMs) && Number.isFinite(cMs) && cMs - sMs >= 1000) {
+            const sd = new Date(sMs), cd = new Date(cMs);
+            const p = (n) => String(n).padStart(2, '0');
+            const sameDay = sd.getFullYear() === cd.getFullYear() && sd.getMonth() === cd.getMonth() && sd.getDate() === cd.getDate();
+            const endText = sameDay
+                ? `${p(cd.getHours())}:${p(cd.getMinutes())}:${p(cd.getSeconds())}`
+                : `${p(cd.getMonth() + 1)}-${p(cd.getDate())} ${p(cd.getHours())}:${p(cd.getMinutes())}:${p(cd.getSeconds())}`;
+            return `${formatExportTime(new Date(sMs).toISOString())} → ${endText} · 耗时 ${formatDurationZh(cMs - sMs)}`;
+        }
+        return formatExportTime(item.timestamp || item.sentAt || item.completedAt);
+    }
+
     function buildMarkdown(conversation, options) {
         const opts = normalizeOptions(options);
         const candidates = getCandidateMessageNodes(conversation, opts);
@@ -728,10 +780,26 @@
             const itemPaths = new Set();
             const rendered = renderNodeBody(conversation, node, opts, attPlan.pathByBlock, (p) => itemPaths.add(p), inlineSink);
             const hlList = Array.isArray(conversation.highlights) ? conversation.highlights.filter((h) => h && h.nodeId === node.id) : [];
-            const highlighted = applyHighlightsToMarkdown(rendered.body, hlList);
+            const hlBody = applyHighlightsToMarkdown(rendered.body, hlList);
+            const partsBeforeFormal = [];
+            const nodeIsComm = isCommentaryNode(node);
+            if (!nodeIsComm && (node.kind === 'assistant_message' || node.role === 'assistant') && opts.commentaryMode === 'merge' && Array.isArray(node.precedingCommentaryIds)) {
+                const seenComm = new Set();
+                for (const cid of node.precedingCommentaryIds) {
+                    if (seenComm.has(cid)) continue;
+                    seenComm.add(cid);
+                    const cn = conversation.nodesById.get(cid);
+                    if (!cn || cn.isHidden) continue;
+                    const cr = renderNodeBody(conversation, cn, opts, attPlan.pathByBlock, (p) => itemPaths.add(p), inlineSink);
+                    const chl = Array.isArray(conversation.highlights) ? conversation.highlights.filter((h) => h && h.nodeId === cn.id) : [];
+                    const cb = applyHighlightsToMarkdown(cr.body, chl).trim();
+                    if (cb) partsBeforeFormal.push(cb);
+                }
+            }
+            const combinedRaw = [...partsBeforeFormal, hlBody].filter((s) => String(s || '').trim()).join('\n\n');
             const restored = opts.imageMode === 'inline-data'
-                ? highlighted.replace(/\u0000LOOMINARY_INLINE_IMG_(\d+)\u0000/g, (m, idx) => inlineSink[Number(idx)] || '')
-                : highlighted;
+                ? combinedRaw.replace(/\u0000LOOMINARY_INLINE_IMG_(\d+)\u0000/g, (m, idx) => inlineSink[Number(idx)] || '')
+                : combinedRaw;
             const body = stripTrailingSeparators(restored);
             if (!ContentNormalizer.isMeaningfulMarkdown(body)) continue;
             items.push({
@@ -739,8 +807,10 @@
                 role: roleLabelForNode(node, conversation),
                 body,
                 timestamp: node.timestamp || null,
+                sentAt: node.sentAt || null,
+                completedAt: node.completedAt || null,
                 scheduledTask: node.scheduledTask || null,
-                isCommentary: Boolean(node.kind === 'commentary' || node.isCommentary),
+                isCommentary: nodeIsComm,
                 floorNumber: floorNumById.get(node.id) || 1,
                 usedPaths: itemPaths
             });
@@ -755,40 +825,15 @@
         const attachmentMissingCount = items.reduce((sum, item) => sum +
             (item.node.blocks || []).filter((b) => (b.type === 'image' || b.type === 'attachment') && !attPlan.pathByBlock.has(b)).length, 0);
 
-        const floors = [];
-        if (opts.commentaryMode === 'merge') {
-            for (let i = 0; i < items.length;) {
-                if (!items[i].isCommentary && items[i].role === 'User') {
-                    floors.push({ role: 'User', body: items[i].body, timestamp: items[i].timestamp, scheduledTask: items[i].scheduledTask, floorNumber: items[i].floorNumber });
-                    i++;
-                    continue;
-                }
-                const group = [];
-                while (i < items.length && items[i].role !== 'User') {
-                    const it = items[i];
-                    group.push(it);
-                    i++;
-                    if (!it.isCommentary) break;
-                }
-                const lastItem = group[group.length - 1];
-                if (group.length === 1) {
-                    floors.push({ role: lastItem.role, body: lastItem.body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask, floorNumber: lastItem.floorNumber });
-                } else {
-                    const lastIsFormal = !lastItem.isCommentary;
-                    const progress = (lastIsFormal ? group.slice(0, -1) : group).map((g) => stripTrailingSeparators(g.body)).filter(Boolean);
-                    if (lastIsFormal) {
-                        const body = progress.length
-                            ? `【Thinking】\n\n${progress.join('\n\n').trim()}\n\n【正式回复】\n\n${lastItem.body}`
-                            : lastItem.body;
-                        floors.push({ role: lastItem.role, body, timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask, floorNumber: lastItem.floorNumber });
-                    } else {
-                        floors.push({ role: lastItem.role, body: progress.join('\n\n'), timestamp: lastItem.timestamp, scheduledTask: lastItem.scheduledTask, floorNumber: group[0].floorNumber });
-                    }
-                }
-            }
-        } else {
-            for (const item of items) floors.push({ role: item.role, body: item.body, timestamp: item.timestamp, scheduledTask: item.scheduledTask, floorNumber: item.floorNumber });
-        }
+        const floors = items.map((item) => ({
+            role: item.role,
+            body: item.body,
+            timestamp: item.timestamp,
+            sentAt: item.sentAt,
+            completedAt: item.completedAt,
+            scheduledTask: item.scheduledTask,
+            floorNumber: item.floorNumber
+        }));
 
         const title = String(conversation.title || '对话导出').replace(/\s+/g, ' ').trim();
         const header = title && opts.includeTitle !== false ? `# ${title}\n\n` : '';
@@ -799,7 +844,7 @@
                 head += t ? ` [定时任务: ${t}]` : ' [定时任务]';
             }
             if (opts.includeTimestamps === true) {
-                const ts = formatExportTime(f.timestamp);
+                const ts = formatExportTiming(f);
                 if (ts) head += ` (${ts})`;
             }
             return `${head}\n\n${f.body.trim()}`;
@@ -828,6 +873,7 @@
         DEFAULT_OPTIONS,
         normalizeOptions,
         isNodeChecked,
+        isFoldedCommentary,
         computeArtifactDownloadName,
         getCandidateMessageNodes,
         applyHighlightsToMarkdown,

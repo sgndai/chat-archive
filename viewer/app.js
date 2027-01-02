@@ -60,6 +60,15 @@
         convUi: new Map()
     };
 
+    const chromeBridgeSessionId = (() => {
+        try {
+            if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) return '';
+            if (window.location.protocol !== 'chrome-extension:') return '';
+            const m = String(window.location.hash || '').match(/(?:^#|[&#])session=([^&]+)/);
+            return m ? decodeURIComponent(m[1]) : '';
+        } catch (_) { return ''; }
+    })();
+
     function $(id) { return (typeof document !== 'undefined' && document) ? document.getElementById(id) : null; }
 
     function lsGet(key) {
@@ -306,8 +315,11 @@
             else delete ui.manualOverrides[nodeId];
         }
         persistConvMarks(conv);
+        const pane = $('reading-pane');
+        const prevPaneScroll = pane ? pane.scrollTop : 0;
         renderLeftList({ keepListScroll: true });
         renderReadingPane();
+        if (pane) pane.scrollTop = prevPaneScroll;
         refreshMarkExportCounts();
         if (typeof scheduleLibrarySync === 'function') scheduleLibrarySync(conv);
     }
@@ -404,12 +416,14 @@
         return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
     }
 
-    function formatDurationCompact(ms) {
-        const sec = Math.round(ms / 1000);
-        if (sec < 60) return `${sec}s`;
-        const m = Math.floor(sec / 60);
+    function formatDurationZh(ms) {
+        const sec = Math.max(1, Math.round(ms / 1000));
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
         const s = sec % 60;
-        return s ? `${m}m${s}s` : `${m}m`;
+        if (h > 0) return `${h}小时${pad2(m)}分${pad2(s)}秒`;
+        if (m > 0) return s ? `${m}分${pad2(s)}秒` : `${m}分`;
+        return `${s}秒`;
     }
 
     function makeScheduledTaskBadge(node) {
@@ -427,20 +441,46 @@
         return el;
     }
 
-    function makeNodeTimeSpan(node, prefixText = '') {
-        const timeStr = formatFullTime(node.timestamp);
-        if (!timeStr) return null;
-        const el = document.createElement('span');
-        el.className = 'detail-time';
-        let durPart = '';
-        if (node.sentAt && node.completedAt) {
-            const sMs = Date.parse(node.sentAt), cMs = Date.parse(node.completedAt);
-            if (Number.isFinite(sMs) && Number.isFinite(cMs) && cMs - sMs >= 1000) durPart = ` · 耗时 ${formatDurationCompact(cMs - sMs)}`;
+    function appendNodeTimeAndModel(meta, conv, node) {
+        const isUser = node.role === 'user' || node.kind === 'user_message';
+        const sMs = node.sentAt ? Date.parse(node.sentAt) : NaN;
+        const cMs = node.completedAt ? Date.parse(node.completedAt) : NaN;
+        let timeText = '';
+        let durationMs = 0;
+        if (!isUser && Number.isFinite(sMs) && Number.isFinite(cMs) && cMs - sMs >= 1000) {
+            const sd = new Date(sMs), cd = new Date(cMs);
+            const sameDay = sd.getFullYear() === cd.getFullYear() && sd.getMonth() === cd.getMonth() && sd.getDate() === cd.getDate();
+            const endText = sameDay
+                ? `${pad2(cd.getHours())}:${pad2(cd.getMinutes())}:${pad2(cd.getSeconds())}`
+                : `${pad2(cd.getMonth() + 1)}-${pad2(cd.getDate())} ${pad2(cd.getHours())}:${pad2(cd.getMinutes())}:${pad2(cd.getSeconds())}`;
+            timeText = `${formatFullTime(node.sentAt)} → ${endText}`;
+            durationMs = cMs - sMs;
+        } else {
+            timeText = formatFullTime(isUser ? (node.sentAt || node.timestamp) : (node.timestamp || node.sentAt || node.completedAt));
         }
-        el.textContent = `${prefixText}${timeStr}${durPart}`;
-        const sStr = formatFullTime(node.sentAt), cStr = formatFullTime(node.completedAt);
-        el.title = sStr && cStr ? `发送/触发：${sStr} → 完成：${cStr}` : timeStr;
-        return el;
+        if (timeText) {
+            const el = document.createElement('span');
+            el.className = 'detail-time';
+            el.textContent = timeText;
+            el.title = timeText;
+            meta.appendChild(el);
+        }
+        if (durationMs > 0) {
+            const d = document.createElement('span');
+            d.className = 'detail-duration-pill';
+            d.textContent = `耗时 ${formatDurationZh(durationMs)}`;
+            meta.appendChild(d);
+        }
+        if (!isUser) {
+            const mSlug = node.modelSlug || (conv && conv.modelSlug) || '';
+            if (mSlug) {
+                const m = document.createElement('span');
+                m.className = 'detail-model-pill';
+                m.textContent = mSlug;
+                m.title = mSlug;
+                meta.appendChild(m);
+            }
+        }
     }
 
     function roleLabel(node, conv = currentConv()) {
@@ -595,10 +635,17 @@
     }
 
     function selectNode(nodeId, opts = {}) {
+        const changed = state.selectedNodeId !== nodeId;
         state.selectedNodeId = nodeId;
+        if (changed) hideToast();
         highlightLeftSelection();
-        if (state.viewMode === 'detail') renderReadingPane();
-        else {
+        if (state.viewMode === 'detail') {
+            renderReadingPane();
+            if (changed) {
+                const pane = $('reading-pane');
+                if (pane) pane.scrollTop = 0;
+            }
+        } else {
             updateStreamSelection(opts.scrollRight !== false);
         }
         if (opts.scrollLeft !== false) scrollSelectedLeftRowToCenter();
@@ -1108,6 +1155,24 @@
         row.appendChild(summary);
 
         const shortT = formatShortTime(node.timestamp);
+        const hlDots = buildRowHighlightDots(conv, node.id);
+        if (hlDots) row.appendChild(hlDots);
+
+        const stepCount = getNodeDrawerIds(conv, node).length;
+        if (stepCount > 0) {
+            const st = document.createElement('span');
+            st.className = 'row-steps';
+            st.textContent = `${stepCount} 步`;
+            st.title = `关联 ${stepCount} 条思考 / 工具步骤`;
+            row.appendChild(st);
+        }
+
+        const badges = buildMarkBadges(conv, node.id);
+        if (badges) row.appendChild(badges);
+
+        const bs = makeBranchSwitcher(conv, node, 'row');
+        if (bs) row.appendChild(bs);
+
         if (shortT) {
             const rt = document.createElement('span');
             rt.className = 'row-time' + (node.scheduledTask?.isAutoRun ? ' is-scheduled' : '');
@@ -1118,23 +1183,6 @@
             rt.title = fullT;
             row.appendChild(rt);
         }
-
-        const stepCount = Array.isArray(node.processNodeIds) ? node.processNodeIds.length : 0;
-        if (stepCount > 0) {
-            const st = document.createElement('span');
-            st.className = 'row-steps';
-            st.textContent = `${stepCount} 步`;
-            st.title = `关联 ${stepCount} 条思考 / 工具步骤`;
-            row.appendChild(st);
-        }
-
-        const hlDots = buildRowHighlightDots(conv, node.id);
-        if (hlDots) row.insertBefore(hlDots, summary.nextSibling);
-        const badges = buildMarkBadges(conv, node.id);
-        if (badges) row.appendChild(badges);
-
-        const bs = makeBranchSwitcher(conv, node, 'row');
-        if (bs) row.appendChild(bs);
 
         row.addEventListener('click', (e) => {
             if (e.shiftKey) { e.preventDefault(); applyShiftRangeToNode(conv, node.id); return; }
@@ -1174,7 +1222,7 @@
         spacer.className = 'comf-spacer';
         head.appendChild(spacer);
 
-        const steps = Array.isArray(node.processNodeIds) ? node.processNodeIds.length : 0;
+        const steps = getNodeDrawerIds(conv, node).length;
         if (steps > 0) {
             const stepBadge = document.createElement('span');
             stepBadge.className = 'row-steps';
@@ -1207,14 +1255,11 @@
         const el = $('checked-summary');
         if (!conv) {
             if (el) el.textContent = '已选 0 / 0 条';
-            if ($('conv-count')) $('conv-count').textContent = '0 条';
             return;
         }
         const base = getBaseLeftItems(conv);
         const checked = base.filter((n) => isChecked(n)).length;
         if (el) el.textContent = `已选 ${checked} / ${base.length} 条`;
-        const countEl = $('conv-count');
-        if (countEl) countEl.textContent = `${base.length} 条`;
     }
 
     function renderConvSelectorOptions() {
@@ -1897,6 +1942,24 @@
     }
 
     function renderNodeBodyForCurrentView(bodyEl, conv, node) {
+        if (state.settings.commentaryMode === 'merge' && node && node.kind === 'assistant_message' && Array.isArray(node.precedingCommentaryIds) && node.precedingCommentaryIds.length) {
+            const prefixTexts = [];
+            const seen = new Set();
+            for (const cid of node.precedingCommentaryIds) {
+                if (seen.has(cid)) continue;
+                seen.add(cid);
+                const cn = conv.nodesById.get(cid);
+                if (!cn || cn.isHidden) continue;
+                const txt = getCleanedText(conv, cn).trim();
+                if (txt) prefixTexts.push(txt);
+            }
+            if (prefixTexts.length) {
+                const mdDiv = document.createElement('div');
+                mdDiv.className = 'md-content';
+                renderMarkdownSafeInto(mdDiv, prefixTexts.join('\n\n'));
+                bodyEl.appendChild(mdDiv);
+            }
+        }
         renderOrderedContentBlocks(bodyEl, conv, node, 'clean');
         bodyEl.dataset.nodeId = node.id;
         applyHighlightsToContainer(bodyEl, highlightsForNode(conv, node.id));
@@ -1921,28 +1984,22 @@
 
         const pill = document.createElement('span');
         pill.className = 'role-pill detail-role ' + rolePillClass(node);
-        pill.textContent = roleLabel(node);
+        pill.textContent = roleLabel(node, conv);
         meta.appendChild(pill);
 
         if (seq > 0) {
             const numSpan = document.createElement('span');
-            numSpan.className = 'detail-model';
+            numSpan.className = 'detail-seq';
             numSpan.textContent = '#' + seq;
             meta.appendChild(numSpan);
         }
         const schedBadge = makeScheduledTaskBadge(node);
         if (schedBadge) meta.appendChild(schedBadge);
-        const timeSpan = makeNodeTimeSpan(node);
-        if (timeSpan) meta.appendChild(timeSpan);
-        const mSlug = node.modelSlug || conv.modelSlug;
-        if (mSlug) {
-            const m = document.createElement('span');
-            m.className = 'detail-model';
-            m.textContent = mSlug;
-            meta.appendChild(m);
-        }
+        appendNodeTimeAndModel(meta, conv, node);
         const bs = makeBranchSwitcher(conv, node, 'detail');
         if (bs) meta.appendChild(bs);
+        const procUi = buildNodeProcessToggle(conv, node);
+        if (procUi) meta.appendChild(procUi.btn);
         header.appendChild(meta);
 
         const actions = document.createElement('div');
@@ -1971,9 +2028,7 @@
         header.appendChild(actions);
         card.appendChild(header);
 
-        const procIds = (node.processNodeIds || []).filter((id) => conv.nodesById.has(id));
-
-        if (procIds.length) card.appendChild(buildStreamProcessDetails(conv, procIds));
+        if (procUi) card.appendChild(procUi.drawer);
 
         const body = document.createElement('div');
         body.className = 'detail-body';
@@ -1994,20 +2049,81 @@
         return wrap;
     }
 
-    function buildStreamProcessDetails(conv, procIds) {
-        const details = document.createElement('details');
-        details.className = 'stream-process';
-        const summary = document.createElement('summary');
-        summary.textContent = `思考与工具（${procIds.length} 步）`;
-        details.appendChild(summary);
-        let loaded = false;
-        details.addEventListener('toggle', () => {
-            if (details.open && !loaded) {
-                loaded = true;
-                details.appendChild(buildProcessStepsList(conv, procIds));
+    const nodeOrderCache = new WeakMap();
+    function getNodeOrderIndex(conv) {
+        if (nodeOrderCache.has(conv)) return nodeOrderCache.get(conv);
+        const order = new Map();
+        const visited = new Set();
+        const visit = (id) => {
+            if (visited.has(id) || !conv.nodesById.has(id)) return;
+            visited.add(id);
+            if (!order.has(id)) order.set(id, order.size);
+            for (const cid of (conv.nodesById.get(id).childIds || [])) visit(cid);
+        };
+        for (const rid of (conv.structuralRootIds && conv.structuralRootIds.length ? conv.structuralRootIds : conv.rootIds || [])) visit(rid);
+        for (const id of conv.nodesById.keys()) visit(id);
+        nodeOrderCache.set(conv, order);
+        return order;
+    }
+
+    function getNodeDrawerIds(conv, node) {
+        if (!conv || !node) return [];
+        const ids = [];
+        const seen = new Set();
+        const push = (id) => {
+            if (!id || seen.has(id)) return;
+            const n = conv.nodesById.get(id);
+            if (!n || n.isHidden) return;
+            seen.add(id);
+            ids.push(id);
+        };
+        const mode = state.settings.commentaryMode || 'omit';
+        const isFormal = node.kind === 'assistant_message' || (node.role === 'assistant' && node.kind !== 'commentary' && !node.isCommentary);
+        if (isFormal && mode !== 'separate' && Array.isArray(node.precedingCommentaryIds)) {
+            for (const cid of node.precedingCommentaryIds) {
+                const cn = conv.nodesById.get(cid);
+                if (!cn || cn.isHidden) continue;
+                push(cn.id);
+                for (const pid of (cn.processNodeIds || [])) push(pid);
             }
+        }
+        for (const pid of (node.processNodeIds || [])) push(pid);
+        const order = getNodeOrderIndex(conv);
+        return ids
+            .map((id, i) => ({ id, i, ord: order.has(id) ? order.get(id) : Number.MAX_SAFE_INTEGER }))
+            .sort((a, b) => (a.ord - b.ord) || (a.i - b.i))
+            .map((x) => x.id);
+    }
+
+    function buildNodeProcessToggle(conv, node) {
+        const ids = getNodeDrawerIds(conv, node);
+        if (!ids.length) return null;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'process-toggle-btn';
+        btn.setAttribute('aria-expanded', 'false');
+        const drawer = document.createElement('div');
+        drawer.className = 'process-drawer';
+        drawer.hidden = true;
+        let loaded = false;
+        const syncLabel = () => {
+            const open = btn.getAttribute('aria-expanded') === 'true';
+            btn.textContent = `${open ? '▾' : '▸'} 思考与工具 · ${ids.length} 步`;
+            btn.classList.toggle('active', open);
+        };
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const nextOpen = drawer.hidden;
+            drawer.hidden = !nextOpen;
+            if (nextOpen && !loaded) {
+                loaded = true;
+                drawer.appendChild(buildProcessStepsList(conv, ids));
+            }
+            btn.setAttribute('aria-expanded', String(nextOpen));
+            syncLabel();
         });
-        return details;
+        syncLabel();
+        return { btn, drawer };
     }
 
     function safeDownloadFileName(name, fallback = 'file.txt') {
@@ -2384,6 +2500,7 @@
 
     function hasLiveSourceSession() {
         return Boolean(state.activeSessionId && (
+            chromeBridgeSessionId ||
             state.sessionBridgeConnected ||
             (window.opener && !window.opener.closed)
         ));
@@ -2392,6 +2509,12 @@
     function sendToSourceSession(payload) {
         const sessionId = (payload && payload.sessionId) || state.activeSessionId || '';
         const body = Object.assign({}, payload, { sessionId });
+        if (chromeBridgeSessionId) {
+            try {
+                chrome.runtime.sendMessage({ type: 'CA_EXT_TO_SOURCE', sessionId, payload: body }).catch(() => {});
+                return true;
+            } catch (_) { return false; }
+        }
         let delivered = false;
         try { window.postMessage(body, window.location.origin); delivered = true; }
         catch (_) { try { window.postMessage(body, '*'); delivered = true; } catch (__) {} }
@@ -3316,8 +3439,10 @@
 
             const head = document.createElement('div');
             head.className = 'step-header';
+            const isComm = pn.kind === 'commentary' || pn.isCommentary;
             const hasSubagentBlocks = blocksSomeSubagent(pn.blocks);
-            const kindName = hasSubagentBlocks ? '子智能体执行摘要'
+            const kindName = isComm ? '检索前过渡短句'
+                : hasSubagentBlocks ? '子智能体执行摘要'
                 : pn.kind === 'thinking' ? '思考摘要'
                 : pn.kind === 'tool_call' ? (pn.recipient ? `工具调用 · ${pn.recipient}` : '工具调用')
                 : pn.kind === 'tool_result' ? `工具返回 · ${pn.authorName || pn.recipient || 'tool'}`
@@ -3335,6 +3460,12 @@
             const body = document.createElement('div');
             body.className = 'step-body';
             const blocks = pn.blocks || [];
+            if (isComm) {
+                const mdDiv = document.createElement('div');
+                mdDiv.className = 'md-content';
+                renderMarkdownSafeInto(mdDiv, getCleanedText(conv, pn) || pn.rawText || '');
+                body.appendChild(mdDiv);
+            }
 
             for (const b of blocks) {
                 if (b.type === 'thinking') {
@@ -3388,7 +3519,10 @@
         wrap.className = 'stream-container';
         wrap.appendChild(createReadingHandles());
         const pathIds = Adapters().getActivePathIds(conv, ui.branchSelection);
-        const nodes = pathIds.map((id) => conv.nodesById.get(id)).filter((n) => n && !n.isHidden && !Adapters().PROCESS_KINDS.has(n.kind));
+        const nodes = pathIds.map((id) => conv.nodesById.get(id)).filter((n) =>
+            n && !n.isHidden && !Adapters().PROCESS_KINDS.has(n.kind) &&
+            !(Builder().isFoldedCommentary && Builder().isFoldedCommentary(conv, n, state.settings.commentaryMode))
+        );
 
         nodes.forEach((node, idx) => {
             const marks = getMsgMarkFlags(conv, node.id);
@@ -3398,29 +3532,33 @@
 
             const head = document.createElement('div');
             head.className = 'stream-item-head';
+            const meta = document.createElement('div');
+            meta.className = 'detail-title-meta';
             const pill = document.createElement('span');
             pill.className = 'role-pill detail-role ' + rolePillClass(node);
-            pill.textContent = roleLabel(node);
-            head.appendChild(pill);
+            pill.textContent = roleLabel(node, conv);
+            meta.appendChild(pill);
 
             const numSpan = document.createElement('span');
-            numSpan.className = 'detail-model stream-seq';
+            numSpan.className = 'detail-seq';
             numSpan.textContent = '#' + (idx + 1);
-            head.appendChild(numSpan);
+            meta.appendChild(numSpan);
 
             const schedBadge = makeScheduledTaskBadge(node);
-            if (schedBadge) head.appendChild(schedBadge);
-            const timeSpan = makeNodeTimeSpan(node);
-            if (timeSpan) head.appendChild(timeSpan);
+            if (schedBadge) meta.appendChild(schedBadge);
+            appendNodeTimeAndModel(meta, conv, node);
 
             const bs = makeBranchSwitcher(conv, node, 'detail');
-            if (bs) head.appendChild(bs);
+            if (bs) meta.appendChild(bs);
+            const procUi = buildNodeProcessToggle(conv, node);
+            if (procUi) meta.appendChild(procUi.btn);
+            head.appendChild(meta);
 
             const spacer = document.createElement('span');
             spacer.className = 'stream-head-spacer';
             head.appendChild(spacer);
 
-            head.appendChild(buildMarkButtons(conv, node, false));
+            head.appendChild(buildMarkButtons(conv, node, true));
 
             const detailBtn = document.createElement('button');
             detailBtn.type = 'button';
@@ -3452,8 +3590,7 @@
             });
             art.appendChild(head);
 
-            const procIds = (node.processNodeIds || []).filter((id) => conv.nodesById.has(id));
-            if (procIds.length) art.appendChild(buildStreamProcessDetails(conv, procIds));
+            if (procUi) art.appendChild(procUi.drawer);
 
             if (getMsgMarkFlags(conv, node.id).deleted) {
                 art.classList.add('is-marked-deleted');
@@ -3574,11 +3711,6 @@
             anchorEl = pane.querySelector('.detail-container') || pane.firstElementChild;
         }
 
-        if (pane.firstElementChild) {
-            const enterEl = pane.firstElementChild;
-            enterEl.classList.add('view-enter');
-            setTimeout(() => { if (enterEl.classList.contains('view-enter')) enterEl.classList.remove('view-enter'); }, 260);
-        }
         if (mode === 'stream' && anchorEl) {
             anchorEl.classList.add('anchor-pulse');
             setTimeout(() => { if (anchorEl.classList) anchorEl.classList.remove('anchor-pulse'); }, 950);
@@ -4142,6 +4274,12 @@
         t.hidden = false;
         if (toastTimer) clearTimeout(toastTimer);
         toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+    }
+
+    function hideToast() {
+        const t = $('toast');
+        if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+        if (t) t.hidden = true;
     }
 
     async function copyText(text) {
@@ -4819,13 +4957,15 @@
 
     async function runDownloadMenuItem(exportKind, format) {
         if (exportKind === 'current') {
-            if (format === 'md') return downloadMarkdown();
+            if (format === 'md' || format === 'md-text') return downloadMarkdown(false);
+            if (format === 'md-images') return downloadMarkdown(true);
             if (format === 'zip') {
                 try { return await downloadExportZip(); } catch (err) { showToast(`导出 ZIP 失败：${err.message || err}`); return false; }
             }
             if (format === 'json') return downloadCurrentJson();
         } else if (['undeleted', 'starred', 'completed'].includes(exportKind)) {
-            if (format === 'md' || format === 'zip') return runMarkExport(exportKind, format);
+            if (format === 'md') return runMarkExport(exportKind, 'md-text');
+            if (format === 'md-text' || format === 'md-images' || format === 'zip' || format === 'copy') return runMarkExport(exportKind, format);
         }
         return false;
     }
@@ -4835,7 +4975,7 @@
     function getMarkedTargetIds(conv, markType) {
         if (!conv || !['undeleted', 'starred', 'completed'].includes(markType)) return [];
         const ui = getConvUi(conv);
-        const base = Builder().getCandidateMessageNodes(conv, { scope: ui.scope, branchSelection: ui.branchSelection });
+        const base = Builder().getCandidateMessageNodes(conv, { scope: ui.scope, branchSelection: ui.branchSelection, commentaryMode: state.settings.commentaryMode });
         return base.filter((n) => {
             const f = getMsgMarkFlags(conv, n.id);
             if (markType === 'undeleted') {
@@ -4927,10 +5067,11 @@
             showToast(ok ? `已直导出 ${plan.stats.floors} 条${label}消息 Markdown（未改勾选）` : '复制失败，请检查剪贴板权限');
             return ok;
         }
-        if (mode === 'md') {
+        if (mode === 'md' || mode === 'md-text' || mode === 'md-images') {
+            const embed = mode === 'md-images';
             const base = `${sanitizeFilename(conv.title || 'conversation')}_${tagMap[markType] || label}`;
-            return runWithExportLock(`md:mark:${markType}`, () =>
-                performMarkdownDownload(conv, targetNodes, false, (m) => buildMarkedExportPlan(conv, markType, m).plan, `${base}.md`)
+            return runWithExportLock(`md:mark:${markType}:${embed ? 'rich' : 'plain'}`, () =>
+                performMarkdownDownload(conv, targetNodes, embed, (m) => buildMarkedExportPlan(conv, markType, m).plan, `${base}.md`)
             );
         }
         if (mode === 'zip') {
@@ -6175,20 +6316,12 @@
             const dSplit = $('download-split');
             if (dSplit && !dSplit.contains(e.target)) closeDownloadMenu();
         });
-        document.querySelectorAll('#download-menu [data-mark-export]').forEach((btn) => {
+        document.querySelectorAll('#download-menu [data-mark-action]').forEach((btn) => {
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                const mt = btn.dataset.markExport, mode = btn.dataset.mode || 'copy';
+                const mt = btn.dataset.markType, action = btn.dataset.markAction || 'copy';
                 closeDownloadMenu();
-                runMarkExport(mt, mode);
-            });
-        });
-        document.querySelectorAll('#download-menu [data-dl-export]').forEach((btn) => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const exportKind = btn.dataset.dlExport, format = btn.dataset.dlFormat || 'md';
-                closeDownloadMenu();
-                runDownloadMenuItem(exportKind, format);
+                runMarkExport(mt, action);
             });
         });
         document.querySelectorAll('#download-menu [data-batch-mark]').forEach((btn) => {
@@ -6309,6 +6442,12 @@
                 if (!r.checked) return;
                 state.settings.commentaryMode = r.value;
                 persistSettings();
+                const conv = currentConv();
+                if (conv) {
+                    const base = getBaseLeftItems(conv);
+                    if (base.length && !base.some((n) => n.id === state.selectedNodeId)) state.selectedNodeId = base[0].id;
+                }
+                renderLeftHeader(conv);
                 renderLeftList({ keepListScroll: true });
                 renderReadingPane();
             });
@@ -6704,7 +6843,9 @@
                     if (ok && msg.viaBridge) state.sessionBridgeConnected = true;
                     if (ok && streamAssetSessionActive) streamAssetDirtyConv = currentConv();
                     else if (ok) upsertConversationsBackground(currentConv() ? [currentConv()] : []);
-                    if (ok && sessionId && event.source && typeof event.source.postMessage === 'function' && event.origin) {
+                    if (ok && sessionId && chromeBridgeSessionId) {
+                        sendToSourceSession({ type: 'LOOMINARY_DATA_APPLIED', sessionId });
+                    } else if (ok && sessionId && event.source && typeof event.source.postMessage === 'function' && event.origin) {
                         try { event.source.postMessage({ type: 'LOOMINARY_DATA_APPLIED', sessionId }, event.origin); } catch (_) {}
                     }
                     if (ok && sessionId) {
@@ -6735,6 +6876,34 @@
                 }
             }
         });
+
+        if (chromeBridgeSessionId) {
+            try { history.replaceState(history.state || null, '', location.pathname + location.search); } catch (_) {}
+            state.sessionBridgeConnected = true;
+            const bridgeTypes = new Set([
+                'LOOMINARY_LOAD_DATA', 'LOOMINARY_IMPORT_ARCHIVE',
+                'LOOMINARY_ASSET_UPDATE', 'LOOMINARY_ASSET_BATCH',
+                'LOOMINARY_ASSETS_DONE', 'CA_ASSETS_FLUSH_MARKER'
+            ]);
+            chrome.runtime.onMessage.addListener((msg) => {
+                if (!msg || typeof msg !== 'object' || !bridgeTypes.has(msg.type)) return;
+                if (msg.sessionId && msg.sessionId !== chromeBridgeSessionId) return;
+                try {
+                    window.postMessage(Object.assign({}, msg, { sessionId: chromeBridgeSessionId, viaBridge: true }), window.location.origin);
+                } catch (_) {}
+            });
+            let readyTimer = null;
+            const announceReady = () => {
+                try {
+                    chrome.runtime.sendMessage({ type: 'CA_BRIDGE_READY', sessionId: chromeBridgeSessionId }).then((res) => {
+                        if (res && res.ok && readyTimer) { clearInterval(readyTimer); readyTimer = null; }
+                    }).catch(() => {});
+                } catch (_) {}
+            };
+            announceReady();
+            readyTimer = setInterval(announceReady, 500);
+            setTimeout(() => { if (readyTimer) { clearInterval(readyTimer); readyTimer = null; } }, 20000);
+        }
     }
 
     const App = {

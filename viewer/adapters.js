@@ -424,6 +424,7 @@
         const claimed = new Set();
         for (const node of conv.nodesById.values()) {
             node.processNodeIds = [];
+            node.precedingCommentaryIds = [];
             if (node.isHidden || (node.kind !== 'assistant_message' && node.kind !== 'commentary')) continue;
             const collected = [];
             let pid = node.parentId;
@@ -431,12 +432,28 @@
             while (pid && conv.nodesById.has(pid) && !guard.has(pid)) {
                 guard.add(pid);
                 const parent = conv.nodesById.get(pid);
-                if (parent.kind === 'user_message' || parent.kind === 'assistant_message') break;
+                if (parent.kind === 'user_message' || parent.kind === 'assistant_message' || parent.kind === 'commentary') break;
                 if (PROCESS_KINDS.has(parent.kind)) { collected.push(parent.id); claimed.add(parent.id); }
                 pid = parent.parentId;
             }
             collected.reverse();
             node.processNodeIds = collected;
+        }
+
+        for (const node of conv.nodesById.values()) {
+            if (node.isHidden || node.kind !== 'assistant_message') continue;
+            const commIds = [];
+            let pid = node.parentId;
+            const guard = new Set();
+            while (pid && conv.nodesById.has(pid) && !guard.has(pid)) {
+                guard.add(pid);
+                const parent = conv.nodesById.get(pid);
+                if (parent.kind === 'user_message' || parent.kind === 'assistant_message') break;
+                if (!parent.isHidden && parent.kind === 'commentary') commIds.push(parent.id);
+                pid = parent.parentId;
+            }
+            commIds.reverse();
+            node.precedingCommentaryIds = commIds;
         }
 
         // Second pass: orphan process nodes (e.g. trailing canmore Canvas artifact nodes) belong to the preceding AI reply.
